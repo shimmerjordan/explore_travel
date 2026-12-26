@@ -637,6 +637,28 @@ figcaption { margin-top: var(--sp-2); }
       <p class="alert" id="export-alert" hidden role="alert"></p>
     </section>
 
+    <!-- 换服务器：整台的数据一个文件带走 -->
+    <section class="card" aria-labelledby="move-title">
+      <h2 id="move-title">换服务器</h2>
+      <p class="hint">
+        整台的数据打成一个文件：登录口令、加密着的同步配置、运行指标和排行榜。
+        在新服务器的这一页导入，之后用这台的口令登录。文件别留在下载目录里。
+      </p>
+      <div class="btn-row">
+        <button class="btn" type="button" id="move-export">导出全部数据</button>
+        <button class="btn" type="button" id="move-import">导入全部数据</button>
+        <input type="file" id="move-file" accept=".json,application/json" hidden>
+      </div>
+      <div id="move-arm" hidden>
+        <p class="notice" id="move-summary" style="margin: var(--sp-3) 0 0"></p>
+        <div class="btn-row" style="margin-top: var(--sp-3)">
+          <button class="btn btn-primary" type="button" id="move-go">确定，换掉这台的数据</button>
+          <button class="btn btn-quiet" type="button" id="move-no">取消</button>
+        </div>
+      </div>
+      <p class="alert" id="move-alert" hidden role="alert"></p>
+    </section>
+
   </div>
 </main>
 
@@ -1146,7 +1168,9 @@ figcaption { margin-top: var(--sp-2); }
   var EXPORTS = {
     "export-config": { path: "/api/export?what=config", file: "web-front-config.json", label: "配置（脱敏）" },
     "export-secrets-go": { path: "/api/export?what=config&secrets=1", file: "web-front-config-secrets.json", label: "确定，导出明文" },
-    "export-metrics": { path: "/api/export?what=metrics", file: "web-front-metrics.csv", label: "指标 CSV" }
+    "export-metrics": { path: "/api/export?what=metrics", file: "web-front-metrics.csv", label: "指标 CSV" },
+    "move-export": { path: "/api/export-all", label: "导出全部数据", alert: "move-alert",
+      file: "explore-journal-all-" + new Date().toISOString().slice(0, 10) + ".json" }
   };
 
   function download(blob, name) {
@@ -1163,7 +1187,8 @@ figcaption { margin-top: var(--sp-2); }
   function doExport(btn) {
     var cfg = EXPORTS[btn.id];
     if (!cfg) { return; }
-    hideAlert(el("export-alert"));
+    var alertNode = el(cfg.alert || "export-alert");
+    hideAlert(alertNode);
     btn.removeAttribute("data-state");
     setBusy(btn, true);
     var restore = function () { setBusy(btn, false); btn.textContent = cfg.label; };
@@ -1176,7 +1201,7 @@ figcaption { margin-top: var(--sp-2); }
         var msg = "导出失败：服务端返回 " + res.status + "。";
         if (res.status === 404) { msg += "这个服务端没有导出接口。"; }
         if (res.status === 401) { msg += "会话过期了，请重新登录。"; }
-        showAlert(el("export-alert"), msg);
+        showAlert(alertNode, msg);
         if (res.status === 401) {
           stopPolling();
           showAlert(el("login-notice"), "会话过期了，请重新登录。");
@@ -1192,7 +1217,7 @@ figcaption { margin-top: var(--sp-2); }
     }).catch(function (e) {
       restore();
       btn.setAttribute("data-state", "error");
-      showAlert(el("export-alert"), "导出失败：请求没能发出去（" + e + "）。");
+      showAlert(alertNode, "导出失败：请求没能发出去（" + e + "）。");
     });
   }
 
@@ -1202,6 +1227,63 @@ figcaption { margin-top: var(--sp-2); }
     show(el("export-arm"), on);
     el("export-secrets").setAttribute("aria-expanded", on ? "true" : "false");
     if (on) { el("export-secrets-go").focus(); }
+  }
+
+  /* ── 换服务器 ─────────────────────────────────────────────────────────── */
+  var moving = null;            // 选好了、还没点确定的那个文件
+
+  function armMove(file, summary) {
+    moving = file;
+    show(el("move-arm"), !!file);
+    el("move-summary").textContent = summary || "";
+    if (file) { el("move-go").focus(); }
+  }
+
+  /* 先说清文件里有什么，点了确定才换。 */
+  function onPickMove() {
+    var input = el("move-file");
+    var file = input.files[0];
+    input.value = "";           // 同一个文件还能再选一次
+    if (!file) { return; }
+    hideAlert(el("move-alert"));
+    armMove(null);
+    file.text().then(function (text) {
+      var doc = null;
+      try { doc = JSON.parse(text); } catch (e) { doc = null; }
+      if (!doc || doc.app !== "explore_journal" || doc.kind !== "server" || !doc.web) {
+        showAlert(el("move-alert"), "这不是这里导出的数据文件。");
+        return;
+      }
+      var board = doc.backend && doc.backend.leaderboard;
+      var parts = ["登录口令"];
+      if (doc.web.config) { parts.push("同步配置"); }
+      if (board) { parts.push("排行榜 " + Object.keys(board.entries || {}).length + " 人"); }
+      if (doc.web.metrics) { parts.push("运行指标"); }
+      armMove(file, new Date((doc.created_at || 0) * 1000).toLocaleString() + " 导出的，里面有" +
+        parts.join("、") + "。导入会换掉这台上现有的，之后用那台服务器的口令登录。");
+    });
+  }
+
+  function doImport() {
+    if (!moving) { return; }
+    var go = el("move-go");
+    hideAlert(el("move-alert"));
+    setBusy(go, true);
+    go.textContent = "导入中…";
+    api("/api/import-all", { method: "PUT", headers: { "Content-Type": "application/json" }, body: moving }).then(function (r) {
+      setBusy(go, false);
+      go.textContent = "确定，换掉这台的数据";
+      if (r.status === 200 || r.status === 401) {
+        armMove(null);
+        stopPolling();
+        showAlert(el("login-notice"), r.status === 401 ? "会话过期了，请重新登录。"
+          : "导入好了，用原来那台服务器的口令登录。" +
+            (r.body && r.body.backend === "skipped" ? "这台没有排行榜后端，排行榜没导入。" : ""));
+        setView(VIEW_LOGIN);
+        return;
+      }
+      showAlert(el("move-alert"), describe(r, "导入"));
+    });
   }
 
   /* ── 接线 ─────────────────────────────────────────────────────────────── */
@@ -1227,6 +1309,14 @@ figcaption { margin-top: var(--sp-2); }
     el("export-secrets").focus();
   });
   el("export-secrets-go").addEventListener("click", function () { doExport(el("export-secrets-go")); });
+  el("move-export").addEventListener("click", function () { doExport(el("move-export")); });
+  el("move-import").addEventListener("click", function () { el("move-file").click(); });
+  el("move-file").addEventListener("change", onPickMove);
+  el("move-go").addEventListener("click", doImport);
+  el("move-no").addEventListener("click", function () {
+    armMove(null);
+    el("move-import").focus();
+  });
 
   /* 标签页不在前台就别轮询：一个开着不看的看板没必要一直花 /api/* 的配额，
      切回来时立刻补一次。 */

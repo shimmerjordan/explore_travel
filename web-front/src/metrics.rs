@@ -50,6 +50,8 @@ const FIXED_ROUTES: &[&str] = &[
     "/api/config",
     "/api/metrics",
     "/api/export",
+    "/api/export-all",
+    "/api/import-all",
     // The console shell. It is the only route served WITHOUT a session, so
     // folding it into the catch-all bucket would make "someone is poking at the
     // login page" indistinguishable from ordinary asset traffic -- and at ~50 KB
@@ -202,6 +204,9 @@ struct Inner {
 }
 
 pub struct Metrics {
+    /// One `metrics.json` write at a time: the sampler and an import share its
+    /// temporary file.
+    writing: Mutex<()>,
     dir: PathBuf,
     inner: Mutex<Inner>,
 }
@@ -209,6 +214,7 @@ pub struct Metrics {
 impl Metrics {
     pub fn new(dir: PathBuf) -> Metrics {
         Metrics {
+            writing: Mutex::new(()),
             dir,
             inner: Mutex::new(Inner {
                 p: Persisted::default(),
@@ -399,8 +405,22 @@ impl Metrics {
     /// that shape -- `record` runs on every request from every worker, and a
     /// disk write inside that critical section would stall all of them.
     pub fn persist(&self) -> Result<(), String> {
+        let _one = self.writing.lock().unwrap();
         let p = self.copy_persisted();
         write_json(&self.dir, &p)
+    }
+
+    /// The counters and samples as `metrics.json` holds them, for the
+    /// whole-server export.
+    pub fn persisted_json(&self) -> Value {
+        serde_json::to_value(self.copy_persisted()).unwrap_or_default()
+    }
+
+    /// Take over another server's counters (checked with [`readable`]).
+    pub fn replace(&self, doc: Value) -> Result<(), String> {
+        let p = serde_json::from_value::<Persisted>(doc).map_err(|e| e.to_string())?;
+        self.inner.lock().unwrap().p = sanitise(p);
+        self.persist()
     }
 
     /// The two locked accessors the readers above are built from.
@@ -543,6 +563,11 @@ fn normalise_route(path: &str) -> &'static str {
 /// `normalise_route` (a file written by an older build, or edited by hand on
 /// the NAS, could otherwise reintroduce unbounded keys) and the sample list
 /// back down to the cap.
+/// Whether `doc` is something [`Metrics::replace`] can take.
+pub fn readable(doc: &Value) -> bool {
+    Persisted::deserialize(doc).is_ok()
+}
+
 fn sanitise(p: Persisted) -> Persisted {
     let mut routes: BTreeMap<String, RouteStat> = BTreeMap::new();
     for (name, st) in p.routes.into_iter() {

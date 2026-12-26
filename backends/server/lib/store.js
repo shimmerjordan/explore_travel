@@ -41,19 +41,23 @@ class JsonStore {
     this._timer ??= setTimeout(() => this.flush(), this.debounceMs).unref();
   }
 
-  /** 马上写完再返回。写盘不占着主线程：同一个进程里还有组队的消息要转。 */
+  /**
+   * 马上写完再返回。写盘不占着主线程：同一个进程里还有组队的消息要转。
+   * @returns {Promise<boolean>} 盘上是不是最新的了
+   */
   async flush() {
     clearTimeout(this._timer);
     this._timer = null;
     // 同时只写一份，不然两份会往同一个临时文件里掺。
     while (this._writing) await this._writing;
-    if (!this._dirty) return;
+    if (!this._dirty) return true;
     this._dirty = false;
     this._writing = this._write();
     const ok = await this._writing;
     this._writing = null;
     // 磁盘满了之类的，过会儿再试，别等到下次有人交成绩。
     if (!ok) this.save();
+    return ok;
   }
 
   async _write() {

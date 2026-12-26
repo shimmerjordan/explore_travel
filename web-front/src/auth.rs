@@ -14,6 +14,11 @@ pub fn hash_password(pw: &[u8]) -> Result<String, String> {
 }
 
 /// Verify a password against a previously stored Argon2id PHC string.
+pub fn is_password_hash(phc: &str) -> bool {
+    PasswordHash::new(phc).is_ok_and(|h| h.hash.is_some())
+}
+
+/// Constant-time check of `pw` against a PHC string; false for anything that is not one.
 pub fn verify_password(phc: &str, pw: &[u8]) -> bool {
     match PasswordHash::new(phc) {
         Ok(parsed) => Argon2::default().verify_password(pw, &parsed).is_ok(),

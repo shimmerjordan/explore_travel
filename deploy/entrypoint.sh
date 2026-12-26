@@ -78,5 +78,10 @@ migrate_one "$BACKEND_DIR" "$BACKEND_UID:$BACKEND_GID" \
 chown "$WEB_UID:$WEB_GID" "$WEB_DIR"
 chown "$BACKEND_UID:$BACKEND_GID" "$BACKEND_DIR"
 
+# 管理页「导出 / 导入全部数据」要跟后端说话：走本机回环，带一个每次启动随机生成的口令。
+# 后端的 48081 是对外开的，没有这个口令（和不是本机来的）一律当没有这个接口。
+export EJ_INTERNAL_TOKEN="${EJ_INTERNAL_TOKEN:-$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
+export EJ_BACKEND_URL="${EJ_BACKEND_URL:-http://127.0.0.1:${PORT:-48081}}"
+
 log "web-front → $WEB_DIR (${WEB_UID}) · backend → $BACKEND_DIR (${BACKEND_UID})"
 exec /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf

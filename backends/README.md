@@ -54,6 +54,7 @@ curl http://localhost:48081/api/status      # 模块状态/内存/在线人数
 |---|---|---|
 | `PORT` / `HOST` | `48081` / `0.0.0.0` | 监听地址 |
 | `DATA_DIR` | `/data` | 排行榜持久化目录（compose 已挂 volume） |
+| `EJ_INTERNAL_TOKEN` | 空 | 合并镜像里 entrypoint 每次启动随机生成，不用设。有它时多出 `GET/PUT /internal/data`（整份榜单拿走、换上），只认本机回环来的、带这个口令的请求，给 `/admin` 的「换服务器」用；单独部署没有这两个接口 |
 | `EJ_MODULE_LEADERBOARD` / `EJ_MODULE_GROUP` | 都开 | 只想跑其中一半时设 `0`（也接受 `false`/`no`/`off`）。关掉的模块**不会被构造**，不占内存也不注册路由：排行榜关了 `/entries` 返回 404，组队关了 WS 升级被拒。两个都关会**拒绝启动并以非零码退出**——带零个模块占着端口会通过健康检查却对一切真实请求返回 404，那是最难排查的一种故障。值拼错时保持启用并告警，因为「你想关的还在跑」比「你想要的悄悄没了」容易发现 |
 | `TRUST_PROXY` | 关 | 限流按来源 IP 分桶。从本机或内网连过来的（cloudflared、frpc、同一台机器上的 nginx）不用设，总会看 `CF-Connecting-IP`/`X-Forwarded-For`；反代在公网另一台机器上时才要设 `1`。端口直接放到公网时**别设**，否则谁都能自己编一个来源 |
 | `LB_WRITE_TOKEN` | 空 | 设置后 `POST /entries` 需 `Authorization: Bearer`；读接口始终公开 |

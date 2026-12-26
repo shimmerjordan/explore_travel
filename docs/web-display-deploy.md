@@ -232,6 +232,25 @@ sudo chown -R 65532:65532 /share/Web/ej_data/front
 > 但它以 `node`（UID **1000**）运行，`chown` 的 UID 与这里不同。部署见
 > [self-host.md](self-host.md)。
 
+### 换服务器
+
+`/admin` 页底的「换服务器」把整台打成一个 JSON 文件：登录口令（哈希与派生盐）、配置密文、
+运行指标，以及合并镜像里 `ej-backend` 的排行榜。
+
+1. 旧服务器 `/admin` 点**导出全部数据**
+2. 新服务器部署好，用 `admin`/`admin` 登录 `/admin`，点**导入全部数据**，选那个文件；先列出
+   里面有什么，确认后才换
+3. 之后用**旧服务器的口令**登录；手机 App 里把服务器地址改到新的那台（地址不变就不用改）
+4. 停掉旧服务器，删掉导出的文件
+
+配置在文件里一直是加密的，只有旧口令解得开。换之前，新服务器上原有的文件留一份在
+`web/pre-import-*/`（排行榜在 `backend/leaderboard.json.pre-import-*`）。有一样读不懂就什么都
+不换。`web/app/` 里手动放的安装包和 `server.json` 不在文件里，需要的话自己拷。
+
+接口是 `GET /api/export-all` 和 `PUT /api/import-all`（要登录）。两个服务之间走容器内回环，
+口令由 entrypoint 每次启动随机生成（`EJ_INTERNAL_TOKEN`、`EJ_BACKEND_URL`，不用配）；
+单独跑 web-front 时导出里没有排行榜。
+
 ---
 
 ## B. 第一次登录
@@ -407,8 +426,8 @@ curl -s "localhost:48080/api/export?what=config"  -H "Authorization: Bearer $T" 
 curl -s "localhost:48080/api/export?what=metrics" -H "Authorization: Bearer $T"   # CSV
 ```
 
-**默认脱敏**，凭据字段为 `null`。只有精确 `&secrets=1` 才输出明文（用于迁到另一台
-NAS），而且那一次会在服务端日志里留下一条 `AUDIT:` 记录。
+**默认脱敏**，凭据字段为 `null`。只有精确 `&secrets=1` 才输出明文，而且那一次会在
+服务端日志里留下一条 `AUDIT:` 记录。迁到另一台服务器用[换服务器](#换服务器)，不用导明文。
 
 ---
 

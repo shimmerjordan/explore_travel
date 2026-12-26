@@ -96,6 +96,49 @@ pub fn save(dir: &Path, key: &[u8; 32], plaintext: &[u8]) -> Result<(), String> 
     crate::atomic_file::commit(&tmp_path, &path)
 }
 
+/// Whether `doc` is an envelope `load` could open with the right key.
+pub fn is_envelope(doc: &serde_json::Value) -> bool {
+    Envelope::deserialize(doc).is_ok_and(|e| {
+        STANDARD.decode(&e.nonce_b64).is_ok_and(|n| n.len() == NONCE_LEN)
+            && STANDARD.decode(&e.ct_b64).is_ok()
+    })
+}
+
+/// The stored envelope, still encrypted, for the whole-server export. `None`
+/// when there is none -- including when the file is something else (the old
+/// settings file, or damage), which is logged and left where it is.
+pub fn read_envelope(dir: &Path) -> Result<Option<serde_json::Value>, String> {
+    let path = dir.join(FILE_NAME);
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let doc = serde_json::from_str::<serde_json::Value>(&text).ok().filter(is_envelope);
+    if doc.is_none() {
+        eprintln!("WARN: {} is not a config envelope; not exported", path.display());
+    }
+    Ok(doc)
+}
+
+/// Store an envelope that came from another server, as it is.
+pub fn write_envelope(dir: &Path, envelope: &serde_json::Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(envelope).map_err(|e| e.to_string())?;
+    let tmp_path = dir.join(format!("{FILE_NAME}.tmp"));
+    crate::atomic_file::write_tmp(&tmp_path, text.as_bytes())?;
+    crate::atomic_file::commit(&tmp_path, &dir.join(FILE_NAME))
+}
+
+/// Forget the stored config. An old server settings file at that path stays.
+pub fn remove(dir: &Path) -> Result<(), String> {
+    let path = dir.join(FILE_NAME);
+    match fs::read_to_string(&path) {
+        Ok(t) if looks_like_server_settings(&t) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display())),
+    }
+}
+
 /// Read and decrypt `dir/config.json`.
 ///
 /// `Ok(None)` means "no config has ever been saved" -- a normal, common

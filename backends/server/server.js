@@ -16,6 +16,7 @@
 //
 // Everything is configured via environment variables — see README.md.
 
+const crypto = require('node:crypto');
 const http = require('node:http');
 const { parse: parseUrl } = require('node:url');
 const { Router, sendJson } = require('./lib/router');
@@ -26,6 +27,9 @@ const cfg = {
   host: process.env.HOST || '0.0.0.0',
   dataDir: process.env.DATA_DIR || '/data',
   trustProxy: process.env.TRUST_PROXY === '1',
+  // 同一个容器里的管理页 (web-front) 做整机导出导入时用的口令，entrypoint 每次启动随机生成。
+  // 单独部署没有它，/internal/data 就不存在。
+  internalToken: process.env.EJ_INTERNAL_TOKEN || '',
   // leaderboard
   lbWriteToken: process.env.LB_WRITE_TOKEN || '',
   lbReadsPerMin: Number(process.env.LB_READS_PER_MIN || 60),
@@ -108,6 +112,53 @@ router.add('GET', '/api/status', (req, res) => {
     ),
   });
 });
+
+// 整机导出 / 导入：所有模块的数据一次拿走、一次换上。端口是对外开的，所以只认本机来的、
+// 带着这次启动的口令的；别的一律当成没有这个地址。
+if (cfg.internalToken) {
+  const secret = Buffer.from(`Bearer ${cfg.internalToken}`);
+  const local = (req, res) => {
+    const given = Buffer.from(req.headers.authorization || '');
+    const from = req.socket.remoteAddress;
+    if (
+      ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(from) &&
+      given.length === secret.length &&
+      crypto.timingSafeEqual(given, secret)
+    ) {
+      return true;
+    }
+    sendJson(res, 404, { error: 'not found' });
+    return false;
+  };
+  const movable = MODULES.filter((m) => m.exportData);
+  router.add(
+    'GET',
+    '/internal/data',
+    (req, res) => sendJson(res, 200, Object.fromEntries(movable.map((m) => [m.name, m.exportData()]))),
+    { before: local },
+  );
+  router.add(
+    'PUT',
+    '/internal/data',
+    async (req, res, { body }) => {
+      let data;
+      try {
+        data = JSON.parse(body.toString('utf8'));
+      } catch {
+        return sendJson(res, 400, { error: 'malformed JSON' });
+      }
+      const parts = movable.filter((m) => data?.[m.name] !== undefined);
+      // 先全部看过一遍，有一样不对就什么都不动。
+      for (const m of parts) {
+        const bad = m.checkData(data[m.name]);
+        if (bad) return sendJson(res, 400, { error: `${m.name}: ${bad}` });
+      }
+      for (const m of parts) await m.importData(data[m.name]);
+      sendJson(res, 200, { imported: parts.map((m) => m.name) });
+    },
+    { before: local, maxBody: 48 * 1048576 },
+  );
+}
 
 const server = http.createServer(async (req, res) => {
   if (plain.delete(req.socket)) plain.add(req.socket);

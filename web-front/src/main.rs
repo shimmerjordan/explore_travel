@@ -2,6 +2,7 @@ mod admin_file;
 mod app_release;
 mod atomic_file;
 mod auth;
+mod backend;
 mod config;
 mod config_store;
 mod dashboard;
@@ -15,6 +16,7 @@ mod session;
 mod static_files;
 #[cfg(test)]
 mod testdir;
+mod transfer;
 
 use admin_file::AdminFile;
 use config::Config;
@@ -65,6 +67,8 @@ struct AppState {
     cfg: Config,
     limiter: Mutex<Limiter>,
     dav: ureq::Agent,
+    /// The backend next door, for the whole-server export and import.
+    backend: Option<backend::Backend>,
     site: static_files::Site,
     sessions: session::Sessions,
     admin: Mutex<AdminFile>,
@@ -172,6 +176,7 @@ fn main() {
         cfg,
         limiter: Mutex::new(Limiter::new()),
         dav: proxy::agent(),
+        backend: backend::Backend::from_env(),
         config_write: Mutex::new(()),
         metrics: metrics::Metrics::load_or_new(data_dir.clone()),
         started: Instant::now(),
@@ -609,11 +614,12 @@ fn compress(req: &Request, mut out: Out) -> Out {
 }
 
 /// How much request body a route may read; `None` for routes that take none.
-/// Everything but `PUT /api/config` is a small fixed-shape JSON object (or a
-/// PROPFIND's property list).
+/// Everything but `PUT /api/config` and `PUT /api/import-all` is a small
+/// fixed-shape JSON object (or a PROPFIND's property list).
 fn body_cap(method: &str, path: &str) -> Option<u64> {
     match (method, path) {
         ("PUT", "/api/config") => Some(config_store::MAX_CONFIG_BYTES as u64),
+        ("PUT", "/api/import-all") => Some(transfer::MAX_BYTES as u64),
         ("POST", "/api/session") | ("PUT", "/api/password") => Some(MAX_API_BODY),
         ("PROPFIND", p) if p.starts_with("/proxy/dav") => Some(MAX_API_BODY),
         _ => None,
@@ -635,6 +641,8 @@ fn route(state: &AppState, req: &Request, method: &str, path: &str, query: &str,
         ("PUT", "/api/config") => handle_put_config(state, req, body),
         ("GET", "/api/metrics") => handle_metrics(state, req),
         ("GET", "/api/export") => handle_export(state, req, query),
+        ("GET", "/api/export-all") => handle_export_all(state, req),
+        ("PUT", "/api/import-all") => handle_import_all(state, req, body),
         // Any read verb under this prefix. Must sit above the static fallback,
         // and above the `/proxy/` JSON-404 arm, or a PROPFIND would never
         // reach it.
@@ -1163,6 +1171,86 @@ fn handle_export(state: &AppState, req: &Request, query: &str) -> Out {
     )
 }
 
+/// `GET /api/export-all`: the whole server in one file, to move it elsewhere
+/// (see `transfer`). It carries the password hash, so it is logged like the
+/// cleartext export.
+fn handle_export_all(state: &AppState, req: &Request) -> Out {
+    if !has_valid_session(state, req) {
+        return no_store(Out::json(401, json!({"error":"unauthorized"})));
+    }
+    // The backend first, with no lock held: it is a network call.
+    let backend = match state.backend.as_ref().map(backend::Backend::export).transpose() {
+        Ok(b) => b,
+        Err((status, e)) => return no_store(Out::json(status, json!({"error": e}))),
+    };
+    let package = {
+        // Both locks, so the password hash and the ciphertext are of the same moment.
+        let admin = state.admin.lock().unwrap();
+        let _config = state.config_write.lock().unwrap();
+        let config = match config_store::read_envelope(Path::new(&state.cfg.data_dir)) {
+            Ok(c) => c,
+            Err(e) => return server_error("export-all: config", &e),
+        };
+        let web = transfer::Web {
+            admin: admin.clone(),
+            config,
+            metrics: Some(state.metrics.persisted_json()),
+        };
+        transfer::Package::new(web, backend)
+    };
+    let body = match serde_json::to_vec(&package) {
+        Ok(b) => b,
+        Err(e) => return server_error("export-all: serialize", &e.to_string()),
+    };
+    eprintln!("AUDIT: whole-server export served to a valid session from {}", client_ip(state, req));
+    no_store(Out::bytes(200, "application/json; charset=utf-8", body))
+        .with("Content-Disposition", &export::attachment("explore-journal-all.json"))
+}
+
+/// `PUT /api/import-all`: replace this server's data with a whole-server export.
+/// Everything is checked before anything changes; the backend goes first, so
+/// that its refusal leaves this side untouched. Afterwards the old server's
+/// password is the password, and every session is gone.
+fn handle_import_all(state: &AppState, req: &Request, body: &[u8]) -> Out {
+    if !has_valid_session(state, req) {
+        return no_store(Out::json(401, json!({"error":"unauthorized"})));
+    }
+    let package = match transfer::read(body) {
+        Ok(p) => p,
+        Err(e) => return no_store(Out::json(400, json!({"error": e}))),
+    };
+    let backend = match (&state.backend, &package.backend) {
+        (_, None) => "none",
+        (None, Some(_)) => "skipped",
+        (Some(b), Some(data)) => {
+            if let Err((status, e)) = b.import(data) {
+                return no_store(Out::json(status, json!({"error": e})));
+            }
+            "imported"
+        }
+    };
+
+    let dir = Path::new(&state.cfg.data_dir);
+    {
+        // Same order as a password change: `admin` → `config_write` → `sessions`.
+        let mut admin = state.admin.lock().unwrap();
+        let _config = state.config_write.lock().unwrap();
+        match transfer::apply(dir, &package.web) {
+            Ok(kept) => println!("imported a server; what was here is in {}", kept.display()),
+            Err(e) => return server_error("import-all", &e),
+        }
+        *admin = package.web.admin;
+        state.sessions.revoke_all();
+    }
+    if let Some(doc) = package.web.metrics {
+        if let Err(e) = state.metrics.replace(doc) {
+            eprintln!("WARN: import-all: metrics: {e}");
+        }
+    }
+    no_store(Out::json(200, json!({"ok": true, "backend": backend})))
+        .with("Set-Cookie", "ej_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+}
+
 /// `GET|HEAD|PROPFIND|OPTIONS /proxy/dav/<path>`: read the user's own WebDAV
 /// through this server, because the browser cannot.
 ///
@@ -1387,6 +1475,7 @@ mod tests {
             cfg: config::Config::default(),
             limiter: Mutex::new(Limiter::new()),
             dav: proxy::agent(),
+            backend: None,
             sessions: session::Sessions::new(60),
             admin: Mutex::new(AdminFile {
                 v: 1,
@@ -1613,6 +1702,101 @@ mod tests {
         ] {
             assert_eq!(ip(cf, xff).as_deref(), want, "{cf:?} {xff:?}");
         }
+    }
+
+    /// The whole server moves over HTTP: the backend's refusal leaves this
+    /// side alone, and after a good import only the old password works.
+    #[test]
+    fn a_whole_server_is_exported_and_imported() {
+        use std::io::Read;
+        // Whatever it is sent, the fake backend answers with this.
+        fn backend(status: &'static str, body: &'static str) -> backend::Backend {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            thread::spawn(move || {
+                for s in l.incoming() {
+                    let mut s = s.unwrap();
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 65536];
+                    // Read the whole request before answering it.
+                    loop {
+                        let n = s.read(&mut buf).unwrap();
+                        got.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&got);
+                        let Some(head) = text.find("\r\n\r\n") else { continue };
+                        let want = text[..head]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_owned))
+                            .map_or(0, |v| v.parse::<usize>().unwrap());
+                        if n == 0 || got.len() >= head + 4 + want {
+                            break;
+                        }
+                    }
+                    write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        .unwrap();
+                }
+            });
+            backend::Backend::new(url, "t".into())
+        }
+
+        // A server in its own data directory, logged in, with `password`.
+        fn server(dir: &Path, password: &[u8], b: backend::Backend) -> (std::net::SocketAddr, String) {
+            let mut a = admin_file::load_or_init(dir).unwrap();
+            a.password_phc = auth::hash_password(password).unwrap();
+            a.is_default = false;
+            admin_file::save(dir, &a).unwrap();
+            let mut state = test_state();
+            state.cfg.data_dir = dir.to_str().unwrap().into();
+            state.admin = Mutex::new(a);
+            state.backend = Some(b);
+            let token = state.sessions.create([0; 32]);
+            (start(state), token)
+        }
+
+        // Status line, headers and body of one request.
+        fn call(addr: std::net::SocketAddr, head: &str, token: &str, body: &[u8]) -> (String, Vec<u8>) {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let head = format!(
+                "{head} HTTP/1.1\r\nHost: x\r\nCookie: ej_session={token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(body).unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).unwrap();
+            let split = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            (String::from_utf8_lossy(&got[..split]).into_owned(), got[split + 4..].to_vec())
+        }
+
+        let (from, to) = (testdir::TestDir::new(), testdir::TestDir::new());
+        let (old, token) = server(&from, b"old server password", backend("200 OK", r#"{"leaderboard":{}}"#));
+        let (head, package) = call(old, "GET /api/export-all", &token, b"");
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("explore-journal-all.json"), "{head}");
+        let doc: Value = serde_json::from_slice(&package).unwrap();
+        assert_eq!(doc["backend"], json!({"leaderboard": {}}));
+
+        // The backend says no: nothing here changes, the session stays.
+        let refusal = backend("400 Bad Request", r#"{"error":"leaderboard: pins invalid"}"#);
+        let (new, token) = server(&to, b"new server password", refusal);
+        let (head, body) = call(new, "PUT /api/import-all", &token, &package);
+        assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+        assert!(String::from_utf8_lossy(&body).contains("pins invalid"));
+        let kept = admin_file::load_or_init(&to).unwrap();
+        assert!(auth::verify_password(&kept.password_phc, b"new server password"));
+
+        let (new, token) = server(&to, b"new server password", backend("200 OK", r#"{"imported":["leaderboard"]}"#));
+        let (head, body) = call(new, "PUT /api/import-all", &token, &package);
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("Max-Age=0"), "{head}");
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"ok": true, "backend": "imported"}));
+        let (head, _) = call(new, "GET /api/metrics", &token, b"");
+        assert!(head.starts_with("HTTP/1.1 401"), "the old session must be gone: {head}");
+        let login = |p: &str| {
+            let body = format!(r#"{{"username":"admin","password":"{p}"}}"#);
+            call(new, "POST /api/session", "", body.as_bytes()).0
+        };
+        assert!(login("new server password").starts_with("HTTP/1.1 401"));
+        assert!(login("old server password").starts_with("HTTP/1.1 200"));
     }
 
     /// Buckets must not share a counter: spending one to exhaustion has to

@@ -179,6 +179,8 @@ PUT    /api/config           配置 JSON 对象，≤ 256 KiB
 GET    /api/metrics          → 指标快照 + is_default_password
 GET    /api/export?what=config|metrics|all[&secrets=1]
                              脱敏是默认；只有精确 secrets=1 才输出明文凭据
+GET    /api/export-all       整台打成一个 JSON（换服务器用；配置仍是密文，含排行榜）
+PUT    /api/import-all       用那个文件换掉本机数据；成功后用原来那台的口令登录
 
 PROPFIND|GET|HEAD|OPTIONS /proxy/dav/<path>   只读 WebDAV 代理（写动词 405）
 ```

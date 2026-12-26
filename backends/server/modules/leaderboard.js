@@ -15,6 +15,7 @@
 //   * 时间比现在晚 24 小时以上的不收，不然它会一直压着后来的
 //   * 总共占的地方有上限，满了不收新人，已经在榜上的照样更新
 
+const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { sendJson, sendCached } = require('../lib/router');
@@ -289,9 +290,38 @@ module.exports = function leaderboardModule(cfg) {
     },
   ];
 
+  const plain = (o) => o !== null && typeof o === 'object' && !Array.isArray(o);
+
   return {
     name: 'leaderboard',
     routes,
+    // 换服务器用（见 server.js 的 /internal/data）：整份带走，整份换上。
+    exportData: () => store.data,
+    checkData: (d) => {
+      if (!plain(d) || !plain(d.entries) || !plain(d.pins)) return 'entries / pins missing';
+      for (const [id, e] of Object.entries(d.entries)) {
+        const bad = validate(e) ?? (e.peerId === id ? null : 'peerId does not match its key');
+        if (bad) return `entry ${id.slice(0, 8)}: ${bad}`;
+      }
+      if (Object.values(d.pins).some((k) => typeof k !== 'string' || !k)) return 'pins invalid';
+      return null;
+    },
+    importData: async (d) => {
+      // 换之前的榜单原样留一份在旁边。
+      await store.flush();
+      const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+      await fs.promises.copyFile(store.file, `${store.file}.pre-import-${stamp}`).catch((e) => {
+        if (e.code !== 'ENOENT') throw e;
+      });
+      for (const [to, from] of [[entries, d.entries], [pins, d.pins]]) {
+        for (const k of Object.keys(to)) delete to[k];
+        Object.assign(to, from);
+      }
+      bytes = Object.values(entries).reduce((n, e) => n + sizeOf(e), 0);
+      changed();
+      if (!(await store.flush())) throw new Error('could not write leaderboard.json');
+      log.info('lb', `imported ${Object.keys(entries).length} entries`);
+    },
     status: () => ({
       peers: Object.keys(entries).length,
       memoryMb: +(bytes / 1048576).toFixed(1),
