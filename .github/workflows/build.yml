@@ -314,8 +314,9 @@ jobs:
           VOL=ej-mig-ci
           docker volume rm "$VOL" >/dev/null 2>&1 || true
           docker volume create "$VOL" >/dev/null
+          # admin.json 得是 web-front 读得懂的样子：读不懂它会拒绝启动，容器永远起不来。
           docker run --rm -v "$VOL:/d" alpine sh -c '
-            printf "{}" > /d/admin.json
+            printf "{\"v\":1,\"username\":\"admin\",\"password_phc\":\"x\",\"key_salt_b64\":\"AAAA\",\"is_default\":false}" > /d/admin.json
             printf "{}" > /d/config.json
             printf "[{\"peerId\":\"pre-merge\"}]" > /d/leaderboard.json'
           docker run -d --name ej-mig-ci -v "$VOL:/data" ej-app:smoke-amd64 >/dev/null
@@ -323,8 +324,11 @@ jobs:
             [ "$(docker inspect -f '{{.State.Health.Status}}' ej-mig-ci)" = healthy ] && break
             sleep 1
           done
-          docker logs ej-mig-ci 2>&1 | grep -q '发现合并前的数据布局' \
-            || { echo "::error::迁移没有触发"; docker logs ej-mig-ci; exit 1; }
+          # 日志整段取出来再查：pipefail 下的 `docker logs | grep -q` 会误报（grep 一匹配
+          # 就退出，还在写的 docker logs 吃到 SIGPIPE，整条管道算失败）。
+          logs() { docker logs ej-mig-ci 2>&1; }
+          grep -q '发现合并前的数据布局' <<<"$(logs)" \
+            || { echo "::error::迁移没有触发"; logs; exit 1; }
           docker exec ej-mig-ci test -f /data/web/admin.json
           docker exec ej-mig-ci test -f /data/backend/leaderboard.json
           docker exec ej-mig-ci sh -c 'grep -q pre-merge /data/backend/leaderboard.json' \
@@ -337,7 +341,7 @@ jobs:
           # 目标已存在时不覆盖，旧文件原地留着让人自己看
           docker exec ej-mig-ci sh -c 'printf "{}" > /data/leaderboard.json'
           docker restart ej-mig-ci >/dev/null; sleep 6
-          docker logs ej-mig-ci 2>&1 | tail -20 | grep -q '跳过 leaderboard.json' \
+          grep -q '跳过 leaderboard.json' <<<"$(logs)" \
             || { echo "::error::目标已存在时没有跳过，可能覆盖了数据"; exit 1; }
           docker rm -f ej-mig-ci >/dev/null
           docker volume rm "$VOL" >/dev/null
@@ -685,7 +689,8 @@ jobs:
   ios:
     name: iOS IPA
     needs: [version, test]
-    runs-on: macos-14
+    # macos-14 镜像已经下线，留着它这个 job 一开始就会被取消。
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
