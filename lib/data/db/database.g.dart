@@ -5501,6 +5501,470 @@ class MergedTripsCompanion extends UpdateCompanion<MergedTrip> {
   }
 }
 
+class $LocalMetaTable extends LocalMeta
+    with TableInfo<$LocalMetaTable, LocalMetaRow> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $LocalMetaTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _keyMeta = const VerificationMeta('key');
+  @override
+  late final GeneratedColumn<String> key = GeneratedColumn<String>(
+      'key', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _valueMeta = const VerificationMeta('value');
+  @override
+  late final GeneratedColumn<String> value = GeneratedColumn<String>(
+      'value', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  @override
+  List<GeneratedColumn> get $columns => [key, value];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'local_meta';
+  @override
+  VerificationContext validateIntegrity(Insertable<LocalMetaRow> instance,
+      {bool isInserting = false}) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('key')) {
+      context.handle(
+          _keyMeta, key.isAcceptableOrUnknown(data['key']!, _keyMeta));
+    } else if (isInserting) {
+      context.missing(_keyMeta);
+    }
+    if (data.containsKey('value')) {
+      context.handle(
+          _valueMeta, value.isAcceptableOrUnknown(data['value']!, _valueMeta));
+    } else if (isInserting) {
+      context.missing(_valueMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {key};
+  @override
+  LocalMetaRow map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return LocalMetaRow(
+      key: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}key'])!,
+      value: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}value'])!,
+    );
+  }
+
+  @override
+  $LocalMetaTable createAlias(String alias) {
+    return $LocalMetaTable(attachedDatabase, alias);
+  }
+}
+
+class LocalMetaRow extends DataClass implements Insertable<LocalMetaRow> {
+  final String key;
+  final String value;
+  const LocalMetaRow({required this.key, required this.value});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['key'] = Variable<String>(key);
+    map['value'] = Variable<String>(value);
+    return map;
+  }
+
+  LocalMetaCompanion toCompanion(bool nullToAbsent) {
+    return LocalMetaCompanion(
+      key: Value(key),
+      value: Value(value),
+    );
+  }
+
+  factory LocalMetaRow.fromJson(Map<String, dynamic> json,
+      {ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return LocalMetaRow(
+      key: serializer.fromJson<String>(json['key']),
+      value: serializer.fromJson<String>(json['value']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'key': serializer.toJson<String>(key),
+      'value': serializer.toJson<String>(value),
+    };
+  }
+
+  LocalMetaRow copyWith({String? key, String? value}) => LocalMetaRow(
+        key: key ?? this.key,
+        value: value ?? this.value,
+      );
+  LocalMetaRow copyWithCompanion(LocalMetaCompanion data) {
+    return LocalMetaRow(
+      key: data.key.present ? data.key.value : this.key,
+      value: data.value.present ? data.value.value : this.value,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('LocalMetaRow(')
+          ..write('key: $key, ')
+          ..write('value: $value')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(key, value);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is LocalMetaRow &&
+          other.key == this.key &&
+          other.value == this.value);
+}
+
+class LocalMetaCompanion extends UpdateCompanion<LocalMetaRow> {
+  final Value<String> key;
+  final Value<String> value;
+  final Value<int> rowid;
+  const LocalMetaCompanion({
+    this.key = const Value.absent(),
+    this.value = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  LocalMetaCompanion.insert({
+    required String key,
+    required String value,
+    this.rowid = const Value.absent(),
+  })  : key = Value(key),
+        value = Value(value);
+  static Insertable<LocalMetaRow> custom({
+    Expression<String>? key,
+    Expression<String>? value,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (key != null) 'key': key,
+      if (value != null) 'value': value,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  LocalMetaCompanion copyWith(
+      {Value<String>? key, Value<String>? value, Value<int>? rowid}) {
+    return LocalMetaCompanion(
+      key: key ?? this.key,
+      value: value ?? this.value,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (key.present) {
+      map['key'] = Variable<String>(key.value);
+    }
+    if (value.present) {
+      map['value'] = Variable<String>(value.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('LocalMetaCompanion(')
+          ..write('key: $key, ')
+          ..write('value: $value, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $FogSyncBasesTable extends FogSyncBases
+    with TableInfo<$FogSyncBasesTable, FogSyncBase> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $FogSyncBasesTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _targetMeta = const VerificationMeta('target');
+  @override
+  late final GeneratedColumn<String> target = GeneratedColumn<String>(
+      'target', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _nameMeta = const VerificationMeta('name');
+  @override
+  late final GeneratedColumn<String> name = GeneratedColumn<String>(
+      'name', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _tagMeta = const VerificationMeta('tag');
+  @override
+  late final GeneratedColumn<String> tag = GeneratedColumn<String>(
+      'tag', aliasedName, false,
+      type: DriftSqlType.string,
+      requiredDuringInsert: false,
+      defaultValue: const Constant(''));
+  static const VerificationMeta _contentMeta =
+      const VerificationMeta('content');
+  @override
+  late final GeneratedColumn<Uint8List> content = GeneratedColumn<Uint8List>(
+      'content', aliasedName, false,
+      type: DriftSqlType.blob, requiredDuringInsert: true);
+  @override
+  List<GeneratedColumn> get $columns => [target, name, tag, content];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'fog_sync_bases';
+  @override
+  VerificationContext validateIntegrity(Insertable<FogSyncBase> instance,
+      {bool isInserting = false}) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('target')) {
+      context.handle(_targetMeta,
+          target.isAcceptableOrUnknown(data['target']!, _targetMeta));
+    } else if (isInserting) {
+      context.missing(_targetMeta);
+    }
+    if (data.containsKey('name')) {
+      context.handle(
+          _nameMeta, name.isAcceptableOrUnknown(data['name']!, _nameMeta));
+    } else if (isInserting) {
+      context.missing(_nameMeta);
+    }
+    if (data.containsKey('tag')) {
+      context.handle(
+          _tagMeta, tag.isAcceptableOrUnknown(data['tag']!, _tagMeta));
+    }
+    if (data.containsKey('content')) {
+      context.handle(_contentMeta,
+          content.isAcceptableOrUnknown(data['content']!, _contentMeta));
+    } else if (isInserting) {
+      context.missing(_contentMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {target, name};
+  @override
+  FogSyncBase map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return FogSyncBase(
+      target: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}target'])!,
+      name: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}name'])!,
+      tag: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}tag'])!,
+      content: attachedDatabase.typeMapping
+          .read(DriftSqlType.blob, data['${effectivePrefix}content'])!,
+    );
+  }
+
+  @override
+  $FogSyncBasesTable createAlias(String alias) {
+    return $FogSyncBasesTable(attachedDatabase, alias);
+  }
+}
+
+class FogSyncBase extends DataClass implements Insertable<FogSyncBase> {
+  /// 云端目标（哪个网盘的哪个目录、对应哪个图层）。
+  final String target;
+
+  /// 瓦片文件名（世界迷雾的命名）。
+  final String name;
+
+  /// 远端的版本标签（ETag，或「大小-修改时间」）。
+  final String tag;
+
+  /// 世界迷雾格式的瓦片内容。
+  final Uint8List content;
+  const FogSyncBase(
+      {required this.target,
+      required this.name,
+      required this.tag,
+      required this.content});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['target'] = Variable<String>(target);
+    map['name'] = Variable<String>(name);
+    map['tag'] = Variable<String>(tag);
+    map['content'] = Variable<Uint8List>(content);
+    return map;
+  }
+
+  FogSyncBasesCompanion toCompanion(bool nullToAbsent) {
+    return FogSyncBasesCompanion(
+      target: Value(target),
+      name: Value(name),
+      tag: Value(tag),
+      content: Value(content),
+    );
+  }
+
+  factory FogSyncBase.fromJson(Map<String, dynamic> json,
+      {ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return FogSyncBase(
+      target: serializer.fromJson<String>(json['target']),
+      name: serializer.fromJson<String>(json['name']),
+      tag: serializer.fromJson<String>(json['tag']),
+      content: serializer.fromJson<Uint8List>(json['content']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'target': serializer.toJson<String>(target),
+      'name': serializer.toJson<String>(name),
+      'tag': serializer.toJson<String>(tag),
+      'content': serializer.toJson<Uint8List>(content),
+    };
+  }
+
+  FogSyncBase copyWith(
+          {String? target, String? name, String? tag, Uint8List? content}) =>
+      FogSyncBase(
+        target: target ?? this.target,
+        name: name ?? this.name,
+        tag: tag ?? this.tag,
+        content: content ?? this.content,
+      );
+  FogSyncBase copyWithCompanion(FogSyncBasesCompanion data) {
+    return FogSyncBase(
+      target: data.target.present ? data.target.value : this.target,
+      name: data.name.present ? data.name.value : this.name,
+      tag: data.tag.present ? data.tag.value : this.tag,
+      content: data.content.present ? data.content.value : this.content,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('FogSyncBase(')
+          ..write('target: $target, ')
+          ..write('name: $name, ')
+          ..write('tag: $tag, ')
+          ..write('content: $content')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(target, name, tag, $driftBlobEquality.hash(content));
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is FogSyncBase &&
+          other.target == this.target &&
+          other.name == this.name &&
+          other.tag == this.tag &&
+          $driftBlobEquality.equals(other.content, this.content));
+}
+
+class FogSyncBasesCompanion extends UpdateCompanion<FogSyncBase> {
+  final Value<String> target;
+  final Value<String> name;
+  final Value<String> tag;
+  final Value<Uint8List> content;
+  final Value<int> rowid;
+  const FogSyncBasesCompanion({
+    this.target = const Value.absent(),
+    this.name = const Value.absent(),
+    this.tag = const Value.absent(),
+    this.content = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  FogSyncBasesCompanion.insert({
+    required String target,
+    required String name,
+    this.tag = const Value.absent(),
+    required Uint8List content,
+    this.rowid = const Value.absent(),
+  })  : target = Value(target),
+        name = Value(name),
+        content = Value(content);
+  static Insertable<FogSyncBase> custom({
+    Expression<String>? target,
+    Expression<String>? name,
+    Expression<String>? tag,
+    Expression<Uint8List>? content,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (target != null) 'target': target,
+      if (name != null) 'name': name,
+      if (tag != null) 'tag': tag,
+      if (content != null) 'content': content,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  FogSyncBasesCompanion copyWith(
+      {Value<String>? target,
+      Value<String>? name,
+      Value<String>? tag,
+      Value<Uint8List>? content,
+      Value<int>? rowid}) {
+    return FogSyncBasesCompanion(
+      target: target ?? this.target,
+      name: name ?? this.name,
+      tag: tag ?? this.tag,
+      content: content ?? this.content,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (target.present) {
+      map['target'] = Variable<String>(target.value);
+    }
+    if (name.present) {
+      map['name'] = Variable<String>(name.value);
+    }
+    if (tag.present) {
+      map['tag'] = Variable<String>(tag.value);
+    }
+    if (content.present) {
+      map['content'] = Variable<Uint8List>(content.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('FogSyncBasesCompanion(')
+          ..write('target: $target, ')
+          ..write('name: $name, ')
+          ..write('tag: $tag, ')
+          ..write('content: $content, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$AppDb extends GeneratedDatabase {
   _$AppDb(QueryExecutor e) : super(e);
   $AppDbManager get managers => $AppDbManager(this);
@@ -5516,6 +5980,8 @@ abstract class _$AppDb extends GeneratedDatabase {
   late final $PlacesTable places = $PlacesTable(this);
   late final $VisitsTable visits = $VisitsTable(this);
   late final $MergedTripsTable mergedTrips = $MergedTripsTable(this);
+  late final $LocalMetaTable localMeta = $LocalMetaTable(this);
+  late final $FogSyncBasesTable fogSyncBases = $FogSyncBasesTable(this);
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -5532,7 +5998,9 @@ abstract class _$AppDb extends GeneratedDatabase {
         fogErases,
         places,
         visits,
-        mergedTrips
+        mergedTrips,
+        localMeta,
+        fogSyncBases
       ];
 }
 
@@ -8194,6 +8662,278 @@ typedef $$MergedTripsTableProcessedTableManager = ProcessedTableManager<
     (MergedTrip, BaseReferences<_$AppDb, $MergedTripsTable, MergedTrip>),
     MergedTrip,
     PrefetchHooks Function()>;
+typedef $$LocalMetaTableCreateCompanionBuilder = LocalMetaCompanion Function({
+  required String key,
+  required String value,
+  Value<int> rowid,
+});
+typedef $$LocalMetaTableUpdateCompanionBuilder = LocalMetaCompanion Function({
+  Value<String> key,
+  Value<String> value,
+  Value<int> rowid,
+});
+
+class $$LocalMetaTableFilterComposer
+    extends Composer<_$AppDb, $LocalMetaTable> {
+  $$LocalMetaTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get key => $composableBuilder(
+      column: $table.key, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get value => $composableBuilder(
+      column: $table.value, builder: (column) => ColumnFilters(column));
+}
+
+class $$LocalMetaTableOrderingComposer
+    extends Composer<_$AppDb, $LocalMetaTable> {
+  $$LocalMetaTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get key => $composableBuilder(
+      column: $table.key, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get value => $composableBuilder(
+      column: $table.value, builder: (column) => ColumnOrderings(column));
+}
+
+class $$LocalMetaTableAnnotationComposer
+    extends Composer<_$AppDb, $LocalMetaTable> {
+  $$LocalMetaTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get key =>
+      $composableBuilder(column: $table.key, builder: (column) => column);
+
+  GeneratedColumn<String> get value =>
+      $composableBuilder(column: $table.value, builder: (column) => column);
+}
+
+class $$LocalMetaTableTableManager extends RootTableManager<
+    _$AppDb,
+    $LocalMetaTable,
+    LocalMetaRow,
+    $$LocalMetaTableFilterComposer,
+    $$LocalMetaTableOrderingComposer,
+    $$LocalMetaTableAnnotationComposer,
+    $$LocalMetaTableCreateCompanionBuilder,
+    $$LocalMetaTableUpdateCompanionBuilder,
+    (LocalMetaRow, BaseReferences<_$AppDb, $LocalMetaTable, LocalMetaRow>),
+    LocalMetaRow,
+    PrefetchHooks Function()> {
+  $$LocalMetaTableTableManager(_$AppDb db, $LocalMetaTable table)
+      : super(TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$LocalMetaTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$LocalMetaTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$LocalMetaTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback: ({
+            Value<String> key = const Value.absent(),
+            Value<String> value = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              LocalMetaCompanion(
+            key: key,
+            value: value,
+            rowid: rowid,
+          ),
+          createCompanionCallback: ({
+            required String key,
+            required String value,
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              LocalMetaCompanion.insert(
+            key: key,
+            value: value,
+            rowid: rowid,
+          ),
+          withReferenceMapper: (p0) => p0
+              .map((e) => (e.readTable(table), BaseReferences(db, table, e)))
+              .toList(),
+          prefetchHooksCallback: null,
+        ));
+}
+
+typedef $$LocalMetaTableProcessedTableManager = ProcessedTableManager<
+    _$AppDb,
+    $LocalMetaTable,
+    LocalMetaRow,
+    $$LocalMetaTableFilterComposer,
+    $$LocalMetaTableOrderingComposer,
+    $$LocalMetaTableAnnotationComposer,
+    $$LocalMetaTableCreateCompanionBuilder,
+    $$LocalMetaTableUpdateCompanionBuilder,
+    (LocalMetaRow, BaseReferences<_$AppDb, $LocalMetaTable, LocalMetaRow>),
+    LocalMetaRow,
+    PrefetchHooks Function()>;
+typedef $$FogSyncBasesTableCreateCompanionBuilder = FogSyncBasesCompanion
+    Function({
+  required String target,
+  required String name,
+  Value<String> tag,
+  required Uint8List content,
+  Value<int> rowid,
+});
+typedef $$FogSyncBasesTableUpdateCompanionBuilder = FogSyncBasesCompanion
+    Function({
+  Value<String> target,
+  Value<String> name,
+  Value<String> tag,
+  Value<Uint8List> content,
+  Value<int> rowid,
+});
+
+class $$FogSyncBasesTableFilterComposer
+    extends Composer<_$AppDb, $FogSyncBasesTable> {
+  $$FogSyncBasesTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get target => $composableBuilder(
+      column: $table.target, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get name => $composableBuilder(
+      column: $table.name, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get tag => $composableBuilder(
+      column: $table.tag, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<Uint8List> get content => $composableBuilder(
+      column: $table.content, builder: (column) => ColumnFilters(column));
+}
+
+class $$FogSyncBasesTableOrderingComposer
+    extends Composer<_$AppDb, $FogSyncBasesTable> {
+  $$FogSyncBasesTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get target => $composableBuilder(
+      column: $table.target, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get name => $composableBuilder(
+      column: $table.name, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get tag => $composableBuilder(
+      column: $table.tag, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<Uint8List> get content => $composableBuilder(
+      column: $table.content, builder: (column) => ColumnOrderings(column));
+}
+
+class $$FogSyncBasesTableAnnotationComposer
+    extends Composer<_$AppDb, $FogSyncBasesTable> {
+  $$FogSyncBasesTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get target =>
+      $composableBuilder(column: $table.target, builder: (column) => column);
+
+  GeneratedColumn<String> get name =>
+      $composableBuilder(column: $table.name, builder: (column) => column);
+
+  GeneratedColumn<String> get tag =>
+      $composableBuilder(column: $table.tag, builder: (column) => column);
+
+  GeneratedColumn<Uint8List> get content =>
+      $composableBuilder(column: $table.content, builder: (column) => column);
+}
+
+class $$FogSyncBasesTableTableManager extends RootTableManager<
+    _$AppDb,
+    $FogSyncBasesTable,
+    FogSyncBase,
+    $$FogSyncBasesTableFilterComposer,
+    $$FogSyncBasesTableOrderingComposer,
+    $$FogSyncBasesTableAnnotationComposer,
+    $$FogSyncBasesTableCreateCompanionBuilder,
+    $$FogSyncBasesTableUpdateCompanionBuilder,
+    (FogSyncBase, BaseReferences<_$AppDb, $FogSyncBasesTable, FogSyncBase>),
+    FogSyncBase,
+    PrefetchHooks Function()> {
+  $$FogSyncBasesTableTableManager(_$AppDb db, $FogSyncBasesTable table)
+      : super(TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$FogSyncBasesTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$FogSyncBasesTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$FogSyncBasesTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback: ({
+            Value<String> target = const Value.absent(),
+            Value<String> name = const Value.absent(),
+            Value<String> tag = const Value.absent(),
+            Value<Uint8List> content = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              FogSyncBasesCompanion(
+            target: target,
+            name: name,
+            tag: tag,
+            content: content,
+            rowid: rowid,
+          ),
+          createCompanionCallback: ({
+            required String target,
+            required String name,
+            Value<String> tag = const Value.absent(),
+            required Uint8List content,
+            Value<int> rowid = const Value.absent(),
+          }) =>
+              FogSyncBasesCompanion.insert(
+            target: target,
+            name: name,
+            tag: tag,
+            content: content,
+            rowid: rowid,
+          ),
+          withReferenceMapper: (p0) => p0
+              .map((e) => (e.readTable(table), BaseReferences(db, table, e)))
+              .toList(),
+          prefetchHooksCallback: null,
+        ));
+}
+
+typedef $$FogSyncBasesTableProcessedTableManager = ProcessedTableManager<
+    _$AppDb,
+    $FogSyncBasesTable,
+    FogSyncBase,
+    $$FogSyncBasesTableFilterComposer,
+    $$FogSyncBasesTableOrderingComposer,
+    $$FogSyncBasesTableAnnotationComposer,
+    $$FogSyncBasesTableCreateCompanionBuilder,
+    $$FogSyncBasesTableUpdateCompanionBuilder,
+    (FogSyncBase, BaseReferences<_$AppDb, $FogSyncBasesTable, FogSyncBase>),
+    FogSyncBase,
+    PrefetchHooks Function()>;
 
 class $AppDbManager {
   final _$AppDb _db;
@@ -8222,4 +8962,8 @@ class $AppDbManager {
       $$VisitsTableTableManager(_db, _db.visits);
   $$MergedTripsTableTableManager get mergedTrips =>
       $$MergedTripsTableTableManager(_db, _db.mergedTrips);
+  $$LocalMetaTableTableManager get localMeta =>
+      $$LocalMetaTableTableManager(_db, _db.localMeta);
+  $$FogSyncBasesTableTableManager get fogSyncBases =>
+      $$FogSyncBasesTableTableManager(_db, _db.fogSyncBases);
 }

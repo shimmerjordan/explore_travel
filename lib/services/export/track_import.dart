@@ -338,7 +338,9 @@ class TrackImport {
     if (lo == null || hi == null) {
       return const IngestResult(inserted: 0, duplicates: 0, dropped: 0);
     }
-    final existing = await db.pointDedupKeys(layerId, lo, hi);
+    int secOf(DateTime t) => t.millisecondsSinceEpoch ~/ 1000;
+    final existing = await db.pointDedupKeys(
+        layerId, {for (final run in timed) for (final e in run) secOf(e.t)});
 
     final rows = <TrackPointsCompanion>[];
     // Clean points per run, for the fog pass (anomalies and dupes excluded).
@@ -348,7 +350,7 @@ class TrackImport {
       final clean = <ImportedPoint>[];
       PointSample? prev;
       for (final e in run) {
-        final key = AppDb.pointDedupKey(e.t, e.p.lat, e.p.lng);
+        final key = AppDb.pointDedupKey(secOf(e.t), e.p.lat, e.p.lng);
         if (existing.contains(key)) {
           duplicates++;
           continue;

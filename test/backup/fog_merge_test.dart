@@ -119,13 +119,16 @@ void main() {
 
   group('2. 擦除掩码（增量减）: 更早的 cloud 副本被擦，但擦后重探的 block 保留',
       () {
-    // 关键时间线（均在 gcFogErases 的 180 天保留窗口内，避免被清）：
-    //   tExplore  2026-06-01  最初探索
-    //   tErase    2026-06-15  橡皮擦擦掉某些 bit（recordFogErase 记 mask+at）
-    //   tReexplore 2026-06-20 擦除之后重新探索
-    final tExplore = DateTime(2026, 6, 1);
-    final tErase = DateTime(2026, 6, 15);
-    final tReexplore = DateTime(2026, 6, 20);
+    // 关键时间线。取相对今天的日期：写死的话，过了 gcFogErases 的 180 天保留期
+    // 掩码会在导出时被清掉，测试到那天就自己坏了。
+    //   tExplore   30 天前  最初探索
+    //   tErase     16 天前  橡皮擦擦掉某些 bit（recordFogErase 记 mask+at）
+    //   tReexplore 11 天前  擦除之后重新探索
+    final today = DateTime.now();
+    DateTime daysAgo(int n) => DateTime(today.year, today.month, today.day - n);
+    final tExplore = daysAgo(30);
+    final tErase = daysAgo(16);
+    final tReexplore = daysAgo(11);
 
     late AppDb cloud; // 导出端：擦掉 (6,6)，只剩 (5,5)，并带 erase 掩码
     late AppDb local; // 导入端：仍持有擦除前的完整 block {(5,5),(6,6)}

@@ -20,6 +20,7 @@ import '../services/group/group_service.dart';
 import '../services/group/group_sync_controller.dart';
 import '../services/group/ptt_controller.dart';
 import '../services/location/location_service.dart';
+import '../services/map/tile_providers.dart' show normalizeTileTemplate;
 import '../services/music/music_service.dart';
 import '../services/group/p2p_crypto.dart';
 import '../services/webdav/webdav_service.dart';
@@ -59,34 +60,70 @@ final settingsProvider =
 class SettingsNotifier extends StateNotifier<AppSettings> {
   final PrefsStore store;
   SettingsNotifier(this.store) : super(const AppSettings()) {
-    _load();
+    ready = reload();
   }
-  Future<void> _load() async {
-    var loaded = await store.load();
-    // Ensure each device has a stable peer id used by GroupService.
-    if (loaded.selfPeerId == null || loaded.selfPeerId!.isEmpty) {
-      loaded = loaded.copyWith(selfPeerId: const Uuid().v4());
-      await store.save(loaded);
+
+  /// 首次从磁盘读完。
+  late final Future<void> ready;
+
+  /// 读和写排成一队：先改的先存完，最后留在盘上的才是最后改的那次。
+  Future<void> _queue = Future.value();
+
+  Future<void> _then(Future<void> Function() job) {
+    final done = _queue.then((_) => job());
+    _queue = done.catchError((Object _) {});
+    return done;
+  }
+
+  /// 正在读盘。
+  Future<void>? _reading;
+
+  /// 重新读一遍。备份和云同步是直接写进文件的，导完要叫它一声。
+  Future<void> reload() {
+    final done = _then(() async {
+      var loaded = await store.load();
+      // 组队和排行榜靠这个编号认人。
+      if ((loaded.selfPeerId ?? '').isEmpty) {
+        loaded = loaded.copyWith(selfPeerId: const Uuid().v4());
+        await store.save(loaded, byUser: false);
+      }
+      if (mounted) _apply(loaded.copyWith(loaded: true));
+    });
+    final reading = _reading = _queue;
+    reading.then((_) {
+      if (_reading == reading) _reading = null;
+    });
+    return done;
+  }
+
+  /// 没填奥维地址时画的其实是 OSM（WGS-84），这时再按国内坐标偏移，轨迹和迷雾就会
+  /// 整体错开几百米。要赶在通知监听者之前改好，他们马上就会拿新坐标系画图。
+  void _apply(AppSettings next) {
+    CoordConverter.ovitalUsesGcj02 =
+        next.ovitalGcj02 && normalizeTileTemplate(next.ovitalTileUrl) != null;
+    state = next;
+  }
+
+  /// 用户改了设置。
+  Future<void> update(AppSettings Function(AppSettings) f) =>
+      _change(f, byUser: true);
+
+  /// 程序自己记下的：换了登录令牌、生成了钥匙。不算用户改过，也就不会盖掉别的设备上
+  /// 用户真改过的。
+  Future<void> record(AppSettings Function(AppSettings) f) =>
+      _change(f, byUser: false);
+
+  Future<void> _change(AppSettings Function(AppSettings) f,
+      {required bool byUser}) async {
+    // 没读完就改，会拿旧的（刚启动时是出厂默认值）当底子，把盘上的盖回去。
+    while (_reading != null) {
+      await _reading;
     }
-    // Stamp AFTER the disk read so style consumers (fog veil, trail widths)
-    // can hold rendering until real values are in — otherwise the first
-    // frames flash the default veil colour / 14 m trail width.
-    state = loaded.copyWith(loaded: true);
-    CoordConverter.ovitalUsesGcj02 = state.ovitalGcj02;
+    if (!mounted) return;
+    _apply(f(state));
+    final next = state;
+    await _then(() => store.save(next, byUser: byUser));
   }
-
-  Future<void> update(AppSettings Function(AppSettings) f) async {
-    state = f(state);
-    CoordConverter.ovitalUsesGcj02 = state.ovitalGcj02;
-    await store.save(state);
-  }
-
-  /// Re-read settings from disk. A backup/sync import writes
-  /// `app_settings_v1` directly to prefs behind this notifier's back — until
-  /// reload the in-memory state (and everything watching it, like the
-  /// OneDrive "connected" flag) kept showing pre-import values, and the next
-  /// settings edit would even write the stale state back over the import.
-  Future<void> reload() => _load();
 }
 
 final dbProvider = Provider<AppDb>((ref) {
@@ -639,10 +676,12 @@ final leaderboardServiceProvider = Provider<LeaderboardService>((ref) {
   // Ensure the local device has a keypair. Generated lazily on first run
   // so a fresh install gets one without needing user interaction.
   Future.microtask(() async {
+    // 没读完时看到的钥匙总是空的，会把盘上原来那把换掉：服务器和队友就认不出这台设备了。
+    await ref.read(settingsProvider.notifier).ready;
     final s = ref.read(settingsProvider);
     if (s.leaderboardPrivateKey.isEmpty || s.leaderboardPublicKey.isEmpty) {
       final kp = await svc.generateKeyPair();
-      ref.read(settingsProvider.notifier).update((p) => p.copyWith(
+      ref.read(settingsProvider.notifier).record((p) => p.copyWith(
             leaderboardPrivateKey: kp.privateKey,
             leaderboardPublicKey: kp.publicKey,
           ));

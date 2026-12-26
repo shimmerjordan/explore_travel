@@ -119,9 +119,4 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getString('img_host_uploads_v1'), isNull);
   });
-
-  test('leaderboard is not locally clearable', () async {
-    final msg = await svc.clearModule('leaderboard');
-    expect(msg, contains('未提供本机清除'));
-  });
 }

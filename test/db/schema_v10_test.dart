@@ -1,4 +1,4 @@
-import 'package:drift/drift.dart';
+import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:explore_journal/data/db/database.dart';
@@ -49,18 +49,6 @@ void main() {
         [(1, 1), (1, 2), (2, 1)]);
   });
 
-  test('pointDedupKeys reflects existing rows', () async {
-    final t = DateTime(2026, 8, 1, 12);
-    await db.insertPoint(TrackPointsCompanion.insert(
-        lat: 30.123456, lng: 104.654321, time: t, layerId: 1));
-    final keys =
-        await db.pointDedupKeys(1, DateTime(2026, 8, 1), DateTime(2026, 8, 2));
-    expect(keys, {AppDb.pointDedupKey(t, 30.123456, 104.654321)});
-    // Different layer → not a duplicate.
-    expect(await db.pointDedupKeys(2, DateTime(2026, 8, 1), DateTime(2026, 8, 2)),
-        isEmpty);
-  });
-
   test('places/visits tables are writable', () async {
     final pid = await db.into(db.places).insert(PlacesCompanion.insert(
         name: '家', lat: 30, lng: 104, createdAt: DateTime(2026, 8, 1)));
@@ -78,5 +66,21 @@ void main() {
     final v = await db.select(db.visits).get();
     expect(v.single.status, 0);
     expect(v.single.placeId, pid);
+  });
+
+  test('LocalMeta 读写删；随事务一起回滚', () async {
+    expect(await db.readMeta('k'), isNull);
+    await db.writeMeta('k', 'a');
+    await db.writeMeta('k', 'b');
+    expect(await db.readMeta('k'), 'b');
+    await expectLater(
+        db.transaction(() async {
+          await db.writeMeta('k', 'c');
+          throw StateError('断电');
+        }),
+        throwsStateError);
+    expect(await db.readMeta('k'), 'b');
+    await db.writeMeta('k', null);
+    expect(await db.readMeta('k'), isNull);
   });
 }

@@ -15,6 +15,22 @@ void main() {
     });
   });
 
+  test('多远：一公里内说米，十公里内留一位小数', () {
+    expect(fmtDistance(0), '0 m');
+    expect(fmtDistance(349.6), '350 m');
+    expect(fmtDistance(3240), '3.2 km');
+    expect(fmtDistance(128400), '128 km');
+  });
+
+  test('多长时间：最多说两截，跨天的换成天', () {
+    expect(fmtDuration(const Duration(seconds: 45)), '45 秒');
+    expect(fmtDuration(const Duration(minutes: 4, seconds: 59)), '4 分钟');
+    expect(fmtDuration(const Duration(minutes: 80)), '1 小时 20 分');
+    expect(fmtDuration(const Duration(minutes: 120)), '2 小时');
+    expect(fmtDuration(const Duration(hours: 51)), '2 天 3 小时');
+    expect(fmtDuration(const Duration(hours: 48, minutes: 30)), '2 天');
+  });
+
   group('fmtRelativeTime', () {
     final now = DateTime(2026, 9, 3, 12, 0, 0);
 
@@ -50,5 +66,31 @@ void main() {
       expect(fmtRelativeTime(now.add(const Duration(minutes: 5)), now: now),
           '刚刚');
     });
+  });
+
+  test('fmtClock：当天只写钟点，跨天带日期，跨年带年份', () {
+    final now = DateTime(2026, 12, 25, 9, 30);
+    expect(fmtClock(DateTime(2026, 12, 25, 8, 5), now: now), '8:05');
+    expect(fmtClock(DateTime(2026, 12, 24, 23, 59), now: now), '12月24日 23:59');
+    expect(fmtClock(DateTime(2025, 12, 25, 8, 5), now: now), '2025年12月25日 8:05');
+  });
+
+  test('fmtArea：小面积用 m²，满 100 km² 不带小数', () {
+    expect(fmtArea(0), '0 m²');
+    expect(fmtArea(0.0369), '36900 m²');
+    expect(fmtArea(0.1), '0.10 km²');
+    expect(fmtArea(2.345), '2.35 km²');
+    expect(fmtArea(180.6), '181 km²');
+  });
+
+  test('fmtPercent：1% 以上两位小数，更小的写到看得出不是零', () {
+    expect(fmtPercent(0), '0%');
+    expect(fmtPercent(0.1234567), '12.35%');
+    expect(fmtPercent(1), '100.00%');
+    expect(fmtPercent(0.0123), '1.23%');
+    expect(fmtPercent(0.0005), '0.05%');
+    expect(fmtPercent(0.00004), '0.004%');
+    expect(fmtPercent(0.0000034), '0.0003%');
+    expect(fmtPercent(0.0000001), '<0.0001%');
   });
 }

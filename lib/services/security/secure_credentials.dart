@@ -1,68 +1,17 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-/// Single front door for high-risk credentials.
+/// 系统的安全存储（安卓是硬件密钥加密的那份，iOS 是钥匙串）。登录、令牌、口令都放这里，
+/// 不写进明文的设置文件：手机丢了，或者装了什么翻文件的工具，也拿不走。
 ///
-/// **Why a separate store**:
-///   * SharedPreferences (`app_settings_v1`) lives in a plain XML/plist
-///     file that any forensic tool with shell access can read. Putting
-///     a GitHub PAT or WebDAV password there is a soft leak — if the
-///     phone is lost or the user side-loads a backup tool, those
-///     creds are recoverable in cleartext.
-///   * flutter_secure_storage routes through Android Keystore + EncryptedSharedPreferences
-///     on Android (and iOS Keychain on iOS), so the actual bytes are
-///     encrypted with a hardware-backed key that does not leave the
-///     secure element. Even root access on the device cannot dump
-///     them without unlocking the device.
-///
-/// **What lives here vs in [AppSettings]**:
-///   here  → things an attacker would weaponise: PATs, server tokens,
-///           p2p passphrase, webdav password. Keyed by a stable string;
-///           value is the secret.
-///   prefs → everything else — UI prefs, non-secret URLs/owners/repos,
-///           feature toggles. Backup-able by users without leaking
-///           secrets.
-///
-/// **Migration**: on first run we read any existing secret values out
-/// of [AppSettings], move them into secure storage, and replace the
-/// prefs value with a sentinel (`__secure__`). The UI keeps reading
-/// the field — it just sees the sentinel and knows to call
-/// [SecureCredentials.read] instead.
+/// 哪些算密码由 `kVaultSecretKeys` 定，键名就是设置里的字段名；存取都经过 `PrefsStore`。
 class SecureCredentials {
-  static const _kSentinel = '__secure__';
-  static const _opt = AndroidOptions(encryptedSharedPreferences: true);
-  final FlutterSecureStorage _ss;
-
   SecureCredentials([FlutterSecureStorage? store])
-      : _ss = store ?? const FlutterSecureStorage(aOptions: _opt);
+      : _ss = store ??
+            const FlutterSecureStorage(
+                aOptions: AndroidOptions(encryptedSharedPreferences: true));
 
-  /// Known secret keys — using a typed list so a typo can't silently
-  /// route a write to a new key.
-  static const githubPat = 'github_pat';
-  static const githubPrivatePat = 'github_private_pat';
-  static const customAuthHeader = 'custom_auth_header';
-  static const webdavPass = 'webdav_pass';
-  static const p2pPassphrase = 'p2p_passphrase';
-  static const aiApiKey = 'ai_api_key';
-  static const leaderboardRepoPat = 'leaderboard_repo_pat';
-  static const leaderboardServerToken = 'leaderboard_server_token';
-  // NOTE: `syncCredentialsPassphrase` deliberately does NOT appear here.
-  // This list is the set of secrets that must ALSO roam in the config payload
-  // (a test pins that), and the sync passphrase is the key those payloads are
-  // encrypted with — roaming it would be circular. The prefs overlay reaches it
-  // anyway, because that iterates `kVaultSecretKeys` by settings-field name
-  // rather than this list.
-
-  static const all = <String>[
-    githubPat,
-    githubPrivatePat,
-    customAuthHeader,
-    webdavPass,
-    p2pPassphrase,
-    aiApiKey,
-    leaderboardRepoPat,
-    leaderboardServerToken,
-  ];
+  final FlutterSecureStorage _ss;
 
   Future<String?> read(String key) async {
     try {
@@ -73,9 +22,7 @@ class SecureCredentials {
     }
   }
 
-  /// Returns true when the value is durably stored (or deleted). False means
-  /// secure storage is unavailable on this device — the caller must keep its
-  /// fallback copy instead of assuming the secret is safe here.
+  /// 空值就是删掉。返回 false 说明这台设备的安全存储用不了，调用方得自己留着那一份。
   Future<bool> write(String key, String? value) async {
     try {
       if (value == null || value.isEmpty) {
@@ -87,21 +34,6 @@ class SecureCredentials {
     } catch (e) {
       debugPrint('[SecureCredentials] write $key failed: $e');
       return false;
-    }
-  }
-
-  /// Sentinel that callers (e.g. backup export, UI display) can use to
-  /// tell whether a value is "really stored elsewhere".
-  bool isSentinel(String? v) => v == _kSentinel;
-  String get sentinel => _kSentinel;
-
-  /// Wipe everything — used by the user-facing "退出登录 / 清除所有凭据"
-  /// action. Idempotent.
-  Future<void> clearAll() async {
-    for (final k in all) {
-      try {
-        await _ss.delete(key: k);
-      } catch (_) {}
     }
   }
 }

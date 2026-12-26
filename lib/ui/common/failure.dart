@@ -16,11 +16,17 @@ library;
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'
+    show MissingPluginException, PlatformException;
+
+import '../../services/ai/ai_service.dart' show AiException;
+import '../../services/security/http_guard.dart' show CleartextRefusedError;
 
 /// 只有写给用户的文案才透出：含中日韩文字即视为用户向，纯英文视为开发者向。
 /// 不完美，但比"全透"（会把 `Bad state: No element` 糊上屏）和"全不透"
-/// （会把「未配置 frp 服务器地址」这类唯一有用的指引吞掉）都好。
+/// （会把「WebDAV 未配置」这类唯一有用的指引吞掉）都好。
 String? _userFacing(String? message) {
   if (message == null || message.trim().isEmpty) return null;
   final hasCjk = RegExp(r'[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]')
@@ -33,8 +39,8 @@ String? _userFacing(String? message) {
 String? describeFailure(Object? error) {
   if (error == null) return null;
   // 本仓的 service 层用 StateError / ArgumentError 携带**写给用户看的**中文
-  // 提示（「未配置 frp 服务器地址」「GitHub 同步未配置（缺少 PAT / owner /
-  // repo）」…）。这类"缺了什么配置"的具体指引比任何归类都有用，直接透出。
+  // 提示（「WebDAV 还没有配置」「服务器地址要写全」…）。这类"缺了什么配置"的具体
+  // 指引比任何归类都有用，直接透出。
   // 判据是文案里有没有中日韩文字：同样两个异常类型也承载着大量开发者向的
   // 英文断言（'WebDAV not configured'、'empty tile'、'zoom past native'），
   // 那些不该上屏。
@@ -43,7 +49,10 @@ String? describeFailure(Object? error) {
     final m = error.message;
     if (m is String) return _userFacing(m);
   }
+  if (error is AiException) return error.message;
+  if (error is DioException) return _describeHttp(error);
   if (error is SocketException) return '网络连不上';
+  if (error is TlsException) return '服务器的安全证书有问题，或者设备的日期不对';
   if (error is HttpException) return '服务器没有正常响应';
   if (error is TimeoutException) return '等太久了，超时';
   if (error is FileSystemException) {
@@ -54,23 +63,32 @@ String? describeFailure(Object? error) {
     return '读写文件出错';
   }
   if (error is FormatException) return '内容格式不对，解析不了';
-  // dio / platform 通道等第三方异常按类型名认，避免为一句提示语去 import 它们。
-  final name = error.runtimeType.toString();
-  if (name == 'DioException') {
-    final s = error.toString();
-    if (s.contains('connection error') || s.contains('SocketException')) {
-      return '网络连不上';
-    }
-    if (s.contains('timeout')) return '等太久了，超时';
-    if (s.contains('401') || s.contains('403')) return '凭据无效或已过期';
-    if (s.contains('404')) return '服务器上没有这个东西';
-    if (s.contains('5')) return '服务器出错了';
-    return '请求没成功';
-  }
-  if (name == 'PlatformException' || name == 'MissingPluginException') {
+  // 13 是 SQLITE_FULL。库开在后台，异常转过来时类型已经不是原来那个，只剩文字。
+  if (error.toString().startsWith('SqliteException(13)')) return '设备存储空间不足';
+  if (error is PlatformException || error is MissingPluginException) {
     return '这台设备上用不了这个功能';
   }
   return null;
+}
+
+String _describeHttp(DioException e) {
+  if (e.error is CleartextRefusedError) return '外网地址要用 https:// 开头';
+  return switch (e.response?.statusCode) {
+    null => switch (e.type) {
+        DioExceptionType.connectionTimeout ||
+        DioExceptionType.sendTimeout ||
+        DioExceptionType.receiveTimeout =>
+          '等太久了，超时',
+        DioExceptionType.cancel => '已取消',
+        _ => describeFailure(e.error) ?? '网络连不上',
+      },
+    401 || 403 => '凭据无效或已过期',
+    404 => '服务器上没有这个东西',
+    413 => '文件太大，服务器不收',
+    429 => '请求太频繁，过一会儿再试',
+    >= 500 => '服务器出错了',
+    _ => '请求没成功',
+  };
 }
 
 /// 「<动作>失败 · <原因>」。[action] 用动词短语，例如 `'播放'`、`'导出视频'`。

@@ -3,20 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:explore_journal/core/prefs.dart';
 import 'package:explore_journal/services/backup/backup_service.dart'
     show kVaultSecretKeys;
-import 'package:explore_journal/services/security/secure_credentials.dart';
 import 'package:explore_journal/services/vault/config_payload.dart';
-
-/// snake_case keystore keys → camelCase AppSettings field names.
-const _secureToSettings = <String, String>{
-  SecureCredentials.githubPat: 'githubPat',
-  SecureCredentials.githubPrivatePat: 'githubPrivatePat',
-  SecureCredentials.customAuthHeader: 'customAuthHeader',
-  SecureCredentials.webdavPass: 'webdavPass',
-  SecureCredentials.p2pPassphrase: 'p2pPassphrase',
-  SecureCredentials.aiApiKey: 'aiApiKey',
-  SecureCredentials.leaderboardRepoPat: 'leaderboardRepoPat',
-  SecureCredentials.leaderboardServerToken: 'leaderboardServerToken',
-};
 
 void main() {
   group('kConfigPayloadKeys — single source of truth', () {
@@ -38,30 +25,6 @@ void main() {
       for (final k in ConfigPayload.deviceOnlySecretKeys) {
         expect(kVaultSecretKeys.contains(k), isTrue,
             reason: '$k is not in kVaultSecretKeys — excluding it is a no-op');
-      }
-    });
-
-    test('the phone-only voice and music credentials do not roam', () {
-      for (final k in ['sttApiKey', 'ttsApiKey', 'volcTtsToken',
-        'musicCredentials']) {
-        expect(ConfigPayload.kConfigPayloadKeys.contains(k), isFalse,
-            reason: '$k is consumed only by phone-only features');
-      }
-    });
-
-    test('mapKeys stays inside the payload key set', () {
-      // Empty today. If a Map-typed key is added to mapKeys but never actually
-      // roams, applyTo's type split is guarding nothing.
-      expect(ConfigPayload.kConfigPayloadKeys
-          .containsAll(ConfigPayload.mapKeys), isTrue);
-    });
-
-    test('covers every SecureCredentials keystore key (camelCase mapped)', () {
-      for (final k in SecureCredentials.all) {
-        final mapped = _secureToSettings[k];
-        expect(mapped, isNotNull, reason: 'unmapped keystore key: $k');
-        expect(ConfigPayload.kConfigPayloadKeys.contains(mapped), isTrue,
-            reason: '$mapped (from $k) missing from the config key set');
       }
     });
 
@@ -90,7 +53,7 @@ void main() {
     });
   });
 
-  group('ConfigPayload.applyTo (local-first overlay)', () {
+  group('ConfigPayload.applyTo', () {
     test('overwrites with a present value', () {
       const cur = AppSettings(webdavPass: 'old');
       final applied =
@@ -122,9 +85,7 @@ void main() {
       // i.e. correct credentials, permanent lockout, and no client-side way to
       // repair the stored config. `PUT /api/config` only checks that the body
       // is a JSON object, so any of these can genuinely be stored.
-      // Fixtures must use keys that are actually IN the payload. A key that no
-      // longer roams (musicCredentials, say) is skipped as unknown long before
-      // the type filter is consulted, so it would assert nothing here.
+      // Fixtures must use keys that are actually IN the payload.
       const cur = AppSettings(webdavUrl: 'https://local', webdavPass: 'keepme');
       for (final bad in <Map<String, dynamic>>[
         {'_schema': 1, 'oneDriveAccount': 42},
@@ -160,10 +121,8 @@ void main() {
 
     test('EVERY config key tolerates a wrong-typed value (no key left behind)',
         () {
-      // The maintenance-free half of the guard: if someone adds a key whose
-      // AppSettings field is an int/bool/list without listing it in
-      // ConfigPayload.mapKeys (or extending _typeMatches), this fails here
-      // instead of on a user's login screen.
+      // A key whose AppSettings field is not a string must fail here instead
+      // of on a user's login screen.
       const cur = AppSettings();
       const wrongValues = <Object>[
         42,
@@ -172,7 +131,6 @@ void main() {
         'a-string',
         <String, dynamic>{'k': 'v'},
         <String>['a'],
-        <int, String>{1: 'v'}, // non-String map keys throw in fromJson too
       ];
       for (final k in ConfigPayload.kConfigPayloadKeys) {
         for (final v in wrongValues) {

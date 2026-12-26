@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 /// Why [HttpGuardInterceptor] rejected a request, as a TYPE rather than a bare
 /// string.
@@ -42,9 +43,9 @@ class CleartextRefusedError {
 /// outbound traffic. It's idempotent and side-effect-free.
 class HttpGuardInterceptor extends Interceptor {
   /// Hosts explicitly allowed to speak cleartext despite being public.
-  /// Reserved for third-party APIs that simply have no HTTPS endpoint
-  /// (currently only the JOOX music API) — the caller opts in per client,
-  /// visibly, instead of the policy silently not applying at all.
+  /// Reserved for servers the user typed in themselves that have no HTTPS
+  /// endpoint (WebDAV on a NAS) — the caller opts in per client, visibly,
+  /// instead of the policy silently not applying at all.
   final Set<String> allowCleartextHosts;
 
   const HttpGuardInterceptor({this.allowCleartextHosts = const {}});
@@ -94,7 +95,13 @@ class HttpGuardInterceptor extends Interceptor {
 /// through here so [HttpGuardInterceptor] is actually installed — the guard
 /// existed for months while all 16 call sites built bare `Dio()` instances,
 /// which left the cleartext policy entirely unenforced.
+///
+/// 不带 [options] 的默认 15 秒连不上就放弃，否则断网时请求会永远挂着。网页端不能设：
+/// 浏览器那边同一个数字管的是整个请求，慢一点的下载会被拦腰掐断。
 Dio guardedDio([BaseOptions? options, Set<String>? allowCleartextHosts]) =>
-    Dio(options)
+    Dio(options ??
+        (kIsWeb
+            ? null
+            : BaseOptions(connectTimeout: const Duration(seconds: 15))))
       ..interceptors.add(HttpGuardInterceptor(
           allowCleartextHosts: allowCleartextHosts ?? const {}));

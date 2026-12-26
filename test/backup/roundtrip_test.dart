@@ -135,7 +135,6 @@ void main() {
       // with NO tombstone (unlike a deliberate user delete, which SHOULD
       // propagate and is covered separately).
       await dbA.customStatement('DELETE FROM journal_entries');
-      await dbA.customStatement('DELETE FROM journal_fts');
       expect((await snapshotDb(dbA)).counts['journal_entries'], 0);
 
       await svcA.importFromFiles(files, modules: {'journal'});

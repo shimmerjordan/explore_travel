@@ -1,9 +1,9 @@
-import 'dart:convert';
-import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
 import '../services/backup/backup_service.dart' show kVaultSecretKeys;
 import '../services/security/secure_credentials.dart';
+import 'settings_file.dart';
 
 class AppSettings {
   /// True once the persisted prefs have actually been read from disk.
@@ -745,15 +745,17 @@ class AppSettings {
         'volcTtsVoice': volcTtsVoice,
       };
 
-  /// Enum-by-index read that survives a value this build doesn't know (a
-  /// newer build added one, then the user downgraded). Out of range used to
-  /// throw RangeError here, and the try/catch around fromJson then reset the
-  /// ENTIRE settings blob to defaults — fog colour, AI keys, sync backend…
-  /// Clamped numeric readers: a value outside its sane range (hand-edited
-  /// blob, future version with a wider scale) degrades to the default alone
-  /// instead of failing the whole settings load.
+  // 每一项都单独兜底：更新的版本写的、从别的设备并过来的、手改过的设置里，哪一项的样子
+  // 不对，就只有那一项回到默认。整份一起作废的话，用户的设置和密码就全没了。
+  static String? _str(Object? raw) => raw is String ? raw : null;
+
+  /// [DateTime] 认得的最大毫秒数。
+  static const _kMaxMs = 8640000000000000;
+
+  static bool _flag(Object? raw, bool fallback) => raw is bool ? raw : fallback;
+
   static int _intIn(Object? raw, int lo, int hi, int fallback) {
-    if (raw is num) {
+    if (raw is num && raw.isFinite) {
       final v = raw.toInt();
       if (v >= lo && v <= hi) return v;
     }
@@ -779,118 +781,121 @@ class AppSettings {
         mapStyle: _enumAt(MapStyle.values, j['mapStyle'], MapStyle.standard),
         recordingMode: _enumAt(
             RecordingMode.values, j['recordingMode'], RecordingMode.balanced),
-        fogColor: j['fogColor'] ?? 0xFF101820,
-        fogOpacity: (j['fogOpacity'] ?? 0.78).toDouble(),
-        fogPenRadius: (j['fogPenRadius'] ?? 50).toDouble(),
-        trailWidth: (j['trailWidth'] ?? 14).toDouble(),
-        allowMapRotation: (j['allowMapRotation'] ?? false) as bool,
-        amapApiKey: j['amapApiKey'],
-        googleMapKey: j['googleMapKey'],
-        customOsmTileUrl: j['customOsmTileUrl'],
-        ovitalTileUrl: j['ovitalTileUrl'],
-        ovitalGcj02: (j['ovitalGcj02'] ?? true) as bool,
+        fogColor: _intIn(j['fogColor'], 0, 0xFFFFFFFF, 0xFF101820),
+        fogOpacity: _dblIn(j['fogOpacity'], 0, 1, 0.78),
+        fogPenRadius: _dblIn(j['fogPenRadius'], 1, 1000, 50),
+        trailWidth: _dblIn(j['trailWidth'], 1, 1000, 14),
+        googleMapKey: _str(j['googleMapKey']),
+        allowMapRotation: _flag(j['allowMapRotation'], false),
+        amapApiKey: _str(j['amapApiKey']),
+        customOsmTileUrl: _str(j['customOsmTileUrl']),
+        ovitalTileUrl: _str(j['ovitalTileUrl']),
+        ovitalGcj02: _flag(j['ovitalGcj02'], true),
         heatPalette: _intIn(j['heatPalette'], 0, 99, 0),
         heatExposure: _dblIn(j['heatExposure'], 0.3, 3.0, 1.0),
         heatWidth: _dblIn(j['heatWidth'], 0.5, 3.0, 1.0),
         heatHeight: _dblIn(j['heatHeight'], 0.3, 2.0, 1.0),
         heatRange: _intIn(j['heatRange'], 0, 3, 0),
-        heatRangeFromMs: (j['heatRangeFromMs'] as num?)?.toInt() ?? 0,
-        heatRangeToMs: (j['heatRangeToMs'] as num?)?.toInt() ?? 0,
-        heatFogBaseline: (j['heatFogBaseline'] ?? true) as bool,
-        aiBaseUrl: j['aiBaseUrl'] ?? 'https://api.siliconflow.cn/v1',
-        aiApiKey: j['aiApiKey'],
-        aiModel: j['aiModel'] ?? 'Qwen/Qwen2.5-7B-Instruct',
         musicApiBase:
-            j['musicApiBase'] ?? 'https://music-api.gdstudio.xyz/api.php',
-        webdavUrl: j['webdavUrl'],
-        webdavUser: j['webdavUser'],
-        webdavPass: j['webdavPass'],
-        autoBackup: j['autoBackup'] ?? false,
-        oneDriveClientId: j['oneDriveClientId'],
-        oneDriveRefreshToken: j['oneDriveRefreshToken'],
-        oneDriveAccount: j['oneDriveAccount'],
-        syncBackend: j['syncBackend']?.toString() ?? 'onedrive',
-        syncCredentialsPassphrase: j['syncCredentialsPassphrase']?.toString(),
-        nasServerUrl: j['nasServerUrl']?.toString(),
-        displayName: j['displayName'] ?? '旅人',
-        p2pPassphrase: j['p2pPassphrase'],
-        groupId: j['groupId'],
-        selfPeerId: j['selfPeerId'],
-        groupBroadcastMusic: j['groupBroadcastMusic'] ?? false,
-        groupFollowMusic: j['groupFollowMusic'] ?? true,
-        groupTransport: GroupTransport
-            .values[(j['groupTransport'] as int?) ?? 0],
-        groupAutoConnect: j['groupAutoConnect'] ?? true,
-        lanScanIp: j['lanScanIp'],
-        lanScanCidrBits: (j['lanScanCidrBits'] as num?)?.toInt() ?? 24,
-        peerOverrides: (j['peerOverrides'] as Map?)
-                ?.map((k, v) => MapEntry(
-                    k as String, (v as Map).cast<String, dynamic>())) ??
-            const {},
-        musicCredentials: (j['musicCredentials'] as Map?)
-                ?.map((k, v) => MapEntry(k as String, v.toString())) ??
-            const {},
+            _str(j['musicApiBase']) ?? 'https://music-api.gdstudio.xyz/api.php',
+        autoBackup: _flag(j['autoBackup'], false),
+        groupTransport: _enumAt(
+            GroupTransport.values, j['groupTransport'], GroupTransport.lan),
+        lanScanIp: _str(j['lanScanIp']),
+        lanScanCidrBits: _intIn(j['lanScanCidrBits'], 8, 30, 24),
+        musicCredentials: {
+          if (j['musicCredentials'] case final Map all)
+            for (final MapEntry(:key, :value) in all.entries) '$key': '$value',
+        },
         webrtcSignalingPath:
-            j['webrtcSignalingPath'] ?? '/explore_journal/signaling',
+            _str(j['webrtcSignalingPath']) ?? '/explore_journal/signaling',
         webrtcSignalingPollSec:
-            (j['webrtcSignalingPollSec'] as num?)?.toInt() ?? 5,
+            _intIn(j['webrtcSignalingPollSec'], 1, 3600, 5),
         webrtcIceServers:
-            j['webrtcIceServers'] ?? 'stun:stun.l.google.com:19302',
-        frpServerAddr: j['frpServerAddr'],
-        frpServerPort: (j['frpServerPort'] as num?)?.toInt() ?? 7000,
-        frpToken: j['frpToken'],
-        frpProtocol: j['frpProtocol'] ?? 'quic',
-        frpDashboardUrl: j['frpDashboardUrl'],
-        frpDashboardUser: j['frpDashboardUser'],
-        frpDashboardPass: j['frpDashboardPass'],
-        relayServerUrl: j['relayServerUrl'],
-        relayToken: j['relayToken'],
-        imgHostKind: j['imgHostKind'] ?? 'none',
-        autoUploadImages: j['autoUploadImages'] as bool? ?? true,
-        githubPat: j['githubPat'],
-        githubOwner: j['githubOwner'],
-        githubRepo: j['githubRepo'],
-        githubBranch: j['githubBranch'] ?? 'main',
-        githubPathPrefix: j['githubPathPrefix'] ?? 'media',
-        githubCdnTemplate: j['githubCdnTemplate'] ??
+            _str(j['webrtcIceServers']) ?? 'stun:stun.l.google.com:19302',
+        frpServerAddr: _str(j['frpServerAddr']),
+        frpServerPort: _intIn(j['frpServerPort'], 1, 65535, 7000),
+        frpToken: _str(j['frpToken']),
+        frpProtocol: _str(j['frpProtocol']) ?? 'quic',
+        frpDashboardUrl: _str(j['frpDashboardUrl']),
+        frpDashboardUser: _str(j['frpDashboardUser']),
+        frpDashboardPass: _str(j['frpDashboardPass']),
+        heatRangeFromMs: _intIn(j['heatRangeFromMs'], 0, _kMaxMs, 0),
+        heatRangeToMs: _intIn(j['heatRangeToMs'], 0, _kMaxMs, 0),
+        heatFogBaseline: _flag(j['heatFogBaseline'], true),
+        aiBaseUrl: _str(j['aiBaseUrl']) ?? 'https://api.siliconflow.cn/v1',
+        aiApiKey: _str(j['aiApiKey']),
+        aiModel: _str(j['aiModel']) ?? 'Qwen/Qwen2.5-7B-Instruct',
+        webdavUrl: _str(j['webdavUrl']),
+        webdavUser: _str(j['webdavUser']),
+        webdavPass: _str(j['webdavPass']),
+        oneDriveClientId: _str(j['oneDriveClientId']),
+        oneDriveRefreshToken: _str(j['oneDriveRefreshToken']),
+        oneDriveAccount: _str(j['oneDriveAccount']),
+        syncBackend: _str(j['syncBackend']) ?? 'onedrive',
+        syncCredentialsPassphrase: _str(j['syncCredentialsPassphrase']),
+        nasServerUrl: _str(j['nasServerUrl']),
+        displayName: _str(j['displayName']) ?? '旅人',
+        p2pPassphrase: _str(j['p2pPassphrase']),
+        groupId: _str(j['groupId']),
+        selfPeerId: _str(j['selfPeerId']),
+        groupBroadcastMusic: _flag(j['groupBroadcastMusic'], false),
+        groupFollowMusic: _flag(j['groupFollowMusic'], true),
+        groupAutoConnect: _flag(j['groupAutoConnect'], true),
+        peerOverrides: {
+          if (j['peerOverrides'] case final Map all)
+            for (final MapEntry(:key, :value) in all.entries)
+              if (value is Map) '$key': value.cast<String, dynamic>(),
+        },
+        relayServerUrl: _str(j['relayServerUrl']),
+        relayToken: _str(j['relayToken']),
+        imgHostKind: _str(j['imgHostKind']) ?? 'none',
+        autoUploadImages: _flag(j['autoUploadImages'], true),
+        githubPat: _str(j['githubPat']),
+        githubOwner: _str(j['githubOwner']),
+        githubRepo: _str(j['githubRepo']),
+        githubBranch: _str(j['githubBranch']) ?? 'main',
+        githubPathPrefix: _str(j['githubPathPrefix']) ?? 'media',
+        githubCdnTemplate: _str(j['githubCdnTemplate']) ??
             'https://cdn.jsdelivr.net/gh/{user}/{repo}@{branch}/{path}',
-        customUploadUrl: j['customUploadUrl'],
-        customFileField: j['customFileField'] ?? 'file',
-        customResponseUrlPath: j['customResponseUrlPath'] ?? 'data.url',
-        customDisplayUrlTemplate: j['customDisplayUrlTemplate'] ?? '{url}',
-        customDeleteUrlTemplate: j['customDeleteUrlTemplate'] ?? '',
-        customAuthHeader: j['customAuthHeader'] ?? '',
-        githubPrivatePat: j['githubPrivatePat'],
-        githubPrivateOwner: j['githubPrivateOwner'],
-        githubPrivateRepo: j['githubPrivateRepo'],
-        githubPrivateBranch: j['githubPrivateBranch'] ?? 'main',
-        githubPrivatePathPrefix: j['githubPrivatePathPrefix'] ?? 'media',
-        geocodingPrewarm: j['geocodingPrewarm'] ?? false,
-        importClearBeforeImport: j['importClearBeforeImport'] ?? false,
-        backupSelectedModules:
-            (j['backupSelectedModules'] as List?)?.cast<String>() ??
-                const [],
-        debugMode: j['debugMode'] ?? false,
-        themePref: j['themePref']?.toString() ?? 'light',
-        darkMap: j['darkMap'] ?? false,
-        avatarBase64: j['avatarBase64']?.toString() ?? '',
+        geocodingPrewarm: _flag(j['geocodingPrewarm'], false),
+        importClearBeforeImport: _flag(j['importClearBeforeImport'], false),
+        customUploadUrl: _str(j['customUploadUrl']),
+        customFileField: _str(j['customFileField']) ?? 'file',
+        customResponseUrlPath: _str(j['customResponseUrlPath']) ?? 'data.url',
+        customDisplayUrlTemplate: _str(j['customDisplayUrlTemplate']) ?? '{url}',
+        customDeleteUrlTemplate: _str(j['customDeleteUrlTemplate']) ?? '',
+        customAuthHeader: _str(j['customAuthHeader']) ?? '',
+        githubPrivatePat: _str(j['githubPrivatePat']),
+        githubPrivateOwner: _str(j['githubPrivateOwner']),
+        githubPrivateRepo: _str(j['githubPrivateRepo']),
+        githubPrivateBranch: _str(j['githubPrivateBranch']) ?? 'main',
+        githubPrivatePathPrefix: _str(j['githubPrivatePathPrefix']) ?? 'media',
+        backupSelectedModules: [
+          if (j['backupSelectedModules'] case final List all)
+            ...all.whereType<String>(),
+        ],
+        debugMode: _flag(j['debugMode'], false),
+        themePref: _str(j['themePref']) ?? 'light',
+        darkMap: _flag(j['darkMap'], false),
+        avatarBase64: _str(j['avatarBase64']) ?? '',
         leaderboardPrivateKey:
-            j['leaderboardPrivateKey']?.toString() ?? '',
+            _str(j['leaderboardPrivateKey']) ?? '',
         leaderboardPublicKey:
-            j['leaderboardPublicKey']?.toString() ?? '',
+            _str(j['leaderboardPublicKey']) ?? '',
         leaderboardRepoOwner: j['leaderboardRepoOwner']?.toString(),
         leaderboardRepoName: j['leaderboardRepoName']?.toString(),
         leaderboardRepoBranch:
             j['leaderboardRepoBranch']?.toString() ?? 'main',
         leaderboardRepoPat: j['leaderboardRepoPat']?.toString(),
-        leaderboardServerUrl: j['leaderboardServerUrl']?.toString(),
-        leaderboardServerToken: j['leaderboardServerToken']?.toString(),
-        aiPersona: j['aiPersona']?.toString() ?? '',
-        aiVisionModel: j['aiVisionModel']?.toString() ?? '',
+        leaderboardServerUrl: _str(j['leaderboardServerUrl']),
+        leaderboardServerToken: _str(j['leaderboardServerToken']),
+        aiPersona: _str(j['aiPersona']) ?? '',
+        aiVisionModel: _str(j['aiVisionModel']) ?? '',
         sttBaseUrl:
-            j['sttBaseUrl']?.toString() ?? 'https://api.siliconflow.cn/v1',
-        sttApiKey: j['sttApiKey']?.toString(),
-        sttModel: j['sttModel']?.toString() ?? 'FunAudioLLM/SenseVoiceSmall',
+            _str(j['sttBaseUrl']) ?? 'https://api.siliconflow.cn/v1',
+        sttApiKey: _str(j['sttApiKey']),
+        sttModel: _str(j['sttModel']) ?? 'FunAudioLLM/SenseVoiceSmall',
         // 'edge' 是本轮开发期的短命值（EdgeTTS 被微软按客户端指纹封了），
         // 落过盘的旧值静默迁移到系统引擎。
         ttsEngine: switch (j['ttsEngine']?.toString()) {
@@ -898,18 +903,18 @@ class AppSettings {
           'openai' => 'openai',
           _ => 'system',
         },
-        ttsSpeed: (j['ttsSpeed'] as num?)?.toDouble() ?? 1.0,
+        ttsSpeed: _dblIn(j['ttsSpeed'], 0.1, 10, 1.0),
         ttsBaseUrl:
-            j['ttsBaseUrl']?.toString() ?? 'https://api.siliconflow.cn/v1',
-        ttsApiKey: j['ttsApiKey']?.toString(),
+            _str(j['ttsBaseUrl']) ?? 'https://api.siliconflow.cn/v1',
+        ttsApiKey: _str(j['ttsApiKey']),
         ttsModel:
-            j['ttsModel']?.toString() ?? 'FunAudioLLM/CosyVoice2-0.5B',
-        ttsVoice: j['ttsVoice']?.toString() ??
+            _str(j['ttsModel']) ?? 'FunAudioLLM/CosyVoice2-0.5B',
+        ttsVoice: _str(j['ttsVoice']) ??
             'FunAudioLLM/CosyVoice2-0.5B:anna',
-        volcTtsAppId: j['volcTtsAppId']?.toString(),
-        volcTtsToken: j['volcTtsToken']?.toString(),
-        volcTtsCluster: j['volcTtsCluster']?.toString() ?? 'volcano_tts',
-        volcTtsVoice: j['volcTtsVoice']?.toString() ??
+        volcTtsAppId: _str(j['volcTtsAppId']),
+        volcTtsToken: _str(j['volcTtsToken']),
+        volcTtsCluster: _str(j['volcTtsCluster']) ?? 'volcano_tts',
+        volcTtsVoice: _str(j['volcTtsVoice']) ??
             'zh_female_wanwanxiaohe_moon_bigtts',
       );
 }
@@ -936,128 +941,158 @@ extension PeerOverrideX on AppSettings {
   }
 }
 
+/// 设置的读写。密码放在系统的安全存储里，设置文件里只留一个记号；安全存储用不了的设备上
+/// 才留在设置文件里：宁可存得不够严，也不能把用户的密码弄丢。
 class PrefsStore {
-  static const _key = 'app_settings_v1';
+  PrefsStore({SecureCredentials? creds}) : _creds = creds ?? SecureCredentials();
 
-  /// Marker persisted in the prefs JSON in place of a secret whose real
-  /// value lives in platform secure storage (Android Keystore / iOS
-  /// Keychain). The prefs XML is plaintext on disk — before this, every
-  /// PAT / WebDAV password / API key sat there readable by any forensic
-  /// tool or side-loaded backup app.
+  final SecureCredentials _creds;
+
   static const kSecureSentinel = '__secure__';
 
-  /// Prefs key listing which secret fields currently have a copy in secure
-  /// storage. Lets load/save touch the (slow, per-key) platform channel ONLY
-  /// for keys that are actually stored there — a settings save with no
-  /// secrets makes zero secure-storage calls. Survives a backup import
-  /// (which rewrites `app_settings_v1` but not this list).
-  static const _kSecureHeldKey = 'secure_credential_keys';
+  /// 安全存储里现有哪几把。读写它一次一把、每次都过平台通道，没有的就不去问；设置文件
+  /// 整份丢了时，也靠它把密码找回来。
+  static const _kHeld = 'secure_credential_keys';
 
-  final SecureCredentials _creds = SecureCredentials();
+
+  /// 上次读到或存下的样子，存的时候只写和它不一样的。
+  Map<String, dynamic> _last = factorySettings;
 
   Future<AppSettings> load() async {
-    // WEB SECRET HYGIENE: the web build is a stateless read-only viewer whose
-    // settings (incl. credentials) come from the console's stored config each
-    // session and live only in memory. Never read/write them to localStorage
-    // (which shared_preferences uses on web) — so a shared browser can't leak
-    // a previous user's PAT/WebDAV password. Native persists normally.
+    // 网页版是别人电脑上的只读浏览器，设置每次从自家控制台拿，只放在内存里。
     if (kIsWeb) return const AppSettings();
     final p = await SharedPreferences.getInstance();
-    final raw = p.getString(_key);
-    if (raw == null) return const AppSettings();
-    final Map<String, dynamic> j;
-    try {
-      j = jsonDecode(raw) as Map<String, dynamic>;
-    } catch (_) {
-      return const AppSettings();
-    }
-    // Overlay secrets from secure storage. A plaintext value still in the
-    // JSON (pre-migration, or a device whose secure storage failed on the
-    // last save) is the freshest copy — keep it and migrate it out below.
-    // A held/sentinel slot takes the secure-storage value; the held list
-    // also covers a sync-imported settings blob (exports scrub secrets to
-    // null), so a pull can never wipe this device's credentials.
-    final held = {...?p.getStringList(_kSecureHeldKey)};
-    var hasPlaintext = false;
+    final file = SettingsFile(p), j = file.read();
+    final plain = <String, String>{}, marked = <String>{};
     for (final k in kVaultSecretKeys) {
-      final v = j[k];
-      if (v is String && v.isNotEmpty && v != kSecureSentinel) {
-        hasPlaintext = true;
-        continue;
-      }
-      if (v == kSecureSentinel || held.contains(k)) {
-        final sec = await _creds.read(k);
-        j[k] = (sec != null && sec.isNotEmpty) ? sec : null;
+      if (j[k] case final String v when v != '') {
+        // 刚恢复的备份、上次没能搬进安全存储的，设置文件里这份才是最新的。
+        v == kSecureSentinel ? marked.add(k) : plain[k] = v;
       }
     }
-    // `fromJson` hard-casts (enum indices, ints, doubles), so ONE field of the
-    // wrong shape throws — and this runs during app start. A settings blob can
-    // legitimately be foreign: written by a much older version, hand-edited, or
-    // merged in from another device's archive. Letting that abort startup turns a
-    // cosmetic preference problem into "the app does not open", so fall back to
-    // defaults and say so rather than propagate.
-    //
-    // Deliberately NOT a silent fallback: the raw blob is left in prefs
-    // untouched, so nothing is destroyed and the next successful save fixes it.
-    final AppSettings settings;
-    try {
-      settings = AppSettings.fromJson(j);
-    } catch (e) {
-      debugPrint('[PrefsStore] settings blob is unreadable ($e) — using defaults '
-          'for this run; the stored copy is left as-is');
-      return const AppSettings();
+    final held = {...?p.getStringList(_kHeld)};
+    // 记号和安全存储对不上的，照安全存储里的改过来。换手机时系统只搬回设置文件和数据库，
+    // 安全存储搬不过来；反过来设置文件坏了，密码还在。
+    final wrong = <String, String?>{};
+    await Future.wait([
+      for (final k in kVaultSecretKeys)
+        if (marked.contains(k) || held.contains(k) && j[k] is! String)
+          () async {
+            final v = j[k] = await _creds.read(k);
+            if (marked.contains(k) != (v != null)) {
+              wrong[k] = v == null ? null : kSecureSentinel;
+            }
+          }(),
+    ]);
+    // 这次没读到的也接着记着，也许只是一时读不出来。
+    if (!held.containsAll(marked)) await _hold(p, held.union(marked));
+    if (file.missing || wrong.containsValue(null)) {
+      await p.setBool(SettingsFile.kLost, true);
     }
-    if (hasPlaintext) {
-      // One-time migration: rewrite the prefs file with the secrets moved
-      // into secure storage, now rather than on the next user edit.
-      await save(settings);
+    if (wrong.isNotEmpty) await file.change(wrong, byUser: false);
+    final settings = AppSettings.fromJson(j);
+    if (plain.isNotEmpty) await _lockAway(p, plain);
+    // 早先另存过一份用来比对的，里面还带着头像。
+    if (p.containsKey('settings_scrub_snapshot')) {
+      await p.remove('settings_scrub_snapshot');
     }
+    _last = settings.toJson();
     return settings;
   }
 
-  Future<void> save(AppSettings s) async {
-    if (kIsWeb) return; // see load(): web settings are in-memory only
+  /// [byUser] 为假是程序自己写的（换了登录令牌、生成了钥匙），不算用户改过设置。
+  Future<void> save(AppSettings s, {bool byUser = true}) async {
+    if (kIsWeb) return;
     final p = await SharedPreferences.getInstance();
-    final j = s.toJson();
-    final held = {...?p.getStringList(_kSecureHeldKey)};
-    final nowHeld = <String>{};
-    for (final k in kVaultSecretKeys) {
-      final v = j[k];
-      if (v is String && v.isNotEmpty) {
-        // Real secret → Keystore-backed storage; prefs keeps only a marker.
-        // If the secure write fails (broken Keystore, desktop without a
-        // keyring) the plaintext stays in prefs — a recoverable soft leak
-        // beats losing the credential.
-        if (await _creds.write(k, v)) {
-          j[k] = kSecureSentinel;
-          nowHeld.add(k);
-        }
-      } else if (held.contains(k)) {
-        // Cleared → purge the secure copy too, so it can't resurrect.
-        // (Only keys actually held there — keeps the common no-secrets
-        // save free of per-key platform-channel round-trips.)
-        await _creds.write(k, null);
-      }
+    final next = s.toJson();
+    final changes = {
+      for (final MapEntry(:key, :value) in next.entries)
+        if (!sameSetting(value, _last[key])) key: value,
+    };
+    final keys = {
+      for (final MapEntry(:key, :value) in changes.entries)
+        if (kVaultSecretKeys.contains(key) && value is String && value != '')
+          key: value,
+    };
+    // 清空的、已经取消的，先从安全存储里删掉，免得下次又冒出来。
+    final held = {...?p.getStringList(_kHeld)};
+    final gone = {
+      ...held.difference(kVaultSecretKeys),
+      ...held.where((k) => changes.containsKey(k) && !keys.containsKey(k)),
+    };
+    for (final k in gone) {
+      await _creds.write(k, null);
     }
-    await p.setStringList(_kSecureHeldKey, nowHeld.toList()..sort());
-    final raw = jsonEncode(j);
-    await p.setString(_key, raw);
-    // LWW stamp for settings sync — but only when a NON-secret field really
-    // changed. Volatile credential rotations (OneDrive refresh token, music
-    // cookies) also flow through save(); letting them bump the stamp would
-    // make local settings permanently look freshly-edited and block every
-    // cloud settings merge. Secrets never sync anyway (export scrubs them).
-    try {
-      final j = jsonDecode(raw) as Map<String, dynamic>;
-      for (final k in kVaultSecretKeys) {
-        if (j.containsKey(k)) j[k] = null;
-      }
-      final scrubbed = jsonEncode(j);
-      if (p.getString('settings_scrub_snapshot') != scrubbed) {
-        await p.setString('settings_scrub_snapshot', scrubbed);
-        await p.setString(
-            'settings_updated_at', DateTime.now().toIso8601String());
-      }
-    } catch (_) {}
+    if (gone.isNotEmpty) await _hold(p, held.difference(gone));
+
+    final file = SettingsFile(p);
+    // 一次换好几把（从手机搬设置）时先整份写下来：要一把一把搬进安全存储，中途断电的话
+    // 下次启动接着搬，不会新旧混着。
+    if (keys.length != 1) await file.change(changes, byUser: byUser);
+    final marks = await _lockAway(p, keys, inFile: keys.length != 1);
+    if (keys.length == 1) {
+      await file.change({...changes, ...marks}, byUser: byUser);
+    }
+    // 都写好了才算数：半路没写成的，下次存的时候会再写一遍。
+    _last = next;
+  }
+
+  /// 把 [keys] 搬进安全存储，返回它们在设置文件里该写成什么。[inFile] = 设置文件里已经
+  /// 写着明文，搬好后换成记号。
+  Future<Map<String, String>> _lockAway(
+      SharedPreferences p, Map<String, String> keys,
+      {bool inFile = true}) async {
+    final marks = {
+      for (final MapEntry(:key, :value) in keys.entries)
+        key: await _creds.write(key, value) ? kSecureSentinel : value,
+    };
+    final moved = {
+      for (final MapEntry(:key, :value) in marks.entries)
+        if (value == kSecureSentinel) key,
+    };
+    if (moved.isEmpty) return marks;
+    await _hold(p, {...?p.getStringList(_kHeld), ...moved});
+    if (inFile) {
+      final file = SettingsFile(p), j = file.read();
+      await file.change({
+        for (final k in moved)
+          if (j[k] == keys[k]) k: kSecureSentinel,
+      }, byUser: false);
+    }
+    return marks;
+  }
+
+  static Future<void> _hold(SharedPreferences p, Set<String> held) =>
+      p.setStringList(_kHeld, held.toList()..sort());
+
+  /// 清掉这台设备上存着的全部密码和登录。
+  static Future<void> forgetSecrets() async {
+    final p = await SharedPreferences.getInstance();
+    final creds = SecureCredentials();
+    for (final k in {...kVaultSecretKeys, ...?p.getStringList(_kHeld)}) {
+      await creds.write(k, null);
+    }
+    await p.remove(_kHeld);
+    await SettingsFile(p).forget({...kVaultSecretKeys, 'oneDriveAccount'});
+  }
+
+  /// 有没有存着密码。
+  static Future<bool> hasSecrets() async {
+    final j = (await SettingsFile.open()).read();
+    return kVaultSecretKeys.any((k) => (j[k] ?? '') != '');
+  }
+
+  /// 存着的全部密码，封进加密备份用。有一把读不出来就抛：少了几把的，不能拿去换掉云端那份。
+  static Future<Map<String, dynamic>> secrets() async {
+    final j = (await SettingsFile.open()).read();
+    final creds = SecureCredentials();
+    return {
+      for (final k in kVaultSecretKeys)
+        if ((j[k] ?? '') != '')
+          k: j[k] == kSecureSentinel
+              ? await creds.read(k) ??
+                  (throw StateError('这台设备存着的密码一时读不出来，重启应用再试'))
+              : j[k],
+    };
   }
 }

@@ -130,7 +130,6 @@ class BackupService {
     switch (key) {
       case 'journal':
         await db.delete(db.journalEntries).go();
-        await db.customStatement('DELETE FROM journal_fts');
         return '已清除本机手账';
       case 'layers':
         // Re-home ALL content onto ONE fresh default layer — a genuine clean
@@ -948,13 +947,6 @@ class BackupService {
           final part = list.sublist(
               i, (i + chunk > list.length) ? list.length : i + chunk);
           final qs = List.filled(part.length, '?').join(',');
-          if (tbl == 'journal_entries') {
-            // Keep the FTS mirror consistent with the rows we drop.
-            await db.customStatement(
-                'DELETE FROM journal_fts WHERE rowid IN '
-                '(SELECT id FROM journal_entries WHERE uuid IN ($qs))',
-                part);
-          }
           applied += await db.customUpdate(
             'DELETE FROM $tbl WHERE uuid IN ($qs)',
             variables: [for (final u in part) Variable.withString(u)],
@@ -1199,7 +1191,6 @@ class BackupService {
       if (raw == null) return;
       if (clearBeforeImport) {
         await db.delete(db.journalEntries).go();
-        await db.customStatement('DELETE FROM journal_fts');
       }
       final tombs = tombstoned['journal_entries'] ?? const <String>{};
       final localByUuid = await localLayerIdsByUuid();

@@ -1,5 +1,9 @@
+import 'dart:convert' show jsonEncode;
+import 'dart:math' as math;
 import 'package:drift/drift.dart';
 import 'package:uuid/uuid.dart';
+import '../../core/geo_math.dart' show haversineMeters;
+import '../../core/journal_content.dart' show journalMatches;
 import 'connection/connection.dart';
 
 part 'database.g.dart';
@@ -30,9 +34,10 @@ class TrackPoints extends Table {
   /// renderer's default width.
   RealColumn get width => real().nullable()();
   IntColumn get layerId => integer()();
-  /// Bit flags (see `PointFlags`). bit0 = GPS anomaly: the fix is kept for
-  /// the record but heat map / visits / stats skip it. Marked, never
-  /// deleted — a wrong "anomaly" call is recoverable, a delete isn't.
+  /// Bit flags (see `PointFlags`; mask before comparing). bit0 = GPS anomaly:
+  /// the fix is kept for the record but heat map / visits / stats skip it.
+  /// Marked, never deleted — a wrong "anomaly" call is recoverable, a delete
+  /// isn't.
   IntColumn get flags => integer().withDefault(const Constant(0))();
 }
 
@@ -71,6 +76,17 @@ class FogTiles extends Table {
   @override
   Set<Column> get primaryKey => {tileX, tileY, zoom, layerId};
 }
+
+/// 地图气泡要的那几样。不带正文：一篇可能几十 KB，地图每停一次就整行读两百篇太重；
+/// 点开时再用 [AppDb.journalById] 取整行。
+typedef JournalSpot = ({
+  int id,
+  String title,
+  double lat,
+  double lng,
+  DateTime time,
+  String mediaPaths,
+});
 
 class JournalEntries extends Table {
   IntColumn get id => integer().autoIncrement()();
@@ -224,6 +240,51 @@ class MergedTrips extends Table {
   DateTimeColumn get updatedAt => dateTime().nullable()();
 }
 
+/// 只属于这台设备的进度标记（不同步、不进备份）。需要「和数据一起提交」的才放这里，
+/// 比如「迷雾已经细化过」必须与改写后的迷雾落在同一个事务里；普通设置仍在 prefs。
+///
+/// 旧迷雾改细（FogMigration）的进度也记在这里：[fogThinKey] 是全部做完，后面接
+/// `:图层号` 是那一个图层做完。
+///
+/// [goneLayerKey] 后面接 `:图层号`，记着已经没了的图层原来的 uuid。
+/// [deletedLayerKey] 后面接 `:图层 uuid`，是用户在这台设备上删的（不是跟着别处删的）。
+/// [visitsKey] 是到访识别算到了哪儿，见 `VisitBuilder`。
+@DataClassName('LocalMetaRow')
+class LocalMeta extends Table {
+  static const fogThinKey = 'fog_thin';
+  static const goneLayerKey = 'gone_layer';
+  static const deletedLayerKey = 'deleted_layer';
+  static const visitsKey = 'visits';
+  static const deviceKey = 'device';
+
+  TextColumn get key => text()();
+  TextColumn get value => text()();
+  @override
+  Set<Column> get primaryKey => {key};
+}
+
+/// 每个云端目标上的每个迷雾瓦片「上次同步成功时」的内容 —— 三方合并的共同祖先。
+///
+/// 有了它，两边各自新增了哪些格子、擦掉了哪些格子都能逐格算出来，不用猜时间；只有
+/// 远端标签变了的瓦片才需要下载，只有本地变了的瓦片才需要上传。与合并进来的迷雾在
+/// 同一个事务里更新，中途断电不会出现「以为同步过、其实没写进去」。
+@DataClassName('FogSyncBase')
+class FogSyncBases extends Table {
+  /// 云端目标（哪个网盘的哪个目录、对应哪个图层）。
+  TextColumn get target => text()();
+
+  /// 瓦片文件名（世界迷雾的命名）。
+  TextColumn get name => text()();
+
+  /// 远端的版本标签（ETag，或「大小-修改时间」）。
+  TextColumn get tag => text().withDefault(const Constant(''))();
+
+  /// 世界迷雾格式的瓦片内容。
+  BlobColumn get content => blob()();
+  @override
+  Set<Column> get primaryKey => {target, name};
+}
+
 @DriftDatabase(tables: [
   TrackPoints,
   TrackLayers,
@@ -237,6 +298,8 @@ class MergedTrips extends Table {
   Places,
   Visits,
   MergedTrips,
+  LocalMeta,
+  FogSyncBases,
 ])
 class AppDb extends _$AppDb {
   AppDb() : super(openConnection());
@@ -244,8 +307,15 @@ class AppDb extends _$AppDb {
   /// Test-only: build against an injected executor (e.g. `NativeDatabase.memory()`).
   AppDb.forTesting(super.e);
 
+  /// 后台 isolate 里的第二个入口，连的是界面那边已经打开的同一个库。
+  AppDb.attached(DatabaseConnection super.e);
+
+  /// 库是不是开在另一个 isolate 里。测试直接开在当前这个里面。
+  Future<bool> get inBackground async =>
+      await connection.connectionData != null;
+
   @override
-  int get schemaVersion => 11;
+  int get schemaVersion => 12;
 
   /// Secondary indexes, created idempotently on every open (so a DB that
   /// predates them gets them without a schema bump, and a fresh one gets
@@ -278,15 +348,34 @@ class AppDb extends _$AppDb {
     'CREATE INDEX IF NOT EXISTS idx_fog_erases_layer ON fog_erases(layer_id)',
   ];
 
+  /// 图层行一没，它在本机的编号就认不出是哪个图层了，而轨迹和迷雾还挂在这个编号下面。
+  /// 同步是直接按 uuid 删图层行的，所以记在库里，从哪条路删的都漏不掉。用处见
+  /// [ensureLayersForContent]。
+  static const _rememberGoneLayers =
+      'CREATE TRIGGER IF NOT EXISTS track_layers_gone '
+      'AFTER DELETE ON track_layers BEGIN '
+      'INSERT OR REPLACE INTO local_meta (key, value) '
+      "VALUES ('${LocalMeta.goneLayerKey}:' || OLD.id, OLD.uuid); END";
+
+  /// 到访一条不剩，说明被清空了，下次从头识别。清空的地方不止一处，所以也记在库里。
+  static const _forgetVisitMark =
+      'CREATE TRIGGER IF NOT EXISTS visits_emptied AFTER DELETE ON visits '
+      'WHEN NOT EXISTS (SELECT 1 FROM visits) BEGIN '
+      "DELETE FROM local_meta WHERE key = '${LocalMeta.visitsKey}'; END";
+
   @override
   MigrationStrategy get migration => MigrationStrategy(
         beforeOpen: (details) async {
+          await customStatement(_rememberGoneLayers);
+          await customStatement(_forgetVisitMark);
           for (final s in _indexStatements) {
             await customStatement(s);
           }
         },
         onCreate: (m) async {
           await m.createAll();
+          // 上次建到一半断电的话，表和这一行可能已经有了。
+          if ((await allLayers()).isNotEmpty) return;
           await into(trackLayers).insert(TrackLayersCompanion.insert(
             name: '默认图层',
             colorValue: 0xFF00BCD4,
@@ -298,18 +387,12 @@ class AppDb extends _$AppDb {
             // devices' default layers reconcile into one.
             uuid: const Value(kDefaultLayerUuid),
           ));
-          // FTS5 virtual table for journal full text search
-          await customStatement('''
-            CREATE VIRTUAL TABLE IF NOT EXISTS journal_fts USING fts5(
-              title, content, content_rowid='id'
-            );
-          ''');
         },
         onUpgrade: (m, from, to) async {
           if (from < 2) {
             // v2: per-journal privacy level + owner peer id.
-            await m.addColumn(journalEntries, journalEntries.level);
-            await m.addColumn(journalEntries, journalEntries.ownerPeerId);
+            await _addColumn(m, journalEntries, journalEntries.level);
+            await _addColumn(m, journalEntries, journalEntries.ownerPeerId);
           }
           if (from < 4) {
             // v4: per-peer location history for playback rewinds.
@@ -319,14 +402,14 @@ class AppDb extends _$AppDb {
             // v5: per-point trail width so the size control only affects
             // newly recorded points. Existing rows stay null and render at
             // the renderer's default width.
-            await m.addColumn(trackPoints, trackPoints.width);
+            await _addColumn(m, trackPoints, trackPoints.width);
           }
           if (from < 6) {
             // v6: per-layer path/fog style. Null = inherit global default,
             // so existing layers look unchanged until customised.
-            await m.addColumn(trackLayers, trackLayers.pathColor);
-            await m.addColumn(trackLayers, trackLayers.pathOpacity);
-            await m.addColumn(trackLayers, trackLayers.pathWidth);
+            await _addColumn(m, trackLayers, trackLayers.pathColor);
+            await _addColumn(m, trackLayers, trackLayers.pathOpacity);
+            await _addColumn(m, trackLayers, trackLayers.pathWidth);
           }
           if (from < 7) {
             // v7: deletion tombstones so deletes propagate through sync.
@@ -337,8 +420,8 @@ class AppDb extends _$AppDb {
             // EDITS to existing rows (imports used to skip any known uuid, so
             // edits never propagated); fog_erases records erased pixels so
             // the fog union-merge doesn't resurrect them.
-            await m.addColumn(journalEntries, journalEntries.updatedAt);
-            await m.addColumn(trackLayers, trackLayers.updatedAt);
+            await _addColumn(m, journalEntries, journalEntries.updatedAt);
+            await _addColumn(m, trackLayers, trackLayers.updatedAt);
             await m.createTable(fogErases);
           }
           if (from < 3) {
@@ -346,11 +429,11 @@ class AppDb extends _$AppDb {
             // import can dedup across devices instead of inserting clones
             // every time. Existing rows get a fresh UUID right away —
             // this happens once per existing row at migration time.
-            await m.addColumn(trackPoints, trackPoints.uuid);
-            await m.addColumn(trackLayers, trackLayers.uuid);
-            await m.addColumn(journalEntries, journalEntries.uuid);
-            await m.addColumn(chatMessages, chatMessages.uuid);
-            await m.addColumn(songFavorites, songFavorites.uuid);
+            await _addColumn(m, trackPoints, trackPoints.uuid);
+            await _addColumn(m, trackLayers, trackLayers.uuid);
+            await _addColumn(m, journalEntries, journalEntries.uuid);
+            await _addColumn(m, chatMessages, chatMessages.uuid);
+            await _addColumn(m, songFavorites, songFavorites.uuid);
             // SQLite has lower(hex(randomblob(16))) — formats as a 32-char
             // hex string. Good enough as an identity (collision odds 1/2^128).
             const expr = "lower(hex(randomblob(16)))";
@@ -383,7 +466,7 @@ class AppDb extends _$AppDb {
           }
           if (from < 10) {
             // v10: GPS anomaly flag on points + visits/places (stay detection).
-            await m.addColumn(trackPoints, trackPoints.flags);
+            await _addColumn(m, trackPoints, trackPoints.flags);
             await m.createTable(places);
             await m.createTable(visits);
           }
@@ -391,77 +474,249 @@ class AppDb extends _$AppDb {
             // v11: user-named bundles of replay sessions.
             await m.createTable(mergedTrips);
           }
+          if (from < 12) {
+            // v12：本机进度标记 + 迷雾瓦片的同步基线；手账的全文索引不要了。
+            await m.createTable(localMeta);
+            await m.createTable(fogSyncBases);
+            await customStatement('DROP TABLE IF EXISTS journal_fts');
+          }
         },
       );
+
+  /// 升级的每一步都各自落盘，版本号要等全部做完（包括给几十万个点建索引，好几秒）才写。
+  /// 中间断电的话下次会从头再来，所以每一步都要能重复做；SQLite 加列没有「没有才加」的写法。
+  Future<void> _addColumn(
+      Migrator m, TableInfo<Table, dynamic> table, GeneratedColumn column) async {
+    final has = await customSelect(
+      'SELECT 1 FROM pragma_table_info(?) WHERE name = ?',
+      variables: [
+        Variable.withString(table.actualTableName),
+        Variable.withString(column.name),
+      ],
+    ).get();
+    if (has.isEmpty) await m.addColumn(table, column);
+  }
+
+  // ─── 本机进度标记 ───
+
+  Future<String?> readMeta(String key) async => (await (select(localMeta)
+            ..where((t) => t.key.equals(key)))
+          .getSingleOrNull())
+      ?.value;
+
+  /// [value] 为 null 时删除。
+  Future<void> writeMeta(String key, String? value) async {
+    if (value == null) {
+      await (delete(localMeta)..where((t) => t.key.equals(key))).go();
+      return;
+    }
+    await into(localMeta).insertOnConflictUpdate(
+        LocalMetaCompanion.insert(key: key, value: value));
+  }
+
+  int? _deviceTag;
+
+  /// 这台设备的编号（1 到 65535），头一次用的时候随机取，只留在本机。同一个人的手机和车机
+  /// 恢复了同一份备份，靠它才分得开：谁录的点（`PointFlags.sourceOf`）、组队里谁是谁。
+  Future<int> deviceTag() async =>
+      _deviceTag ??
+      await transaction(() async {
+        final saved = int.tryParse(await readMeta(LocalMeta.deviceKey) ?? '');
+        final tag = saved ?? 1 + math.Random().nextInt(0xFFFF);
+        if (saved == null) await writeMeta(LocalMeta.deviceKey, '$tag');
+        return _deviceTag = tag;
+      });
 
   Stream<List<TrackLayer>> watchLayers() => select(trackLayers).watch();
   Future<List<TrackLayer>> allLayers() => select(trackLayers).get();
 
-  /// Self-heal the layer-driven render pipeline. The map, trail and journal
-  /// layers all iterate over `track_layers`, so content (points / fog /
-  /// journals) that references a layerId with NO matching layer row renders
-  /// as **nothing** — a DB whose layers got wiped (an over-eager tombstone,
-  /// a bad merge, a partial restore) shows a blank map despite holding all
-  /// its data. This recreates a visible layer row for every orphaned id
-  /// (reusing that id so existing content re-homes with no row rewrites),
-  /// and seeds a default layer if there are none at all.
+  /// 没处可去的内容归这里：默认图层，没有就编号最小的；一个图层都没有时为空。
+  Future<int?> _homeLayer() async => (await customSelect(
+        'SELECT id FROM track_layers ORDER BY uuid <> ?, id LIMIT 1',
+        variables: [Variable.withString(kDefaultLayerUuid)],
+      ).getSingleOrNull())
+          ?.read<int>('id');
+
+  /// 哪些图层号下面有内容。挨个往后找下一个不同的图层号，几百万个点也只查几次索引。
+  Future<Set<int>> _layersInUse() async => {
+        for (final t in [
+          'track_points',
+          'fog_tiles',
+          'journal_entries',
+          'visits',
+        ])
+          for (final r in await customSelect(
+            'WITH RECURSIVE l(id) AS (SELECT MIN(layer_id) FROM $t UNION ALL '
+            'SELECT (SELECT MIN(layer_id) FROM $t WHERE layer_id > l.id) '
+            'FROM l WHERE l.id IS NOT NULL) '
+            'SELECT id FROM l WHERE id IS NOT NULL',
+          ).get())
+            r.read<int>('id'),
+      };
+
+  /// 地图、轨迹、手账都按图层画，内容挂在一个不存在的图层上就什么都看不见。这里给它们
+  /// 找到归宿，返回新建了几个图层。启动时和每次导入之后都要跑。
   ///
-  /// The uuid is DETERMINISTIC per id (`recovered-layer-<id>`, or the stable
-  /// default uuid for id 1) so every device recovering the same orphan
-  /// converges on one uuid instead of spawning a copy per device.
-  ///
-  /// Recreating a layer is an "undelete" — so it also CLEARS any tombstone
-  /// for that layer's uuid. Without this, a tombstone for a recovered uuid
-  /// deleted the layer on the next sync, recovery recreated the same
-  /// (still-tombstoned) uuid, and the two fought forever — the "recreated N
-  /// orphaned layer(s)" churn seen on every sync.
-  /// Returns how many layers it created.
+  ///  * 别的设备删掉、并走了这个图层：照它说的办，见 [_settleGoneLayer]。
+  ///  * 图层表坏了、只恢复了一半：按原来的编号把图层补回来，内容不用动。补的 uuid 由编号
+  ///    算出来，几台设备各自修复也还是同一个图层；它的删除记录要一并划掉，不然下次同步又
+  ///    删，删了又补，没完没了。
   Future<int> ensureLayersForContent() async {
-    final referenced = <int>{};
-    for (final t in ['track_points', 'fog_tiles', 'journal_entries']) {
-      final rows =
-          await customSelect('SELECT DISTINCT layer_id AS lid FROM $t').get();
-      referenced.addAll(rows.map((r) => r.read<int>('lid')));
-    }
-    final existing = (await allLayers()).map((l) => l.id).toSet();
-    final orphans = referenced.difference(existing).toList()..sort();
-
-    String uuidForId(int id) => id == 1 ? kDefaultLayerUuid : 'recovered-layer-$id';
-
-    if (orphans.isEmpty) {
-      if (existing.isEmpty) {
-        // Content-free but layer-less (e.g. layers wiped, nothing recorded
-        // yet): reseed the default so the app is never in a zero-layer state.
-        await _clearLayerTombstone(kDefaultLayerUuid);
+    // 从备份里找回来的图层，当初怎么没的就不作数了。
+    await customUpdate(
+      "DELETE FROM tombstones WHERE tbl = 'track_layers' AND uuid LIKE '%>%' "
+      "AND SUBSTR(uuid, 1, INSTR(uuid, '>') - 1) IN "
+      '(SELECT uuid FROM track_layers)',
+      updateKind: UpdateKind.delete,
+    );
+    await _settleTrips();
+    final live = {for (final l in await allLayers()) l.id};
+    final orphans = (await _layersInUse()).difference(live).toList()..sort();
+    if (orphans.isEmpty && live.isNotEmpty) return 0;
+    return transaction(() async {
+      var made = 0;
+      Future<void> make(int? id, String uuid, String name) async {
+        await _clearLayerTombstone(uuid);
         await into(trackLayers).insert(TrackLayersCompanion.insert(
-          name: '默认图层',
+          id: Value.absentIfNull(id),
+          name: name,
           colorValue: 0xFF00BCD4,
           createdAt: DateTime.now(),
-          uuid: const Value(kDefaultLayerUuid),
-          // Fresh timestamp so this restore wins LWW against an older
-          // delete propagated from the cloud.
-          updatedAt: Value(DateTime.now()),
-        ));
-        return 1;
-      }
-      return 0;
-    }
-    for (final id in orphans) {
-      final uuid = uuidForId(id);
-      await _clearLayerTombstone(uuid);
-      await into(trackLayers).insert(
-        TrackLayersCompanion.insert(
-          name: id == 1 ? '默认图层' : '图层 $id',
-          colorValue: 0xFF00BCD4,
-          createdAt: DateTime.now(),
-          visible: const Value(true),
           uuid: Value(uuid),
           updatedAt: Value(DateTime.now()),
-        ).copyWith(id: Value(id)),
-        mode: InsertMode.insertOrIgnore,
+        ));
+        made++;
+      }
+
+      for (final id in orphans) {
+        final uuid = await readMeta('${LocalMeta.goneLayerKey}:$id') ??
+            (id == 1 ? kDefaultLayerUuid : '');
+        if (await _settleGoneLayer(id, uuid)) continue;
+        await (uuid == kDefaultLayerUuid
+            ? make(id, kDefaultLayerUuid, '默认图层')
+            : make(id, 'recovered-layer-$id', '图层 $id'));
+      }
+      if (await _homeLayer() == null) {
+        await make(null, kDefaultLayerUuid, '默认图层');
+      }
+      return made;
+    });
+  }
+
+  /// 占位的图层的修改时间：真的那份一收到就换掉它，不管那份记没记时间。
+  static final notSynced = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 图层的墓碑只说「这个图层没了」，里面的东西怎么办要另记一条（同一张表，跟着同步走）：
+  /// `图层>` = 连轨迹、迷雾一起删；`图层>目标` = 并进了目标图层。旧版本和同步代码把它当成
+  /// 一个不存在的图层，没有影响。
+  static String _fate(String uuid, [String into = '']) => '$uuid>$into';
+
+  /// 合并的行程按 uuid 认图层，图层并走了要跟着改，不然再也找不到那几段。
+  Future<void> _retargetTrips(String from, String dest, {bool edited = false}) =>
+      customUpdate(
+        'UPDATE merged_trips SET segments_json = REPLACE(segments_json, ?1, ?2)'
+        '${edited ? ', $_movedAt' : ''} WHERE INSTR(segments_json, ?1)',
+        variables: [Variable.withString('"$from"'), Variable.withString('"$dest"')],
+        updates: {mergedTrips},
+        updateKind: UpdateKind.update,
       );
+
+  /// 同一个图层在两台设备上各有各的 uuid，本机的 [from] 已经统一成 [to]。并进它的图层、合并的
+  /// 行程，记的还是原来的，都要能跟着找过去。
+  Future<void> layerRenumbered(String from, String to) async {
+    await _retargetTrips(from, to);
+    // 默认图层每台设备上都有，不用找。
+    if (from == kDefaultLayerUuid) return;
+    await recordTombstones('track_layers', [from, _fate(from, to)]);
+  }
+
+  /// 别的设备送来的行程，可能还指着这边已经并走的图层。
+  Future<void> _settleTrips() async {
+    final uuids = {for (final l in await allLayers()) l.id: l.uuid};
+    for (final uuid in await tombstonedUuids('track_layers')) {
+      final fate = await layerFate(uuid);
+      if (fate == null || fate.until != null) continue;
+      await _retargetTrips(uuid, uuids[fate.dest]!);
     }
-    return orphans.length;
+  }
+
+  /// 图层号 [id] 原来的 uuid 是 [uuid]。知道它是怎么没的就照着安置下面的内容，返回 true。
+  Future<bool> _settleGoneLayer(int id, String uuid) async {
+    if (uuid.isEmpty) return false;
+    // 同一个图层换了个编号回来了。
+    final again = await (select(trackLayers)
+          ..where((l) => l.uuid.equals(uuid))
+          ..limit(1))
+        .getSingleOrNull();
+    if (again != null) {
+      await _absorbLayer(id, again.id);
+      return true;
+    }
+    final fate = await layerFate(uuid);
+    if (fate == null) return false;
+    if (fate.until != null) await _dropLayerContent(id, until: fate.until);
+    var dest = fate.dest;
+    if (fate.missing case final uuid?) {
+      // 先按它的编号占个位：放进默认图层的话，等收到了也分不回来。
+      dest = await into(trackLayers).insert(TrackLayersCompanion.insert(
+        name: '还没同步完的图层',
+        colorValue: 0xFF00BCD4,
+        createdAt: DateTime.now(),
+        uuid: Value(uuid),
+        updatedAt: Value(notSynced),
+      ));
+    }
+    await _absorbLayer(id, dest, at: fate.at);
+    return true;
+  }
+
+  /// 图层 [uuid] 已经没了，里面的东西该归哪个图层；[until] 不为空时，这之前的都跟着删掉
+  /// 了。[at] 是它没了的时刻。[missing] 是它并进去的那个图层，还没同步到这台设备。没有删除
+  /// 记录、或者该把它原样补回来的，返回 null。
+  Future<({int dest, DateTime? until, DateTime at, String? missing})?>
+      layerFate(String uuid) async {
+    final gone = await (select(tombstones)
+          ..where((t) => t.tbl.equals('track_layers'))
+          // 几台设备处理得不一样时后来的算数，但并走总是压过删掉：宁可多留。
+          ..orderBy([
+            (t) => OrderingTerm.desc(t.uuid.like('%>')),
+            (t) => OrderingTerm.asc(t.deletedAt),
+          ]))
+        .get();
+    var at = gone.where((t) => t.uuid == uuid).firstOrNull?.deletedAt;
+    if (at == null || uuid.contains('>')) return null;
+    final fates = <String, ({String into, DateTime at})>{};
+    for (final t in gone) {
+      final i = t.uuid.indexOf('>');
+      if (i < 0) continue;
+      fates[t.uuid.substring(0, i)] =
+          (into: t.uuid.substring(i + 1), at: t.deletedAt);
+    }
+    final layers = {for (final l in await allLayers()) l.uuid: l.id};
+    int? dest;
+    DateTime? until;
+    String? missing;
+    // 并进去的那个后来也许又被并走、删掉了，一路找下去。走过的划掉，免得两台设备互相并成
+    // 一个圈。
+    for (var fate = fates.remove(uuid); fate != null;) {
+      at = fate.at;
+      dest = layers[fate.into];
+      if (fate.into.isEmpty) until = at;
+      missing = dest == null && fate.into.isNotEmpty ? fate.into : null;
+      fate = dest == null ? fates.remove(fate.into) : null;
+    }
+    if (missing == kDefaultLayerUuid || gone.any((t) => t.uuid == missing)) {
+      missing = null;
+    }
+    if (dest == null && uuid == kDefaultLayerUuid) {
+      // 默认图层在每台设备上生来就是同一个 uuid，别处删掉的不是这台的内容。
+      return null;
+    }
+    // 只有一条光秃秃的墓碑，是旧版本删的或并走的，分不清，全留下。
+    dest ??= await _homeLayer();
+    return dest == null
+        ? null
+        : (dest: dest, until: until, at: at!, missing: missing);
   }
 
   /// Drop a stale track_layers tombstone (a layer being restored/recovered).
@@ -487,12 +742,84 @@ class AppDb extends _$AppDb {
         uuid: const Value(kDefaultLayerUuid),
         updatedAt: Value(DateTime.now()),
       ));
-      for (final t in ['track_points', 'fog_tiles', 'journal_entries', 'fog_erases']) {
+      for (final t in ['track_points', 'journal_entries', 'visits']) {
         await customUpdate('UPDATE $t SET layer_id = ?',
             variables: [Variable.withInt(id)], updateKind: UpdateKind.update);
       }
+      await writeMeta(LocalMeta.visitsKey, null);
+      for (final r in await customSelect(
+              'SELECT DISTINCT layer_id AS id FROM fog_tiles')
+          .get()) {
+        await _moveFog(r.read<int>('id'), id);
+      }
+      // 从旧到新逐条并过去，同一块留下最近一次的时间。
+      final erases = await (select(fogErases)
+            ..orderBy([(e) => OrderingTerm.asc(e.erasedAt)]))
+          .get();
+      await delete(fogErases).go();
+      for (final e in erases) {
+        await recordFogErase(e.tileX, e.tileY, e.zoom, id, e.mask,
+            at: e.erasedAt);
+      }
       return id;
     });
+  }
+
+  /// 把图层 [from] 的迷雾并进 [dest]，更新时间早于 [at] 的记成 [at]。主键里带着图层号，
+  /// 两边都有的块不能直接改号，要把格子合到一起。
+  Future<void> _moveFog(int from, int dest, {DateTime? at}) async {
+    final any = await (select(fogTiles)
+          ..where((f) => f.layerId.equals(from))
+          ..limit(1))
+        .getSingleOrNull();
+    if (any == null) return;
+    // 并进来的可能是还没改细的旧迷雾，目标图层要再过一遍。
+    await writeMeta('${LocalMeta.fogThinKey}:$dest', null);
+    await customUpdate(
+      'UPDATE OR IGNORE fog_tiles '
+      'SET layer_id = ?, updated_at = MAX(updated_at, IFNULL(?, 0)) '
+      'WHERE layer_id = ?',
+      variables: [
+        Variable.withInt(dest),
+        Variable<DateTime>(at),
+        Variable.withInt(from),
+      ],
+      updates: {fogTiles},
+      updateKind: UpdateKind.update,
+    );
+    for (;;) {
+      final shared = await customSelect(
+        'SELECT a.*, b.bitmap AS under, b.updated_at AS under_at '
+        'FROM fog_tiles a JOIN fog_tiles b USING (tile_x, tile_y, zoom) '
+        'WHERE a.layer_id = ? AND b.layer_id = ? LIMIT 2000',
+        variables: [Variable.withInt(from), Variable.withInt(dest)],
+      ).get();
+      if (shared.isEmpty) return;
+      await batch((b) {
+        for (final r in shared) {
+          final tile = fogTiles.map(r.data);
+          final bits = Uint8List.fromList(r.read<Uint8List>('under'));
+          for (var i = 0; i < bits.length && i < tile.bitmap.length; i++) {
+            bits[i] |= tile.bitmap[i];
+          }
+          final times = [
+            tile.updatedAt,
+            r.read<DateTime>('under_at'),
+            if (at != null) at,
+          ];
+          b.insert(
+            fogTiles,
+            tile.copyWith(
+              layerId: dest,
+              bitmap: bits,
+              updatedAt: times.reduce((a, b) => a.isAfter(b) ? a : b),
+            ),
+            mode: InsertMode.insertOrReplace,
+          );
+          b.delete(fogTiles, tile);
+        }
+      });
+    }
   }
 
   /// Stamp a stable uuid on any content row that still has an empty one.
@@ -530,21 +857,52 @@ class AppDb extends _$AppDb {
           : d.copyWith(uuid: Value(_newUuid()));
   /// Every layer edit stamps [TrackLayers.updatedAt] so the edit wins
   /// last-write-wins sync merges against older copies on other devices.
-  Future<bool> updateLayer(TrackLayer l) => update(trackLayers)
-      .replace(l.copyWith(updatedAt: Value(DateTime.now())));
+  Future<bool> updateLayer(TrackLayer l) async => update(trackLayers).replace(
+      l.copyWith(updatedAt: Value(await _editedAt('track_layers', l.id))));
 
-  /// Force a single layer's visibility. Used by FOW import so freshly-imported
-  /// fog can never land on a layer whose eye is off (map only renders visible
-  /// layers) and read as "导入不生效/没了".
-  Future<void> setLayerVisible(int id, bool visible) =>
-      (update(trackLayers)..where((l) => l.id.equals(id))).write(
-          TrackLayersCompanion(
-              visible: Value(visible), updatedAt: Value(DateTime.now())));
-  Future<int> deleteLayer(int id) async {
-    final row = await (select(trackLayers)..where((l) => l.id.equals(id)))
-        .getSingleOrNull();
-    if (row != null) await recordTombstones('track_layers', [row.uuid]);
-    return (delete(trackLayers)..where((l) => l.id.equals(id))).go();
+  /// 显示或藏起一个图层。导入时也用它：地图只画看得见的图层，导进藏着的图层就像没导入。
+  ///
+  /// 本来就是这样的不动它：改了修改时间，会盖掉别的设备上刚改的名字和颜色。
+  Future<void> setLayerVisible(int id, bool visible) async =>
+      (update(trackLayers)
+            ..where((l) => l.id.equals(id) & l.visible.equals(!visible)))
+          .write(TrackLayersCompanion(
+              visible: Value(visible),
+              updatedAt: Value(await _editedAt('track_layers', id))));
+
+  /// 删图层，连同里面的轨迹、迷雾和到访；手账是用户写的，改归默认图层留下。
+  ///
+  /// 默认图层在每台设备上生来就是同一个 uuid，删了会连累从没同步过的设备，不给删。
+  Future<void> deleteLayer(int id) => transaction(() async {
+        final row = await (select(trackLayers)..where((l) => l.id.equals(id)))
+            .getSingleOrNull();
+        if (row == null || row.uuid == kDefaultLayerUuid) return;
+        await recordTombstones(
+            'track_layers', [row.uuid, if (row.uuid.isNotEmpty) _fate(row.uuid)]);
+        await writeMeta('${LocalMeta.deletedLayerKey}:${row.uuid}', '1');
+        await (delete(trackLayers)..where((l) => l.id.equals(id))).go();
+        await _dropLayerContent(id);
+        final home = await _homeLayer();
+        if (home != null) {
+          await _absorbLayer(id, home, at: DateTime.now(), edited: true);
+        }
+      });
+
+  /// 图层 [uuid] 是用户在这台设备上删的。
+  Future<bool> deletedHere(String uuid) async =>
+      await readMeta('${LocalMeta.deletedLayerKey}:$uuid') != null;
+
+  /// 删掉图层号 [id] 下面的轨迹、迷雾和到访。[until] 之后的留着：那是别的设备删图层时还
+  /// 不知道的。
+  Future<void> _dropLayerContent(int id, {DateTime? until}) async {
+    Expression<bool> old(Column<int> layer, Column<DateTime> at) =>
+        layer.equals(id) &
+        (until == null
+            ? const Constant(true)
+            : at.isSmallerOrEqualValue(until));
+    await (delete(trackPoints)..where((p) => old(p.layerId, p.time))).go();
+    await (delete(fogTiles)..where((f) => old(f.layerId, f.updatedAt))).go();
+    await (delete(visits)..where((v) => old(v.layerId, v.startedAt))).go();
   }
 
   Future<int> insertPoint(TrackPointsCompanion p) =>
@@ -564,8 +922,15 @@ class AppDb extends _$AppDb {
                     : p.copyWith(uuid: Value(_newUuid())))
                 .toList(),
           ));
+  /// 所有图层里这段时间的点，按时间，同一秒的按写进来的先后。
   Future<List<TrackPoint>> pointsBetween(DateTime from, DateTime to) =>
-      (select(trackPoints)..where((t) => t.time.isBetweenValues(from, to))).get();
+      (select(trackPoints)
+            ..where((t) => t.time.isBetweenValues(from, to))
+            ..orderBy([
+              (t) => OrderingTerm.asc(t.time),
+              (t) => OrderingTerm.asc(t.id),
+            ]))
+          .get();
   Future<List<TrackPoint>> pointsForLayer(int layerId) =>
       (select(trackPoints)..where((t) => t.layerId.equals(layerId))).get();
 
@@ -579,7 +944,8 @@ class AppDb extends _$AppDb {
   }) {
     final q = select(trackPoints)
       ..where((t) {
-        var e = t.layerId.isIn(layerIds) & t.flags.equals(0);
+        var e = t.layerId.isIn(layerIds) &
+            t.flags.bitwiseAnd(const Constant(1)).equals(0);
         if (from != null) e = e & t.time.isBiggerOrEqualValue(from);
         if (to != null) e = e & t.time.isSmallerOrEqualValue(to);
         return e;
@@ -587,26 +953,31 @@ class AppDb extends _$AppDb {
       ..orderBy([
         (t) => OrderingTerm.asc(t.layerId),
         (t) => OrderingTerm.asc(t.time),
+        // 同一秒里的几个点按入库顺序，连线才不会来回跳。
+        (t) => OrderingTerm.asc(t.id),
       ]);
     return q.get();
   }
 
-  /// Dedup keys (`timeMs|lat6|lng6`) of the points already on [layerId]
-  /// inside [from, to]. Track-file import uses this so re-importing the
-  /// same GPX twice (or a GPX that overlaps a recorded session) doesn't
-  /// double every point — Dawarich's `(user, timestamp, lonlat)` unique
-  /// index, done at ingest time because our sync identity is the uuid.
-  Future<Set<String>> pointDedupKeys(
-      int layerId, DateTime from, DateTime to) async {
-    final rows = await (select(trackPoints)
-          ..where((t) =>
-              t.layerId.equals(layerId) & t.time.isBetweenValues(from, to)))
-        .get();
-    return {for (final r in rows) pointDedupKey(r.time, r.lat, r.lng)};
+  /// 图层 [layerId] 里落在 [secs] 这些秒上的点，写成 [pointDedupKey] 的样子。导入轨迹文件时
+  /// 拿来比，同一个文件导两次、和录过的重叠都不会多出一份。
+  ///
+  /// 只查这些秒，不查整段时间：几张跨了好几年的照片，会把整个图层都读进来。
+  Future<Set<String>> pointDedupKeys(int layerId, Set<int> secs) async {
+    final rows = await customSelect(
+        'SELECT time, lat, lng FROM track_points WHERE layer_id = ? '
+        'AND time IN (SELECT value FROM json_each(?))',
+        variables: [Variable(layerId), Variable(jsonEncode([...secs]))]).get();
+    return {
+      for (final r in rows)
+        pointDedupKey(r.data['time'] as int, r.data['lat'] as double,
+            r.data['lng'] as double)
+    };
   }
 
-  static String pointDedupKey(DateTime t, double lat, double lng) =>
-      '${t.millisecondsSinceEpoch}|${(lat * 1e6).round()}|${(lng * 1e6).round()}';
+  /// 库里的时间只存到秒，文件里的常带毫秒：按毫秒比的话，重导同一个文件会全部重复。
+  static String pointDedupKey(int sec, double lat, double lng) =>
+      '$sec|${(lat * 1e6).round()}|${(lng * 1e6).round()}';
 
   /// Earliest / latest point time across all layers (null when empty).
   Future<(DateTime, DateTime)?> pointTimeSpan() async {
@@ -629,8 +1000,6 @@ class AppDb extends _$AppDb {
     final row = await q.getSingleOrNull();
     return row?.read(trackPoints.time.max());
   }
-  Stream<List<TrackPoint>> watchPointsForLayer(int layerId) =>
-      (select(trackPoints)..where((t) => t.layerId.equals(layerId))).watch();
 
   Future<FogTile?> getFogTile(int x, int y, int z, int layer) async {
     return (select(fogTiles)
@@ -684,58 +1053,200 @@ class AppDb extends _$AppDb {
     final stamped = (j.uuid.present && j.uuid.value.isNotEmpty)
         ? j
         : j.copyWith(uuid: Value(_newUuid()));
-    final id = await into(journalEntries).insert(stamped);
-    await customStatement(
-      'INSERT INTO journal_fts(rowid, title, content) VALUES (?, ?, ?)',
-      [id, stamped.title.value, stamped.richContent.value],
-    );
-    return id;
+    return into(journalEntries).insert(stamped);
   }
 
-  Future<List<JournalEntry>> searchJournal(String query) async {
-    final rows = await customSelect(
-      'SELECT j.* FROM journal_entries j '
-      'JOIN journal_fts f ON f.rowid = j.id '
-      'WHERE journal_fts MATCH ? ORDER BY j.time DESC LIMIT 100',
-      variables: [Variable.withString(query)],
-      readsFrom: {journalEntries},
-    ).get();
-    return rows.map((r) => journalEntries.map(r.data)).toList();
+  /// 改一篇手账，盖上改动的时间；已经没有这一篇了返回 false。
+  Future<bool> updateJournal(int id, JournalEntriesCompanion patch) async =>
+      await (update(journalEntries)..where((j) => j.id.equals(id))).write(patch
+          .copyWith(updatedAt: Value(await _editedAt('journal_entries', id)))) >
+      0;
+
+  /// 表 [table] 里第 [id] 行这次改动该记成什么时候。车机的钟可能慢几小时、停在好几年前，
+  /// 照着它记，刚改的反而比改之前的还旧，下次同步就被盖回去了。所以至少比原来记的晚一秒
+  /// （库里的时间只到秒）。
+  Future<DateTime> _editedAt(String table, int id) async {
+    final was = (await customSelect(
+                'SELECT updated_at AS at FROM $table WHERE id = ?',
+                variables: [Variable.withInt(id)])
+            .getSingleOrNull())
+        ?.readNullable<DateTime>('at');
+    final now = DateTime.now();
+    if (was == null) return now;
+    final next = was.add(const Duration(seconds: 1));
+    return now.isBefore(next) ? next : now;
   }
+
+  Future<List<JournalEntry>> searchJournal(String query) =>
+      journalPage(query: query, limit: 100);
+
+  Future<JournalEntry?> journalById(int id) =>
+      (select(journalEntries)..where((j) => j.id.equals(id)))
+          .getSingleOrNull();
 
   Future<List<JournalEntry>> recentJournal({int limit = 50}) =>
-      (select(journalEntries)
-            ..orderBy([(j) => OrderingTerm.desc(j.time)])
-            ..limit(limit))
-          .get();
+      journalPage(limit: limit);
 
-  Future<void> mergeLayers(List<int> sourceLayerIds, int destLayerId) async {
-    await (update(trackPoints)..where((p) => p.layerId.isIn(sourceLayerIds)))
-        .write(TrackPointsCompanion(layerId: Value(destLayerId)));
-    await (update(journalEntries)
-          ..where((j) => j.layerId.isIn(sourceLayerIds)))
-        .write(JournalEntriesCompanion(
-      layerId: Value(destLayerId),
-      // The move is an edit — stamp it so it propagates over older copies.
-      updatedAt: Value(DateTime.now()),
-    ));
-    // Content rows moved (not deleted) — only the layer rows get tombstones.
-    final gone = await (select(trackLayers)
-          ..where((l) => l.id.isIn(sourceLayerIds)))
-        .get();
-    await recordTombstones('track_layers', gone.map((l) => l.uuid));
-    await (delete(trackLayers)..where((l) => l.id.isIn(sourceLayerIds))).go();
+  /// 手账从新到旧的一页。[after] 是上一页的最后一篇；[query] 非空时只要标题或正文里含有
+  /// 全部关键词的。
+  ///
+  /// 中文没有词的边界，数据库的全文索引搜「上海」找不到「上海外滩」，所以自己逐篇比对。
+  /// 一批一百篇，批与批之间让界面先画，几千篇也不会卡住。
+  Future<List<JournalEntry>> journalPage(
+      {JournalEntry? after, String query = '', int limit = 50}) async {
+    final words = query.trim();
+    final batch = words.isEmpty ? limit : 100;
+    final found = <JournalEntry>[];
+    while (true) {
+      final from = after;
+      final rows = await (select(journalEntries)
+            ..where((j) => from == null
+                ? const Constant(true)
+                : j.time.isSmallerThanValue(from.time) |
+                    (j.time.equals(from.time) & j.id.isSmallerThanValue(from.id)))
+            ..orderBy([
+              (j) => OrderingTerm.desc(j.time),
+              (j) => OrderingTerm.desc(j.id),
+            ])
+            ..limit(batch))
+          .get();
+      found.addAll(words.isEmpty
+          ? rows
+          : rows.where((j) => journalMatches(j.title, j.richContent, words)));
+      if (found.length >= limit || rows.length < batch) {
+        return found.take(limit).toList();
+      }
+      after = rows.last;
+    }
   }
 
-  /// Erase points in a circular region (path editing - erase).
-  /// Insert a single manually-painted track point (the map "add" tool).
-  /// Carries its own [width] so it renders at the brush size, independent
-  /// of whatever the recording size setting is later changed to.
+  /// 照片栏或正文里用到 [src] 这张图的手账。
+  Future<List<JournalEntry>> journalUsing(String src) {
+    Expression<bool> has(GeneratedColumn<String> column) =>
+        FunctionCallExpression<int>('instr', [column, Variable(src)])
+            .isBiggerThanValue(0);
+    return (select(journalEntries)
+          ..where((j) => has(j.mediaPaths) | has(j.richContent)))
+        .get();
+  }
+
+  /// 照片栏或正文里还有本机照片的手账（传到图床之后换成网址，就不在其中了）。
+  Future<List<JournalEntry>> journalWithLocalImages() =>
+      (select(journalEntries)
+            ..where((j) =>
+                j.mediaPaths.like('/%') |
+                j.mediaPaths.like('%\n/%') |
+                j.richContent.like('%"image":"/%')))
+          .get();
+
+  /// 一块经纬度范围里最近写的手账，只取画图钉要的几样（见 [JournalSpot]）。
+  Future<List<JournalSpot>> journalSpotsIn({
+    required double south,
+    required double north,
+    required double west,
+    required double east,
+    int limit = 200,
+  }) async {
+    final j = journalEntries;
+    final rows = await (selectOnly(j)
+          ..addColumns([j.id, j.title, j.lat, j.lng, j.time, j.mediaPaths])
+          ..where(j.lat.isBetweenValues(south, north) &
+              j.lng.isBetweenValues(west, east))
+          ..orderBy([OrderingTerm.desc(j.time)])
+          ..limit(limit))
+        .get();
+    return [
+      for (final r in rows)
+        (
+          id: r.read(j.id)!,
+          title: r.read(j.title)!,
+          lat: r.read(j.lat)!,
+          lng: r.read(j.lng)!,
+          time: r.read(j.time)!,
+          mediaPaths: r.read(j.mediaPaths)!,
+        ),
+    ];
+  }
+
+  /// 离这一点 [meters] 米以内的手账，近的在前。
+  Future<List<JournalEntry>> journalNear(double lat, double lng,
+      {double meters = 5000, int limit = 200}) {
+    final r = meters / 111320;
+    // 经度一度的长度随纬度变短，不折算的话在北方会漏掉东西两侧的。
+    final kx = math.cos(lat * math.pi / 180).clamp(0.01, 1.0);
+    return (select(journalEntries)
+          ..where((j) =>
+              j.lat.isBetweenValues(lat - r, lat + r) &
+              j.lng.isBetweenValues(lng - r / kx, lng + r / kx) &
+              _distance2(j, lat, lng, kx).isSmallerThanValue(r * r))
+          ..orderBy([
+            (j) => OrderingTerm.asc(_distance2(j, lat, lng, kx)),
+          ])
+          ..limit(limit))
+        .get();
+  }
+
+  static Expression<double> _distance2(
+      $JournalEntriesTable j, double lat, double lng, double kx) {
+    final y = j.lat - Constant(lat);
+    final x = (j.lng - Constant(lng)) * Constant(kx);
+    return y * y + x * x;
+  }
+
+  /// 把 [sourceLayerIds] 并进 [destLayerId]，内容一样不少，只有这几个图层没了。
+  Future<void> mergeLayers(List<int> sourceLayerIds, int destLayerId) =>
+      transaction(() async {
+        assert(!sourceLayerIds.contains(destLayerId));
+        final now = DateTime.now();
+        final uuids = {for (final l in await allLayers()) l.id: l.uuid};
+        final dest = uuids[destLayerId] ?? '';
+        for (final id in sourceLayerIds) {
+          await _absorbLayer(id, destLayerId, at: now, edited: true);
+          final uuid = uuids[id] ?? '';
+          await recordTombstones('track_layers',
+              [uuid, if (uuid.isNotEmpty && dest.isNotEmpty) _fate(uuid, dest)]);
+          if (uuid.isNotEmpty) await _retargetTrips(uuid, dest, edited: true);
+        }
+        await (delete(trackLayers)..where((l) => l.id.isIn(sourceLayerIds)))
+            .go();
+      });
+
+  /// 跟着图层搬了家的手账、到访、行程只比原来晚一秒：压得过没动过的副本，又不会盖掉别的
+  /// 设备上真正改过、还没同步过来的那份。
+  static const _movedAt = 'updated_at = IFNULL(updated_at + 1, 0)';
+
+  /// 图层号 [from] 下面的东西全搬进图层 [dest]。
+  ///
+  /// [at] 是决定这么搬的时刻，迷雾至少记成那时候，才压得过目标图层里更早的擦除。
+  /// [edited] = 在这台设备上亲手搬的，见 [_movedAt]；照着别的设备的结果补搬时不动时间。
+  Future<void> _absorbLayer(int from, int dest,
+      {DateTime? at, bool edited = false}) async {
+    final moved = await (update(trackPoints)
+          ..where((p) => p.layerId.equals(from)))
+        .write(TrackPointsCompanion(layerId: Value(dest)));
+    // 两边的轨迹混到了一起，停留得从头认一遍。
+    if (moved > 0) await writeMeta(LocalMeta.visitsKey, null);
+    for (final table in <TableInfo<Table, dynamic>>[journalEntries, visits]) {
+      await customUpdate(
+        'UPDATE ${table.actualTableName} SET layer_id = ?1'
+        '${edited ? ', $_movedAt' : ''} WHERE layer_id = ?2',
+        variables: [Variable.withInt(dest), Variable.withInt(from)],
+        updates: {table},
+        updateKind: UpdateKind.update,
+      );
+    }
+    await _moveFog(from, dest, at: at);
+    // 擦除记录只对它自己那个图层说话，搬过去会把目标图层里走过的路也擦掉。
+    await (delete(fogErases)..where((e) => e.layerId.equals(from))).go();
+  }
+
+  /// 插入一个「此刻在这里」的点。只给测试播种用：地图上的「添加」只补迷雾，不再
+  /// 凭空造一个轨迹点（那会混进回放、热图、到访和里程）。
   Future<int> insertManualPoint({
     required double lat,
     required double lng,
     required int layerId,
-    required double width,
+    double? width,
   }) =>
       insertPoint(TrackPointsCompanion.insert(
         lat: lat,
@@ -745,21 +1256,39 @@ class AppDb extends _$AppDb {
         width: Value(width),
       ));
 
-  Future<int> erasePointsAround(double lat, double lng, double radiusMeters) async {
-    final dLat = radiusMeters / 111320.0;
-    final dLng = radiusMeters / (111320.0 * (lat.abs() < 89 ? 1 : 0.01));
-    Expression<bool> inBox($TrackPointsTable p) =>
-        p.lat.isBetweenValues(lat - dLat, lat + dLat) &
-        p.lng.isBetweenValues(lng - dLng, lng + dLng);
+  /// 删掉以 (lat, lng) 为圆心、[radiusMeters] 内的轨迹点。[layerId] 限定只动正在
+  /// 编辑的那个图层 —— 迷雾擦除也只擦那一层，别的图层在同一处走过的点不能跟着没。
+  Future<int> erasePointsAround(double lat, double lng, double radiusMeters,
+      {int? layerId}) async {
+    // 先用经纬度框走索引，再按真实距离取圆。
+    final dLat = radiusMeters / 111320.0 * 1.01;
+    final dLng = dLat / math.max(0.01, math.cos(lat * math.pi / 180.0).abs());
+    final near = await (select(trackPoints)
+          ..where((p) {
+            final box = p.lat.isBetweenValues(lat - dLat, lat + dLat) &
+                p.lng.isBetweenValues(lng - dLng, lng + dLng);
+            return layerId == null ? box : box & p.layerId.equals(layerId);
+          }))
+        .get();
+    final doomed = [
+      for (final p in near)
+        if (haversineMeters(lat, lng, p.lat, p.lng) <= radiusMeters) p
+    ];
+    if (doomed.isEmpty) return 0;
     // Tombstone BEFORE deleting so an erase survives the next sync merge
     // instead of being resurrected from the cloud copy.
-    final doomed = await (select(trackPoints)..where(inBox)).get();
-    await recordTombstones(
-        'track_points', doomed.map((p) => p.uuid).where((u) => u.isNotEmpty));
-    return (delete(trackPoints)..where(inBox)).go();
+    await transaction(() async {
+      await recordTombstones('track_points',
+          doomed.map((p) => p.uuid).where((u) => u.isNotEmpty));
+      for (var i = 0; i < doomed.length; i += 500) {
+        final ids = [for (final p in doomed.skip(i).take(500)) p.id];
+        await (delete(trackPoints)..where((p) => p.id.isIn(ids))).go();
+      }
+    });
+    return doomed.length;
   }
 
-  /// Delete one journal entry (row + FTS index) and tombstone its uuid.
+  /// Delete one journal entry and tombstone its uuid.
   Future<void> deleteJournalById(int id) async {
     final row = await (select(journalEntries)..where((j) => j.id.equals(id)))
         .getSingleOrNull();
@@ -768,7 +1297,6 @@ class AppDb extends _$AppDb {
       await recordTombstones('journal_entries', [row.uuid]);
     }
     await (delete(journalEntries)..where((j) => j.id.equals(id))).go();
-    await customStatement('DELETE FROM journal_fts WHERE rowid=?', [id]);
   }
 
   /// Delete one song favorite and tombstone its uuid.
@@ -791,9 +1319,9 @@ class AppDb extends _$AppDb {
           ? p
           : p.copyWith(uuid: Value(_newUuid())));
 
-  Future<void> updatePlace(int id, PlacesCompanion patch) =>
-      (update(places)..where((p) => p.id.equals(id)))
-          .write(patch.copyWith(updatedAt: Value(DateTime.now())));
+  Future<void> updatePlace(int id, PlacesCompanion patch) async =>
+      (update(places)..where((p) => p.id.equals(id))).write(
+          patch.copyWith(updatedAt: Value(await _editedAt('places', id))));
 
   /// Delete a place; its visits are re-pointed to [reassignTo] (or left
   /// place-less) so history is never lost with a rename-and-merge.
@@ -810,6 +1338,54 @@ class AppDb extends _$AppDb {
     }
     await (delete(places)..where((p) => p.id.equals(id))).go();
   }
+  /// 叫得出名字的地点：用户起过名的，或者查到了名字、有到访在用的。
+  Future<List<Place>> namedPlaces() => (select(places)
+        ..where((p) =>
+            p.source.equals(1) |
+            p.name.like('%未命名地点').not() &
+                existsQuery(select(visits)
+                  ..where((v) =>
+                      v.placeId.equalsExp(p.id) &
+                      v.deletedAt.isNull() &
+                      v.status.equals(2).not()))))
+      .get();
+
+  /// 还没问过名字的地点，新的在前。带「 · 未命名地点」的是只查到了城市的旧名字。
+  Future<List<Place>> placesToName({int limit = 200}) => (select(places)
+        ..where((p) =>
+            p.city.isNull() |
+            p.source.equals(0) & p.name.like('% · 未命名地点'))
+        ..orderBy([(p) => OrderingTerm.desc(p.id)])
+        ..limit(limit))
+      .get();
+
+  /// 记下查来的地名。名字只在用户没起过时才换；不记修改时间，同步时压不过别的设备上用户
+  /// 起的名字。
+  Future<void> namePlace(int id,
+          {required String name,
+          required String country,
+          required String province,
+          required String city}) =>
+      customUpdate(
+        'UPDATE places SET country = ?, province = ?, city = ?, name = CASE '
+        "WHEN source = 0 AND name LIKE '%未命名地点' THEN ? ELSE name END "
+        'WHERE id = ?',
+        variables: [
+          for (final v in [country, province, city, name])
+            Variable.withString(v),
+          Variable.withInt(id),
+        ],
+        updates: {places},
+        updateKind: UpdateKind.update,
+      );
+
+  /// 清掉机器建的、已经没有到访指着的地点。不留删除记录：别的设备上也许正用着。
+  Future<int> dropUnusedPlaces() => customUpdate(
+        'DELETE FROM places WHERE source = 0 AND NOT EXISTS '
+        '(SELECT 1 FROM visits v WHERE v.place_id = places.id)',
+        updates: {places},
+        updateKind: UpdateKind.delete,
+      );
 
   /// Visits whose interval intersects [from, to]. Soft-deleted rows are
   /// excluded unless [includeDeleted]; declined rows are included (they're
@@ -846,9 +1422,9 @@ class AppDb extends _$AppDb {
                 v.id.isIn(ids) & v.status.equals(0) & v.deletedAt.isNull()))
           .go();
 
-  Future<void> updateVisit(int id, VisitsCompanion patch) =>
-      (update(visits)..where((v) => v.id.equals(id)))
-          .write(patch.copyWith(updatedAt: Value(DateTime.now())));
+  Future<void> updateVisit(int id, VisitsCompanion patch) async =>
+      (update(visits)..where((v) => v.id.equals(id))).write(
+          patch.copyWith(updatedAt: Value(await _editedAt('visits', id))));
 
   /// Soft delete: the row stays as a tombstone so detection never suggests
   /// this stay again. (A confirmed visit the user deletes is still an anchor.)
@@ -871,12 +1447,27 @@ class AppDb extends _$AppDb {
   Future<Set<String>> daysWithPoints(DateTime from, DateTime to) async {
     final rows = await customSelect(
       "SELECT DISTINCT date(time, 'unixepoch', 'localtime') AS d "
-      'FROM track_points WHERE time BETWEEN ? AND ? AND flags = 0',
+      'FROM track_points WHERE time BETWEEN ? AND ? AND flags & 1 = 0',
       variables: [
         Variable.withInt(from.millisecondsSinceEpoch ~/ 1000),
         Variable.withInt(to.millisecondsSinceEpoch ~/ 1000),
       ],
       readsFrom: {trackPoints},
+    ).get();
+    return {for (final r in rows) r.read<String>('d')};
+  }
+
+  /// 有轨迹或手账的日子，本地日期 yyyy-MM-dd。轨迹从一天直接跳到下一个有点的日子，不逐点
+  /// 扫：录了几年是上千万个点，日子只有一千来个。
+  Future<Set<String>> daysWithContent() async {
+    const day = "'unixepoch', 'localtime'";
+    final rows = await customSelect(
+      'WITH RECURSIVE hop(t) AS (SELECT MIN(time) FROM track_points UNION ALL '
+      'SELECT (SELECT MIN(time) FROM track_points WHERE time >= '
+      "CAST(strftime('%s', date(hop.t, $day, '+1 day'), 'utc') AS INTEGER)) "
+      'FROM hop WHERE hop.t IS NOT NULL) '
+      'SELECT date(t, $day) AS d FROM hop WHERE t IS NOT NULL '
+      'UNION SELECT date(time, $day) FROM journal_entries',
     ).get();
     return {for (final r in rows) r.read<String>('d')};
   }
@@ -898,10 +1489,11 @@ class AppDb extends _$AppDb {
           ? t
           : t.copyWith(uuid: Value(_newUuid())));
 
-  Future<void> renameMergedTrip(int id, String name) =>
+  Future<void> renameMergedTrip(int id, String name) async =>
       (update(mergedTrips)..where((t) => t.id.equals(id))).write(
           MergedTripsCompanion(
-              name: Value(name), updatedAt: Value(DateTime.now())));
+              name: Value(name),
+              updatedAt: Value(await _editedAt('merged_trips', id))));
 
   /// 解散合并记录：只删这条“捆绑”，原始轨迹段一个点都不动。
   Future<void> deleteMergedTrip(int id) async {
@@ -1044,27 +1636,10 @@ class AppDb extends _$AppDb {
   // ─── Sync merge helpers（行级 LWW 更新）─────────────────────────────────
 
   /// Overwrite an existing journal entry (matched by uuid) with imported
-  /// fields and keep the FTS mirror in step. Used by the sync merge when the
-  /// incoming copy is strictly newer than ours.
+  /// fields. Used by the sync merge when the incoming copy is strictly newer
+  /// than ours.
   Future<void> applyJournalUpdateByUuid(
-      String uuid, JournalEntriesCompanion data) async {
-    await (update(journalEntries)..where((j) => j.uuid.equals(uuid)))
-        .write(data);
-    // limit(1): uuid SHOULD be unique, but historical double-imports could
-    // have cloned rows — getSingle would throw and abort the whole module.
-    final rows = await (select(journalEntries)
-          ..where((j) => j.uuid.equals(uuid))
-          ..limit(1))
-        .get();
-    if (rows.isEmpty) return;
-    final row = rows.first;
-    // FTS5 rows are cheapest to refresh as delete+insert.
-    await customStatement(
-        'DELETE FROM journal_fts WHERE rowid=?', [row.id]);
-    await customStatement(
-      'INSERT INTO journal_fts(rowid, title, content) VALUES (?, ?, ?)',
-      [row.id, row.title, row.richContent],
-    );
-  }
+          String uuid, JournalEntriesCompanion data) =>
+      (update(journalEntries)..where((j) => j.uuid.equals(uuid))).write(data);
 }
 
