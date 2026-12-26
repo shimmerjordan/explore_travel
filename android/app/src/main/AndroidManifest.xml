@@ -20,12 +20,15 @@
          FlutterForegroundTask.requestIgnoreBatteryOptimization()
          silently no-ops on modern ROMs. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
-    <uses-permission android:name="android.permission.CAMERA"/>
+    <!-- 应用内更新：把下载好的新版本交给系统安装器，见 AppUpdate.kt。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <!-- 不声明 CAMERA：拍照是交给系统相机做的，声明了反而要先弹一次授权才肯打开它。 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>
-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
+    <!-- Android 14 起用户可以只给几张照片。声明了它，连带的「照片位置」权限才记得住，
+         不然每次选照片都要重新问、重新挑一遍。 -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
     <!-- Required so the photo picker / MediaStore returns the original
@@ -34,8 +37,8 @@
          coordinates on Android 10+. Runtime-requested before reading EXIF. -->
     <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION"/>
     <application
-        android:label="explore_journal"
-        android:name="${applicationName}"
+        android:label="Explore Journal"
+        android:name=".ExploreApp"
         android:icon="@mipmap/ic_launcher"
         android:networkSecurityConfig="@xml/network_security_config"
         android:usesCleartextTraffic="true"
@@ -83,11 +86,43 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- 录制通知的小图标，background_task.dart 按这个名字来找。 -->
+        <meta-data
+            android:name="com.explorejournal.RECORD_ICON"
+            android:resource="@drawable/ic_stat_record" />
         <service
             android:name="com.pravera.flutter_foreground_task.service.ForegroundService"
             android:foregroundServiceType="location"
             android:exported="false"
             android:stopWithTask="false" />
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.update"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
+        <receiver
+            android:name=".UpdatedReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <!-- 车机上车自动记录，见 AutoRecord.kt。手机上收到了也什么都不做。
+             「接通电源」没列在这里：Android 8 起清单里登记了也收不到（API 28 上实测）。 -->
+        <receiver
+            android:name=".AutoRecordReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+            </intent-filter>
+        </receiver>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and
@@ -98,6 +133,15 @@
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>
+        </intent>
+        <!-- 安卓 11 起，不写明就看不到别的应用：系统的语音引擎（旅伴念话）和相册（选照片）
+             明明装着，也会被当成没有。 -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.GET_CONTENT"/>
+            <data android:mimeType="image/*"/>
         </intent>
     </queries>
 </manifest>

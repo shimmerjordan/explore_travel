@@ -62,6 +62,28 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+
+        // `--target-platform` only picks which engines go in; plugins still
+        // bring their .so for every CPU. Keep the two in step. Not together
+        // with `--split-per-abi`, which filters on its own (AGP rejects both).
+        val platforms = findProperty("target-platform") as String?
+        if (platforms != null && findProperty("split-per-abi") != "true") {
+            val abis = mapOf(
+                "android-arm" to "armeabi-v7a",
+                "android-arm64" to "arm64-v8a",
+                "android-x86" to "x86",
+                "android-x64" to "x86_64",
+            )
+            ndk { abiFilters += platforms.split(",").mapNotNull { abis[it] } }
+        }
+    }
+
+    packaging {
+        // Compress the .so files. AGP's default stores them as they are, to be
+        // loaded straight from the APK, which doubles the download; the in-app
+        // updater fetches the whole file, often over a phone's hotspot. The
+        // price is about 9 MB more on the device, where they get unpacked.
+        jniLibs.useLegacyPackaging = true
     }
 
     signingConfigs {
@@ -102,8 +124,8 @@ android {
         // replace an installed APK whose signature differs, so `flutter run`
         // used to uninstall the release build first, taking the journal, fog
         // tiles, vault and every setting with it. Same key + same applicationId
-        // + same versionCode (0.1.0+1) = a plain in-place upgrade in either
-        // direction, data untouched.
+        // + a versionCode that is not lower = a plain in-place upgrade, data
+        // untouched.
         //
         // configureEach (lazy) rather than naming build types: `profile` is
         // registered by the Flutter plugin, and this way any build type added
