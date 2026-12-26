@@ -1096,17 +1096,26 @@ mod tests {
 
     #[test]
     fn a_crawling_download_is_dropped_too() {
-        let limits = Limits { grace: Duration::from_millis(700), min_rate: 10_000_000, ..quick(8) };
-        let (addr, _) = start(limits);
+        // 交给内核的就算发出去了，而内核替一条连接能存多少各不相同，新的光收的那头就有 32 MB。
+        // 所以要求的速度得远高于下面读的速度；也不等那些存货读完，服务端一松手就算数。
+        let limits = Limits {
+            stall: Duration::from_secs(30),
+            grace: Duration::from_millis(700),
+            min_rate: 40_000_000,
+            ..quick(8)
+        };
+        let (addr, svc) = start(limits);
         let mut s = connect(addr);
         s.write_all(b"GET /big/90000000 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         let start = Instant::now();
         let mut buf = vec![0; 200_000];
         // 一直在收，只是慢。
-        while s.read(&mut buf).is_ok_and(|n| n > 0) && start.elapsed() < Duration::from_secs(8) {
+        while svc.sent.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(6), "还没断");
+            let _ = s.read(&mut buf);
             thread::sleep(Duration::from_millis(50));
         }
-        assert!(start.elapsed() < Duration::from_secs(6), "{:?}", start.elapsed());
+        assert!(svc.sent.load(Ordering::SeqCst) < 90_000_000);
     }
 
     #[test]
