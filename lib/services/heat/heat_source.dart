@@ -4,23 +4,23 @@ import 'dart:typed_data';
 import '../../core/geo_math.dart' as geo;
 import '../fog/fog_engine.dart';
 import '../geo/coord_converter.dart';
-import '../location/point_filter.dart';
+import '../location/track_link.dart';
 
 /// Track-point history turned into drawable line segments in Web-Mercator
 /// **world coordinates** (x, y ∈ [0,1)), bucketed by z12 tile so a tile bake
-/// only touches the segments near it. Pure data: no Flutter, no DB — built
-/// from packed arrays so it can run in `compute()`.
+/// only touches the segments near it. Pure data: no Flutter, no DB.
 ///
-/// Segment rule (Dawarich `minutes_between_routes` = 30 plus a distance cap):
-/// consecutive fixes of the SAME layer within 30 min and 2 km are connected;
-/// anything else is an isolated dot. Fog blocks (imported Fog of World data
+/// Consecutive fixes of the SAME layer are connected by the app-wide rule
+/// ([TrackLink]), so a road breaks where the fog corridor breaks; anything else
+/// is an isolated dot. Fog blocks (imported Fog of World data
 /// that never had track points) join as faint dots so those areas aren't
 /// blank on the heat map — the "迷雾块做底噪" the user asked for.
 class HeatIndex {
   /// n × 4: x0, y0, x1, y1 in world coords. Degenerate (x0==x1, y0==y1) = dot.
   final Float32List segs;
 
-  /// n: 1.0 for track segments; (0,1] popcount fraction for fog blocks.
+  /// n: how many recorded steps a track segment stands for; 0..1 for fog
+  /// blocks, by how busy they are.
   final Float32List weights;
 
   /// n: 0 = track, 1 = fog block.
@@ -29,14 +29,23 @@ class HeatIndex {
   /// z12 bucket key → segment indices. Key = (tx << 12) | ty.
   final Map<int, Int32List> buckets;
 
-  final int trackCount;
-  final int fogCount;
+  /// 缩小了看用的几份，由粗到细。见 [at]。
+  final List<(int maxZoom, HeatIndex)> _coarse;
 
   const HeatIndex._(this.segs, this.weights, this.kinds, this.buckets,
-      this.trackCount, this.fogCount);
+      [this._coarse = const []]);
 
-  static final HeatIndex empty = HeatIndex._(
-      Float32List(0), Float32List(0), Uint8List(0), const <int, Int32List>{}, 0, 0);
+  static final HeatIndex empty = HeatIndex._(Float32List(0), Float32List(0),
+      Uint8List(0), const <int, Int32List>{});
+
+  /// 画 [zoom] 级该用哪一份。缩小以后一小段路还不到一个像素，几十万段叠着画很慢，也看不出
+  /// 区别，所以换成「每个像素走过几次」。
+  HeatIndex at(double zoom) {
+    for (final (maxZoom, index) in _coarse) {
+      if (zoom <= maxZoom) return index;
+    }
+    return this;
+  }
 
   int get count => kinds.length;
   bool get isEmpty => count == 0;
@@ -81,13 +90,20 @@ class HeatIndex {
   static double worldYToLat(double y) => geo.worldYToLat(y);
 }
 
-/// Packed input for [buildHeatIndex]. Points must be sorted by (layer, time)
-/// and already filtered (clean, in range). Fog arrays may be empty.
+/// Packed input for [buildHeatIndex]. Points must already be filtered (clean,
+/// in range) and sorted by time within each stretch; [breaks] says where the
+/// stretches start. Fog arrays may be empty.
 class HeatBuildInput {
   final Float64List lat;
   final Float64List lng;
-  final Int64List timeMs;
+  final List<int> timeMs;
   final Int32List layer;
+
+  /// 每个点离前一个点原来隔了几步；读的时候跳过了中间几个，画的时候按步数补回亮度。
+  final List<int>? steps;
+
+  /// 从这几个点起另算一段，不与前一个点连线。
+  final Set<int> breaks;
   final bool gcj02;
 
   /// Fog blocks: FOW global block coords (tileX/tileY of fog_tiles rows) and
@@ -101,6 +117,8 @@ class HeatBuildInput {
     required this.lng,
     required this.timeMs,
     required this.layer,
+    this.steps,
+    this.breaks = const {},
     required this.gcj02,
     Int32List? fogBx,
     Int32List? fogBy,
@@ -110,41 +128,7 @@ class HeatBuildInput {
         fogPop = fogPop ?? Int32List(0);
 
   int get pointCount => lat.length;
-
-  /// Map form for `compute()` (typed lists are transferable).
-  Map<String, Object> toMap() => {
-        'lat': lat,
-        'lng': lng,
-        'timeMs': timeMs,
-        'layer': layer,
-        'gcj02': gcj02,
-        'fogBx': fogBx,
-        'fogBy': fogBy,
-        'fogPop': fogPop,
-      };
-
-  static HeatBuildInput fromMap(Map<String, Object> m) => HeatBuildInput(
-        lat: m['lat'] as Float64List,
-        lng: m['lng'] as Float64List,
-        timeMs: m['timeMs'] as Int64List,
-        layer: m['layer'] as Int32List,
-        gcj02: m['gcj02'] as bool,
-        fogBx: m['fogBx'] as Int32List,
-        fogBy: m['fogBy'] as Int32List,
-        fogPop: m['fogPop'] as Int32List,
-      );
 }
-
-/// Max silence between two fixes that still counts as one continuous path.
-const int kHeatGapMs = 30 * 60 * 1000;
-
-/// Max distance between two fixes that still counts as one path (a longer
-/// hop is a GPS blackout — subway, flight, phone off — not a walked line).
-const double kHeatGapMeters = 2000;
-
-/// Pure builder (safe for `compute`). Accepts the map form of [HeatBuildInput].
-HeatIndex buildHeatIndexFromMap(Map<String, Object> m) =>
-    buildHeatIndex(HeatBuildInput.fromMap(m));
 
 HeatIndex buildHeatIndex(HeatBuildInput input) {
   final n = input.pointCount;
@@ -170,11 +154,11 @@ HeatIndex buildHeatIndex(HeatBuildInput input) {
   var segCount = 0;
   for (var i = 0; i + 1 < n; i++) {
     if (input.layer[i] != input.layer[i + 1]) continue;
-    final dt = input.timeMs[i + 1] - input.timeMs[i];
-    if (dt < 0 || dt > kHeatGapMs) continue;
-    final d = PointFilter.haversineMeters(
-        input.lat[i], input.lng[i], input.lat[i + 1], input.lng[i + 1]);
-    if (d > kHeatGapMeters) continue;
+    if (input.breaks.contains(i + 1)) continue;
+    if (!TrackLink.connects(input.lat[i], input.lng[i], input.timeMs[i],
+        input.lat[i + 1], input.lng[i + 1], input.timeMs[i + 1])) {
+      continue;
+    }
     connected[i] = 1;
     segCount++;
   }
@@ -200,7 +184,7 @@ HeatIndex buildHeatIndex(HeatBuildInput input) {
       segs[o + 1] = wy[i];
       segs[o + 2] = wx[i + 1];
       segs[o + 3] = wy[i + 1];
-      weights[k] = 1;
+      weights[k] = (input.steps?[i + 1] ?? 1).toDouble();
       kinds[k] = 0;
       k++;
     } else if (!prevLinked) {
@@ -214,24 +198,85 @@ HeatIndex buildHeatIndex(HeatBuildInput input) {
       k++;
     }
   }
-  final trackCount = k;
   // Fog blocks: centre of each 64×64 block in world coords.
   const bw = FogEngine.bitmapWidth;
   const full = FogEngine.full;
   for (var i = 0; i < nf; i++) {
     final o = k << 2;
-    final x = (input.fogBx[i] * bw + bw / 2) / full;
-    final y = (input.fogBy[i] * bw + bw / 2) / full;
+    var x = (input.fogBx[i] * bw + bw / 2) / full;
+    var y = (input.fogBy[i] * bw + bw / 2) / full;
+    if (input.gcj02) {
+      final g = CoordConverter.wgs84ToGcj02(
+          HeatIndex.worldYToLat(y), HeatIndex.worldXToLng(x));
+      x = HeatIndex.lngToWorldX(g.lng);
+      y = HeatIndex.latToWorldY(g.lat);
+    }
     segs[o] = x;
     segs[o + 1] = y;
     segs[o + 2] = x;
     segs[o + 3] = y;
-    weights[k] = (input.fogPop[i] / (bw * bw)).clamp(0.0, 1.0);
+    // 线只有一格宽，一条街穿过一块才点亮六十来格：五条街就算这一块走熟了。按整块
+    // 4096 格折算的话，底噪会淡到看不见。
+    weights[k] = (input.fogPop[i] / (5 * bw)).clamp(0.0, 1.0);
     kinds[k] = 1;
     k++;
   }
 
-  // Bucket by z12 tile (a segment spanning a bucket edge goes in both).
+  final fine = _bucketed(segs, weights, kinds);
+  final coarse = <(int, HeatIndex)>[];
+  for (var z = _coarseZoom; z >= 3; z -= 3) {
+    coarse.insert(0, (z, _perPixel(coarse.isEmpty ? fine : coarse.first.$2, z)));
+  }
+  return HeatIndex._(fine.segs, fine.weights, fine.kinds, fine.buckets, coarse);
+}
+
+/// 从这一级往下，一个定位间隔走出的路已经和一个像素差不多长。
+const _coarseZoom = 12;
+
+/// [zoom] 级下，每个像素走过几次。迷雾块原样带过来。
+HeatIndex _perPixel(HeatIndex from, int zoom) {
+  final n = (256 << zoom).toDouble();
+  final passes = <int, double>{};
+  final fog = <int>[];
+  for (var i = 0; i < from.count; i++) {
+    if (from.kinds[i] == 1) {
+      fog.add(i);
+      continue;
+    }
+    final o = i << 2;
+    final x0 = from.segs[o] * n, y0 = from.segs[o + 1] * n;
+    final dx = from.segs[o + 2] * n - x0, dy = from.segs[o + 3] * n - y0;
+    final steps = math.max(1, math.max(dx.abs(), dy.abs()).ceil());
+    for (var j = 0; j < steps; j++) {
+      final f = (j + 0.5) / steps;
+      final cell = (y0 + dy * f).floor() * (256 << zoom) + (x0 + dx * f).floor();
+      passes[cell] =
+          (passes[cell] ?? 0) + math.max(1, from.weights[i] / steps);
+    }
+  }
+  final total = passes.length + fog.length;
+  final segs = Float32List(total * 4);
+  final weights = Float32List(total);
+  final kinds = Uint8List(total);
+  var k = 0;
+  void dot(double x, double y, double weight, int kind) {
+    segs.setAll(k * 4, [x, y, x, y]);
+    weights[k] = weight;
+    kinds[k++] = kind;
+  }
+
+  for (final MapEntry(key: cell, value: count) in passes.entries) {
+    dot((cell % (256 << zoom) + 0.5) / n, (cell ~/ (256 << zoom) + 0.5) / n,
+        count, 0);
+  }
+  for (final i in fog) {
+    dot(from.segs[i * 4], from.segs[i * 4 + 1], from.weights[i], 1);
+  }
+  return _bucketed(segs, weights, kinds);
+}
+
+/// Bucket by z12 tile (a segment spanning a bucket edge goes in both).
+HeatIndex _bucketed(Float32List segs, Float32List weights, Uint8List kinds) {
   const per = 1 << HeatIndex.bucketZoom;
   final counts = <int, int>{};
   void visitBuckets(int i, void Function(int key) fn) {
@@ -248,26 +293,25 @@ HeatIndex buildHeatIndex(HeatBuildInput input) {
     }
   }
 
-  for (var i = 0; i < total; i++) {
+  for (var i = 0; i < kinds.length; i++) {
     visitBuckets(i, (key) => counts[key] = (counts[key] ?? 0) + 1);
   }
   final buckets = <int, Int32List>{
     for (final e in counts.entries) e.key: Int32List(e.value),
   };
   final fill = <int, int>{};
-  for (var i = 0; i < total; i++) {
+  for (var i = 0; i < kinds.length; i++) {
     visitBuckets(i, (key) {
       final at = fill[key] ?? 0;
       buckets[key]![at] = i;
       fill[key] = at + 1;
     });
   }
-  return HeatIndex._(segs, weights, kinds, buckets, trackCount, nf);
+  return HeatIndex._(segs, weights, kinds, buckets);
 }
 
-/// Everything a heat tile bake needs. Immutable; a new instance (with a new
-/// [generation]) is published whenever the data or style changes, exactly
-/// like `FogSnapshot`.
+/// Everything a heat tile bake needs. Immutable; a new instance is published
+/// whenever the data or style changes.
 class HeatSnapshot {
   final HeatIndex index;
 
@@ -279,14 +323,47 @@ class HeatSnapshot {
 
   /// Stroke width multiplier (「粗细」). 1.0 = default.
   final double width;
-  final int generation;
   const HeatSnapshot({
     required this.index,
     required this.lut,
     required this.exposure,
     required this.width,
-    required this.generation,
   });
 
   bool get isEmpty => index.isEmpty;
+}
+
+/// Growable Float32List: drawRawPoints wants one, and half a million boxed
+/// doubles in a `List<double>` are slow to fill.
+class Float32Buf {
+  Float32List _buf = Float32List(256);
+  int _len = 0;
+  bool get isEmpty => _len == 0;
+  void _grow(int need) {
+    if (_len + need <= _buf.length) return;
+    final n = Float32List(math.max(_buf.length * 2, _len + need));
+    n.setRange(0, _len, _buf);
+    _buf = n;
+  }
+
+  void add(double a) {
+    _grow(1);
+    _buf[_len++] = a;
+  }
+
+  void add2(double a, double b) {
+    _grow(2);
+    _buf[_len++] = a;
+    _buf[_len++] = b;
+  }
+
+  void add4(double a, double b, double c, double d) {
+    _grow(4);
+    _buf[_len++] = a;
+    _buf[_len++] = b;
+    _buf[_len++] = c;
+    _buf[_len++] = d;
+  }
+
+  Float32List view() => Float32List.sublistView(_buf, 0, _len);
 }

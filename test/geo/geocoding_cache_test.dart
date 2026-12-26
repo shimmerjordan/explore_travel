@@ -7,6 +7,8 @@ import 'package:explore_journal/core/prefs.dart';
 import 'package:explore_journal/services/geo/geocoding_service.dart';
 import 'package:explore_journal/services/geo/learned_regions.dart';
 
+import '../support/admin_maps.dart';
+
 /// 格缓存的 prefs 键与格式是对外契约（备份导出 / 导入直接读写它），测试也钉住。
 const kKey = 'geocode_cell_cache_v1';
 
@@ -27,7 +29,7 @@ const kShanghaiRes = GeocodeResult(
 /// 不走网络的替身：数 prefs 解码次数，在线反查按坐标返回预设结果。
 class _FakeGeocoder extends GeocodingService {
   _FakeGeocoder({this.online = const {}})
-      : super(const AppSettings(), LearnedRegionsStore());
+      : super(const AppSettings(), LearnedRegionsStore(), NoOutlines());
 
   /// 格键 → 在线反查结果；没配的格视为在线也查不到。
   final Map<String, GeocodeResult> online;
@@ -63,17 +65,13 @@ void main() {
 
     final a = await svc.resolve(kChengduA.lat, kChengduA.lng);
     final b =
-        await svc.resolve(kChengduB.lat, kChengduB.lng, allowNetwork: false);
+        await svc.resolve(kChengduB.lat, kChengduB.lng, ask: false);
 
     expect(a.city, '成都市');
     expect(a.source, 'cache');
     expect(b.source, 'cache');
     expect(svc.onlineCalls, 0);
     expect(svc.decodes, 1, reason: '内存副本已备好，不该再解一次');
-
-    // cachedCellCount 同样读内存，不重解。
-    expect(await svc.cachedCellCount(), 1);
-    expect(svc.decodes, 1);
   });
 
   testWidgets('别处直接改了 prefs（备份恢复）→ 以 prefs 为准重解，不用内存旧表',
@@ -93,8 +91,6 @@ void main() {
     expect(sh.city, '上海市');
     expect(sh.source, 'cache');
     expect(svc.decodes, 2, reason: '原文变了才重解，且只重解一次');
-    expect(await svc.cachedCellCount(), 1);
-    expect(svc.decodes, 2);
   });
 
   testWidgets('在线结果先进内存，防抖 2 s 后才整包写回 prefs', (tester) async {
@@ -126,7 +122,6 @@ void main() {
       _blob({kChengduKey: kChengdu, kShanghaiKey: kShanghaiRes}),
     );
     expect(svc.decodes, 0, reason: '空 prefs 起步，从头到尾没有东西可解');
-    expect(await svc.cachedCellCount(), 2);
   });
 
   testWidgets('flush() 立刻落盘，不等定时器', (tester) async {
@@ -161,20 +156,72 @@ void main() {
     );
   });
 
-  testWidgets('clearCache() 同时清 prefs 和内存副本，并作废待写', (tester) async {
-    SharedPreferences.setMockInitialValues({
-      kKey: jsonEncode(_blob({kShanghaiKey: kShanghaiRes})),
+  testWidgets('没问成只给猜的国家，不进缓存；问到了没有名字也不进', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final svc = _FakeGeocoder(online: {kShanghaiKey: GeocodeResult.nowhere});
+
+    final offline = await svc.resolve(kChengduA.lat, kChengduA.lng);
+    expect(offline.guessed, isTrue);
+    final nowhere = await svc.resolve(kShanghai.lat, kShanghai.lng);
+    expect((nowhere.guessed, nowhere.source), (false, 'none'));
+
+    await svc.flush();
+    expect((await SharedPreferences.getInstance()).getString(kKey), isNull);
+  });
+
+  group('高德的回答', () {
+    Map<String, Object?> answer(Map<String, Object?> component) => {
+          'status': '1',
+          'regeocode': {
+            'addressComponent': {
+              'country': '中国',
+              'city': <Object?>[],
+              'district': <Object?>[],
+              'township': <Object?>[],
+              'building': {'name': <Object?>[]},
+              'neighborhood': {'name': <Object?>[]},
+              'streetNumber': {'street': <Object?>[], 'number': <Object?>[]},
+              ...component,
+            },
+          },
+        };
+    GeocodeResult parse(Map<String, Object?> component) =>
+        GeocodingService.parseAmap(answer(component))!;
+
+    test('直辖市没有「市」这一级，用省名；省里直管的县市往下取一级', () {
+      expect(parse({'province': '北京市', 'district': '海淀区'}).city, '北京市');
+      expect(parse({'province': '香港特别行政区'}).city, '香港特别行政区');
+      expect(parse({'province': '湖北省', 'district': '仙桃市'}).city, '仙桃市');
+      expect(
+          parse({'province': '四川省', 'city': '成都市', 'district': '武侯区'}).city,
+          '成都市');
     });
-    final svc = _FakeGeocoder(online: {kChengduKey: kChengdu});
-    final prefs = await SharedPreferences.getInstance();
 
-    await svc.resolve(kChengduA.lat, kChengduA.lng); // 成都待写
-    await svc.clearCache();
+    test('地点名字从细到粗：楼、小区、门牌、街道，都没有就空着', () {
+      const street = {
+        'streetNumber': {'street': '中关村大街', 'number': '27号'},
+        'township': '海淀街道',
+      };
+      String spot(Map<String, Object?> c) =>
+          parse({'province': '北京市', ...c}).spot;
+      expect(spot({...street, 'neighborhood': {'name': '稻香园'}}), '稻香园');
+      expect(
+          spot({
+            ...street,
+            'neighborhood': {'name': '稻香园'},
+            'building': {'name': '科技大厦'},
+          }),
+          '科技大厦');
+      expect(spot(street), '中关村大街27号');
+      expect(spot({'township': '海淀街道'}), '海淀街道');
+      expect(spot({}), '');
+    });
 
-    expect(prefs.getString(kKey), isNull);
-    expect(await svc.cachedCellCount(), 0);
-    // 定时器已取消：再等也不会把旧的待写格写出来。
-    await tester.pump(const Duration(seconds: 3));
-    expect(prefs.getString(kKey), isNull);
+    test('额度用完、key 不对是没问成；海上是问到了没有名字', () {
+      expect(GeocodingService.parseAmap({'status': '0', 'info': 'X'}), isNull);
+      expect(GeocodingService.parseAmap('<html>'), isNull);
+      expect(parse({'country': <Object?>[], 'province': <Object?>[]}).isEmpty,
+          isTrue);
+    });
   });
 }

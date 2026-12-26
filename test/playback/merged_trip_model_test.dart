@@ -1,65 +1,40 @@
-import 'package:flutter_test/flutter_test.dart';
-import 'package:explore_journal/data/db/database.dart' show TrackPoint;
 import 'package:explore_journal/services/playback/merged_trip_model.dart';
-import 'package:explore_journal/services/playback/replay_model.dart';
+import 'package:explore_journal/services/stats/record_spans.dart';
+import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   final t0 = DateTime(2026, 7, 8, 9, 0);
-  var id = 0;
-  ReplaySession session(int layer, DateTime from, int minutes) =>
-      ReplaySession(layer, [
-        for (var m = 0; m <= minutes; m++)
-          TrackPoint(
-            id: ++id,
-            uuid: 'p$id',
-            lat: 30 + m * 0.001,
-            lng: 104,
-            time: from.add(Duration(minutes: m)),
-            accuracy: null,
-            altitude: null,
-            speed: null,
-            width: null,
-            layerId: layer,
-            flags: 0,
-          ),
-      ]);
+  RecordSpan span(int layer, DateTime from, int minutes) =>
+      RecordSpan(layer, from, from.add(Duration(minutes: minutes)));
 
   const uuids = {1: 'layer-a', 2: 'layer-b', 3: ''};
 
-  test('segments encode/decode round trip, garbage tolerated', () {
-    final a = session(1, t0, 30);
-    final segs = segmentsForSessions([a], uuids);
-    expect(segs, hasLength(1));
+  test('时间窗存得进、读得出，坏内容当没有', () {
+    final segs = segmentsForSpans([span(1, t0, 30)], uuids);
     expect(segs.single.layerUuid, 'layer-a');
     final decoded = decodeTripSegments(encodeTripSegments(segs));
     expect(decoded.single.startMs, segs.single.startMs);
     expect(decodeTripSegments('not json'), isEmpty);
-    expect(decodeTripSegments('[{"layer":"x"}]'), isEmpty); // missing times
+    expect(decodeTripSegments('[{"layer":"x"}]'), isEmpty);
     expect(decodeTripSegments('[1,2]'), isEmpty);
   });
 
-  test('a session without a layer uuid is not saveable', () {
-    expect(segmentsForSessions([session(3, t0, 5)], uuids), isEmpty);
+  test('图层没有编号就存不了', () {
+    expect(segmentsForSpans([span(3, t0, 5)], uuids), isEmpty);
   });
 
-  test('resolve matches by layer uuid + start-in-window, survives growth', () {
-    final a = session(1, t0, 30);
-    final b = session(2, t0.add(const Duration(hours: 5)), 20);
-    final other = session(1, t0.add(const Duration(days: 3)), 10);
-    final segs = segmentsForSessions([a, b], uuids);
+  test('存过之后记录两头又长了，照样认得；隔十分钟的另一次不会混进来', () {
+    final a = span(1, t0, 30);
+    final b = span(2, t0.add(const Duration(hours: 5)), 20);
+    final segs = segmentsForSpans([a, b], uuids);
 
-    // The "a" session later grew by 15 minutes (new points at the end).
-    final aGrown = session(1, t0, 45);
-    final resolved = resolveTripSessions(segs, [aGrown, b, other], uuids);
-    expect(resolved, hasLength(2));
-    expect(resolved.map((s) => s.layerId), containsAll([1, 2]));
-    expect(resolved.any((s) => s.start == other.start), isFalse);
+    final grown = span(1, t0.subtract(const Duration(minutes: 4)), 36);
+    final next = span(1, t0.add(const Duration(minutes: 42)), 10);
+    expect(resolveTripSpans(segs, [grown, next, b], uuids), [grown, b]);
   });
 
-  test('same window on a different layer does not match', () {
-    final a = session(1, t0, 30);
-    final segs = segmentsForSessions([a], uuids);
-    final impostor = session(2, t0, 30);
-    expect(resolveTripSessions(segs, [impostor], uuids), isEmpty);
+  test('同一段时间、别的图层的不算', () {
+    final segs = segmentsForSpans([span(1, t0, 30)], uuids);
+    expect(resolveTripSpans(segs, [span(2, t0, 30)], uuids), isEmpty);
   });
 }

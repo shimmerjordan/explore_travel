@@ -3,18 +3,25 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
+import '../../core/prefs.dart';
+import '../../services/geo/coord_converter.dart';
+import '../../services/geo/region_cloud_source.dart';
+import '../../services/geo/region_stats.dart';
 import '../../services/heat/heat3d_camera.dart';
 import '../../services/heat/heat_field.dart';
+import '../../services/heat/heat_loader.dart';
 import '../../services/heat/heat_palette.dart';
 import '../../services/heat/heat_source.dart';
 import '../../services/heat/heat_tile_provider.dart';
+import '../../services/heat/ridge_mesh.dart';
 import '../../services/heat/tile3d_engine.dart';
-import '../../services/geo/region_cloud_source.dart';
-import '../../services/geo/region_stats.dart';
+import '../common/adaptive.dart';
+import '../common/failure.dart';
 import '../common/flag_badge.dart';
 import '../common/pixel.dart';
 import 'heat_style_sheet.dart';
@@ -32,14 +39,12 @@ import 'region_cloud_layer.dart';
 /// ground, rebuilt in the background when the camera settles somewhere new.
 class Heat3DView extends ConsumerStatefulWidget {
   final Heat3DCamera initialCamera;
-  final HeatSnapshot heat;
 
   /// Called with the final camera so the 2D map lands where 3D left off.
   final void Function(double lat, double lng, double zoom) onExit;
   const Heat3DView({
     super.key,
     required this.initialCamera,
-    required this.heat,
     required this.onExit,
   });
 
@@ -47,25 +52,42 @@ class Heat3DView extends ConsumerStatefulWidget {
   ConsumerState<Heat3DView> createState() => _Heat3DViewState();
 }
 
+/// 山脊网，连同它盖住哪块地、一个 world 单位合多少像素、建的时候镜头在几级。
+typedef _Ridge = ({RidgeMesh mesh, WorldRect box, double scale, double zoom});
+
+RidgeMesh _buildMesh(
+        ({
+          double width,
+          double height,
+          HeatFieldInput input,
+          double strokePx,
+          double exposure,
+        }) spec) =>
+    RidgeMesh(buildHeatField(
+        width: spec.width,
+        height: spec.height,
+        input: spec.input,
+        strokePx: spec.strokePx,
+        exposure: spec.exposure));
+
 class _Heat3DViewState extends ConsumerState<Heat3DView>
     with SingleTickerProviderStateMixin {
   static const double _kRestPitch = 52;
 
   late final Heat3DCamera _cam = widget.initialCamera;
-  Tile3DEngine? _engine;
+  late final Tile3DEngine _engine;
 
-  // World-anchored ridge field.
-  HeatField? _field;
-  Float32List? _corners;
-  double _fieldOriginX01 = 0, _fieldOriginY01 = 0;
-  double _fieldScale = 1; // world01 → field px at capture
-  double _fieldZoom = 0;
-  ({double x0, double y0, double x1, double y1})? _fieldCover01;
+  late HeatDataKey _dataKey;
+  late HeatStyle _style;
+  HeatIndex _index = HeatIndex.empty;
+  bool _loading = false;
+
+  /// 又开始读一遍时加一，前一遍读完了也不作数。
+  int _loadTicket = 0;
+
+  _Ridge? _ridge;
   Timer? _fieldDebounce;
-  bool _buildingField = false;
-
-  // Style signature → reload the heat snapshot when the sheet changes it.
-  String _styleSig = '';
+  bool _buildingField = false, _rebuildAgain = false;
 
   /// 山脊 (the heat ridges) or 区域 (the administrative point cloud). Both
   /// share this screen's camera, so switching keeps you exactly where you are.
@@ -92,20 +114,72 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
   void initState() {
     super.initState();
     final s = ref.read(settingsProvider);
+    _dataKey = heatDataKey(s);
+    _style = HeatStyle.of(s);
     _engine = Tile3DEngine(
       provider: s.mapProvider,
       style: s.mapStyle,
-      heat: widget.heat,
+      heat: _style.paint(_index),
       customOsmUrl: s.customOsmTileUrl,
       ovitalUrl: s.ovitalTileUrl,
     );
-    _styleSig = _sigOf(s);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _rebuildField());
+    _load();
   }
 
-  static String _sigOf(dynamic s) =>
-      '${s.heatPalette}|${s.heatExposure}|${s.heatWidth}|${s.heatRange}'
-      '|${s.heatRangeFromMs}|${s.heatRangeToMs}|${s.heatFogBaseline}';
+  /// 换样式只重画，不重读：几十万个点读一遍要好几秒，滑杆拖一下就是几十次。
+  void _onSettings(AppSettings s) {
+    final data = heatDataKey(s), style = HeatStyle.of(s);
+    final reread = data != _dataKey, repaint = style != _style;
+    _dataKey = data;
+    _style = style;
+    if (reread) {
+      _load();
+      if (_regionMode) _loadCloud();
+    } else if (repaint) {
+      _show(_index);
+    }
+  }
+
+  /// 先把最近三个月画出来：几年的记录全读完要好几秒。
+  Future<void> _load() async {
+    final ticket = ++_loadTicket;
+    final s = ref.read(settingsProvider);
+    final db = ref.read(dbProvider);
+    final (from, to) = heatTimeWindow(s);
+    final recent = DateTime.now().subtract(const Duration(days: 90));
+    _loading = true;
+    try {
+      final layers = [
+        for (final l in await db.allLayers())
+          if (l.visible) l.id
+      ];
+      for (final since in [
+        if (from == null || from.isBefore(recent)) recent,
+        from
+      ]) {
+        final index = await loadHeatIndex(db, layers,
+            from: since,
+            to: to,
+            gcj02: CoordConverter.needsGcj02(s.mapProvider),
+            fog: since == from && s.heatFogBaseline);
+        if (!mounted || ticket != _loadTicket) return;
+        _show(index);
+      }
+    } catch (e, st) {
+      if (mounted && ticket == _loadTicket) {
+        showFailure(context,
+            action: '读取走过的路', error: e, stack: st, onRetry: _load);
+      }
+    } finally {
+      if (mounted && ticket == _loadTicket) setState(() => _loading = false);
+    }
+  }
+
+  void _show(HeatIndex index) {
+    _index = index;
+    _engine.heat = _style.paint(index);
+    _rebuildField();
+  }
 
   @override
   void didChangeDependencies() {
@@ -131,15 +205,15 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
   void dispose() {
     _fieldDebounce?.cancel();
     _enter?.dispose();
-    _engine?.dispose();
+    _engine.dispose();
     _cloud?.dispose();
     super.dispose();
   }
 
   // ─── 区域点云 ───
 
-  /// Enter/leave the region cloud. The cloud loads lazily the first time and
-  /// then follows the same time window as the heat map.
+  /// Enter/leave the region cloud. The cloud follows the same time window as
+  /// the heat map.
   Future<void> _toggleRegionMode() async {
     final on = !_regionMode;
     setState(() => _regionMode = on);
@@ -149,36 +223,38 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
       return;
     }
     await _loadCloud();
-    _fitAllRegions();
+    if (mounted && _regionMode) _showEverywhere();
   }
 
-  /// Frame every region at once — entering 区域 means "show me everywhere
-  /// I've been", and from there the usual gestures dig into any corner.
-  void _fitAllRegions() {
-    final rs = _cloud?.regions ?? const <RegionStat>[];
-    if (rs.isEmpty || _cam.viewport == Size.zero) return;
+  /// 把去过的地方都收进画面，之后照常拖动、放大。只看格子在哪，不等名字：第一次进来名字
+  /// 还一个都没有。
+  void _showEverywhere() {
+    final cells = _cloud?.cells ?? const <CellAgg>[];
+    if (cells.isEmpty || _cam.viewport == Size.zero) return;
     var minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0;
-    for (final r in rs) {
-      final x0 = HeatIndex.lngToWorldX(r.minLng);
-      final x1 = HeatIndex.lngToWorldX(r.maxLng);
-      final y0 = HeatIndex.latToWorldY(r.maxLat);
-      final y1 = HeatIndex.latToWorldY(r.minLat);
-      minX = math.min(minX, math.min(x0, x1));
-      maxX = math.max(maxX, math.max(x0, x1));
-      minY = math.min(minY, math.min(y0, y1));
-      maxY = math.max(maxY, math.max(y0, y1));
+    for (final c in cells) {
+      final x = HeatIndex.lngToWorldX(c.lng), y = HeatIndex.latToWorldY(c.lat);
+      minX = math.min(minX, x);
+      maxX = math.max(maxX, x);
+      minY = math.min(minY, y);
+      maxY = math.max(maxY, y);
     }
-    // A tilted view spends the top half on distance, so fit into the lower
-    // portion and leave room for the labels.
-    final spanX = math.max(maxX - minX, 1e-6);
-    final spanY = math.max(maxY - minY, 1e-6);
+    // 斜着看时上半屏都是远处，名字也要留地方，所以只往下面一半里装。四周各多留一格。
+    const cell = kRegionCellDeg / 360;
     final vp = _cam.viewport;
-    final zx = math.log(vp.width * 0.72 / (spanX * 256)) / math.ln2;
-    final zy = math.log(vp.height * 0.45 / (spanY * 256)) / math.ln2;
+    final zx = math.log(vp.width * 0.72 / ((maxX - minX + cell) * 256));
+    final zy = math.log(vp.height * 0.45 / ((maxY - minY + cell) * 256));
+    final zoom = math.min(zx, zy) / math.ln2;
     setState(() {
-      _cam.centerX01 = (minX + maxX) / 2;
-      _cam.centerY01 = (minY + maxY) / 2;
-      _cam.zoom = math.min(zx, zy).clamp(Heat3DCamera.minZoom, 16.0);
+      if (zoom < Heat3DCamera.minZoom) {
+        // 隔着半个地球，缩到最小也装不下，就对着去得最多的那一格。
+        _cam.centerX01 = HeatIndex.lngToWorldX(cells.first.lng);
+        _cam.centerY01 = HeatIndex.latToWorldY(cells.first.lat);
+      } else {
+        _cam.centerX01 = (minX + maxX) / 2;
+        _cam.centerY01 = (minY + maxY) / 2;
+      }
+      _cam.zoom = zoom.clamp(Heat3DCamera.minZoom, 16.0);
       _cam.clampAll();
     });
   }
@@ -240,15 +316,11 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
   Future<void> _showRegionList() async {
     final cloud = _cloud;
     if (cloud == null) return;
-    final picked = await showModalBottomSheet<RegionStat>(
+    final picked = await showAppSheet<RegionStat>(
       context: context,
-      useRootNavigator: true,
-      backgroundColor: const Color(0xFF1A2733),
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(10)),
-      ),
-      builder: (ctx) => _RegionListSheet(regions: cloud.regions),
+      title: '去过的地方',
+      scrollable: false,
+      builder: (_) => _RegionList(regions: cloud.regions),
     );
     if (picked != null && mounted) _flyToRegion(picked);
   }
@@ -256,7 +328,7 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
   // ─── World-anchored ridge field ───
 
   /// Visible ground bbox in world01, padded, far-clamped.
-  ({double x0, double y0, double x1, double y1}) _groundBbox01() {
+  WorldRect _groundBbox01() {
     double minX = _cam.centerX01, maxX = _cam.centerX01;
     double minY = _cam.centerY01, maxY = _cam.centerY01;
     final w = _cam.viewport.width, h = _cam.viewport.height;
@@ -296,117 +368,51 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
     _fieldDebounce =
         Timer(Duration(milliseconds: settle ? 70 : 280), () {
       if (!mounted) return;
-      final cover = _fieldCover01;
-      final needZoom = (_cam.zoom - _fieldZoom).abs() > (settle ? 0.08 : 0.35);
-      var outside = cover == null;
-      if (cover != null) {
-        final now = _groundBbox01();
-        outside = now.x0 < cover.x0 ||
-            now.y0 < cover.y0 ||
-            now.x1 > cover.x1 ||
-            now.y1 > cover.y1;
+      final built = _ridge;
+      if (built == null) return _rebuildField().ignore();
+      final now = _groundBbox01(), cover = built.box;
+      if ((_cam.zoom - built.zoom).abs() > (settle ? 0.08 : 0.35) ||
+          now.x0 < cover.x0 ||
+          now.y0 < cover.y0 ||
+          now.x1 > cover.x1 ||
+          now.y1 > cover.y1) {
+        _rebuildField();
       }
-      if (needZoom || outside) _rebuildField();
     });
   }
 
   Future<void> _rebuildField() async {
-    final engine = _engine;
-    if (engine == null || _buildingField || _cam.viewport == Size.zero) return;
-    _buildingField = true;
-    try {
-      final bbox = _groundBbox01();
-      final snap = engine.heat;
-      final scale = _cam.scale; // world01 → px at the capture zoom
-      // ~3 screen px per cell at the centre; cap the grid for huge tilts.
-      const cell = 3.0;
-      final wPx = (bbox.x1 - bbox.x0) * scale;
-      final hPx = (bbox.y1 - bbox.y0) * scale;
-      final shrink =
-          math.max(1.0, math.max(wPx / (cell * 420), hPx / (cell * 700)));
-      final fScale = scale / shrink;
-      final lines = <double>[], dots = <double>[], fogPts = <double>[];
-      final fogW = <double>[];
-      final segs = snap.index.segs;
-      final fogBaseline =
-          _cam.zoom.floor() <= kHeatFogBaselineMaxZoom;
-      double px(double x01) => (x01 - bbox.x0) * fScale;
-      double py(double y01) => (y01 - bbox.y0) * fScale;
-      snap.index.forEachIn(bbox.x0, bbox.y0, bbox.x1, bbox.y1, (i) {
-        final o = i << 2;
-        if (snap.index.kinds[i] == 1) {
-          if (!fogBaseline) return;
-          fogPts
-            ..add(px(segs[o]))
-            ..add(py(segs[o + 1]));
-          fogW.add(snap.index.weights[i]);
-          return;
-        }
-        final ax = px(segs[o]), ay = py(segs[o + 1]);
-        final bx = px(segs[o + 2]), by = py(segs[o + 3]);
-        if ((ax - bx).abs() < 0.5 && (ay - by).abs() < 0.5) {
-          dots
-            ..add(ax)
-            ..add(ay);
-        } else {
-          lines
-            ..add(ax)
-            ..add(ay)
-            ..add(bx)
-            ..add(by);
-        }
-      });
-      final z = _cam.zoom - math.log(shrink) / math.ln2;
-      final strokePx = heatStrokePx(z.floor(), snap.width) *
-          math.pow(2.0, z - z.floor()).toDouble();
-      final field = buildHeatField(
-        width: (bbox.x1 - bbox.x0) * fScale,
-        height: (bbox.y1 - bbox.y0) * fScale,
-        input: HeatFieldInput(
-          lines: Float32List.fromList(lines),
-          dots: Float32List.fromList(dots),
-          fogPts: Float32List.fromList(fogPts),
-          fogW: Float32List.fromList(fogW),
-          fogBlockPx: heatFogBlockPx(z.floor()) *
-              math.pow(2.0, z - z.floor()).toDouble(),
-        ),
-        strokePx: strokePx,
-        exposure: snap.exposure,
-      );
-      if (!mounted) return;
-      setState(() {
-        _field = field;
-        _corners = field.cornerHeights();
-        _fieldOriginX01 = bbox.x0;
-        _fieldOriginY01 = bbox.y0;
-        _fieldScale = fScale;
-        _fieldZoom = _cam.zoom;
-        _fieldCover01 = bbox;
-      });
-    } finally {
-      _buildingField = false;
+    if (_cam.viewport == Size.zero) return;
+    if (_buildingField) {
+      _rebuildAgain = true;
+      return;
     }
-  }
-
-  Future<void> _reloadSnapshot() async {
-    final s = ref.read(settingsProvider);
-    final db = ref.read(dbProvider);
-    final layers = await db.allLayers();
-    final win = heatTimeWindow(s);
-    final snap = await loadHeatSnapshot(
-      db: db,
-      layerIds: layers.where((l) => l.visible).map((l) => l.id).toList(),
-      mapProvider: s.mapProvider,
-      style: HeatStyle(
-          palette: s.heatPalette, exposure: s.heatExposure, width: s.heatWidth),
-      from: win.$1,
-      to: win.$2,
-      includeFog: s.heatFogBaseline,
-      generation: DateTime.now().millisecondsSinceEpoch,
+    _buildingField = true;
+    final box = _groundBbox01();
+    // 每格约三个屏幕像素；倾斜得厉害时看得很远，格数封顶。
+    const cell = 3.0;
+    final width = (box.x1 - box.x0) * _cam.scale;
+    final height = (box.y1 - box.y0) * _cam.scale;
+    final shrink = math.max(
+        1.0, math.max(width / (cell * 420), height / (cell * 700)));
+    final fieldZoom = _cam.zoom - math.log(shrink) / math.ln2;
+    final spec = (
+      width: width / shrink,
+      height: height / shrink,
+      input: HeatFieldInput.of(_index, box, fieldZoom),
+      strokePx: heatStrokePx(fieldZoom, _style.width),
+      exposure: _style.exposure,
     );
+    final camZoom = _cam.zoom, scale = _cam.scale / shrink;
+    final mesh =
+        spec.input.isEmpty ? _buildMesh(spec) : await compute(_buildMesh, spec);
+    _buildingField = false;
     if (!mounted) return;
-    _engine?.heat = snap;
-    _rebuildField();
+    setState(() => _ridge = (mesh: mesh, box: box, scale: scale, zoom: camZoom));
+    if (_rebuildAgain) {
+      _rebuildAgain = false;
+      _rebuildField();
+    }
   }
 
   // ─── Gestures ───
@@ -478,19 +484,20 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
     );
   }
 
+  /// 3D 热图是盖在地图页上的一层，不是路由：不拦的话返回键会直接退出 App。
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _exit();
+        },
+        child: _scene(context),
+      );
+
+  Widget _scene(BuildContext context) {
     final s = ref.watch(settingsProvider);
-    final sig = _sigOf(s);
-    if (sig != _styleSig) {
-      _styleSig = sig;
-      // Style sheet (or the time chip) changed something — rebuild the
-      // snapshot + field, and re-roll the region cloud on the new window.
-      scheduleMicrotask(_reloadSnapshot);
-      if (_regionMode) scheduleMicrotask(_loadCloud);
-    }
+    ref.listen(settingsProvider, (_, s) => _onSettings(s));
     final palette = HeatPalette.byIndex(s.heatPalette);
-    final engine = _engine!;
     return Material(
       color: const Color(0xFF0F1923),
       child: Stack(
@@ -520,13 +527,8 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
                   CustomPaint(
                     painter: _Heat3DPainter(
                       cam: _cam,
-                      engine: engine,
-                      field: _field,
-                      corners: _corners,
-                      fieldOriginX01: _fieldOriginX01,
-                      fieldOriginY01: _fieldOriginY01,
-                      fieldScale: _fieldScale,
-                      fieldZoom: _fieldZoom,
+                      engine: _engine,
+                      ridge: _ridge,
                       palette: palette,
                       heightMul: s.heatHeight,
                       regionCells: _regionMode ? cloud?.cells : null,
@@ -577,7 +579,7 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
                 child: Row(
                   children: [
                     IconButton(
-                      tooltip: '回到 2D 地图',
+                      tooltip: '回到平面地图',
                       icon: const Icon(Icons.close_rounded, color: Colors.white),
                       onPressed: _exit,
                     ),
@@ -607,7 +609,7 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
                       ),
                     ),
                     IconButton(
-                      tooltip: '回正（朝北 · 默认俯仰）',
+                      tooltip: '朝北',
                       icon: Transform.rotate(
                         angle: -_cam.yawDeg * math.pi / 180,
                         child: const Icon(Icons.explore_outlined,
@@ -634,93 +636,35 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
               ),
             ),
           ),
-          if (!_regionMode && _field != null && _field!.isEmpty)
-            const Positioned(
-              left: 0,
-              right: 0,
-              bottom: 48,
-              child: IgnorePointer(
-                child: Center(
-                  child: Text('这一片还没有轨迹热度 — 拖动地图去有足迹的地方',
-                      style: TextStyle(color: Colors.white70)),
-                ),
-              ),
-            ),
+          if (!_regionMode && !_loading && _ridge?.mesh.field.isEmpty == true)
+            const _Hint('这一片还没有走过的路，拖动地图去别处看看'),
           if (_regionMode &&
               _cloud != null &&
               !_cloud!.loading &&
               _cloud!.regions.isEmpty)
-            const Positioned(
-              left: 24,
-              right: 24,
-              bottom: 48,
-              child: IgnorePointer(
-                child: Center(
-                  child: Text('还没有可归属的记录 — 联网后会自动识别所在城市',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: Colors.white70)),
-                ),
-              ),
-            ),
-          // Zoom badge + whatever is loading, pixel-style, bottom-left. The
-          // top bar is too tight to carry a spinner as well.
+            const _Hint('还没有认出去过哪里，联网后会自动补上'),
+          // 顶栏已经很挤，在忙什么写在左下角。
           Positioned(
             left: 12,
             bottom: 12,
             child: IgnorePointer(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: Colors.black45,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text('z${_cam.zoom.toStringAsFixed(1)}',
-                        style: PixelText.label.copyWith(color: Colors.white70)),
-                  ),
-                  AnimatedBuilder(
-                    animation: engine,
-                    builder: (_, __) {
-                      final busyRegion = _regionMode &&
-                          (_cloud?.loading == true || _cloud?.naming == true);
-                      final busyTiles = engine.inflight > 0;
-                      if (!busyRegion && !busyTiles) {
-                        return const SizedBox.shrink();
-                      }
-                      final text = busyRegion
-                          ? (_cloud!.loading
-                              ? '统计中…'
-                              : '识别中 ${_cloud!.pending}')
-                          : '载入瓦片…';
-                      return Padding(
-                        padding: const EdgeInsets.only(left: 6),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: Colors.black45,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Row(mainAxisSize: MainAxisSize.min, children: [
-                            const SizedBox(
-                              width: 9,
-                              height: 9,
-                              child: CircularProgressIndicator(
-                                  strokeWidth: 1.6, color: Colors.white54),
-                            ),
-                            const SizedBox(width: 6),
-                            Text(text,
-                                style: PixelText.label
-                                    .copyWith(color: Colors.white70)),
-                          ]),
-                        ),
-                      );
-                    },
-                  ),
-                ],
+              child: AnimatedBuilder(
+                animation: _engine,
+                builder: (_, __) {
+                  final cloud = _regionMode ? _cloud : null;
+                  final busy = _loading && !_regionMode
+                      ? '正在读记录…'
+                      : cloud != null && cloud.loading
+                          ? '正在统计…'
+                          : cloud != null && cloud.naming
+                              ? '正在认城市，还剩 ${cloud.pending} 处'
+                              : _engine.inflight > 0
+                                  ? '地图加载中…'
+                                  : null;
+                  return busy == null
+                      ? const SizedBox.shrink()
+                      : _BusyBadge(busy);
+                },
               ),
             ),
           ),
@@ -735,13 +679,7 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
 class _Heat3DPainter extends CustomPainter {
   final Heat3DCamera cam;
   final Tile3DEngine engine;
-  final HeatField? field;
-  final Float32List? corners;
-  final double fieldOriginX01, fieldOriginY01, fieldScale;
-
-  /// Camera zoom the field was built at — the ground stretches by
-  /// 2^(zoom − fieldZoom) between rebuilds and the ridge must stretch with it.
-  final double fieldZoom;
+  final _Ridge? ridge;
   final HeatPalette palette;
   final double heightMul;
 
@@ -753,23 +691,13 @@ class _Heat3DPainter extends CustomPainter {
   _Heat3DPainter({
     required this.cam,
     required this.engine,
-    required this.field,
-    required this.corners,
-    required this.fieldOriginX01,
-    required this.fieldOriginY01,
-    required this.fieldScale,
-    required this.fieldZoom,
+    required this.ridge,
     required this.palette,
     required this.heightMul,
     required this.regionCells,
     required this.regionMaxDays,
     required this.camRev,
   }) : super(repaint: engine);
-
-  static Int32List? _colorCache;
-  static Object? _colorKey;
-  static List<_RidgeBand>? _orderCache;
-  static Object? _orderKey;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -834,11 +762,9 @@ class _Heat3DPainter extends CustomPainter {
   }
 
   void _paintRidges(Canvas canvas, Size size) {
-    final f = field;
-    final cs = corners;
-    if (f == null || cs == null || f.isEmpty) return;
-    final gw = f.gw, gh = f.gh;
-    final w1 = gw + 1, h1 = gh + 1;
+    final r = ridge;
+    if (r == null || r.mesh.field.isEmpty) return;
+    final mesh = r.mesh, f = mesh.field;
     // 0.22 × viewport = the height of a spot walked HeatField.refPasses
     // times; everything else is an absolute fraction of that.
     //
@@ -846,190 +772,93 @@ class _Heat3DPainter extends CustomPainter {
     // drifted from the last field rebuild: the cell step below grows with
     // cam.scale, so the height budget grows with it too (clamped, so a wild
     // pinch can't build a wall before the rebuild lands).
-    final drift =
-        math.pow(2.0, (cam.zoom - fieldZoom).clamp(-1.0, 1.0)).toDouble();
+    final drift = math.pow(2.0, (cam.zoom - r.zoom).clamp(-1.0, 1.0));
     final hMax = 0.22 * size.height * heightMul * f.heightScale * drift;
-
-    // Field frame → model px: constant offset + step per cell.
-    final originMx = (fieldOriginX01 - cam.centerX01) * cam.scale;
-    final originMy = (fieldOriginY01 - cam.centerY01) * cam.scale;
-    final step = f.cell * cam.scale / fieldScale;
-
-    final cols = _ridgeColors(hMax, step);
-    final chunks = _cellOrder();
-    if (chunks.isEmpty) return;
-
-    final pos = Float32List(w1 * h1 * 2);
-    for (var y = 0; y < h1; y++) {
-      final my = originMy + y * step;
-      for (var x = 0; x < w1; x++) {
-        final k = y * w1 + x;
-        final p = cam.project(originMx + x * step, my, cs[k] * hMax);
-        pos[k * 2] = p.dx;
-        pos[k * 2 + 1] = p.dy;
-      }
+    final step = f.cell * cam.scale / r.scale;
+    final origin = cam.worldToModel(r.box.x0, r.box.y0);
+    final pos = cam.projectGrid(
+        origin.mx, origin.my, step, mesh.w, mesh.heights, hMax);
+    final colors = mesh.colors(palette, hMax / step);
+    for (final b in mesh.bands(cam.yawDeg)) {
+      final from = b.row0 * mesh.w, to = from + b.rows * mesh.w;
+      final vertices = ui.Vertices.raw(ui.VertexMode.triangles,
+          Float32List.sublistView(pos, from * 2, to * 2),
+          colors: Int32List.sublistView(colors, from, to), indices: b.indices);
+      canvas.drawVertices(vertices, BlendMode.srcOver, Paint());
+      vertices.dispose();
     }
-    // `Vertices.raw` indices are 16-bit, and the field can hold a few hundred
-    // thousand vertices, so the mesh goes out in row bands small enough to
-    // address — each band re-based on its own first row. Bands are ordered
-    // far → near (as are the cells inside one), so the painter's algorithm
-    // still resolves overlaps.
-    for (final band in chunks) {
-      final r0 = band.row0;
-      final rows = band.rows;
-      final base = r0 * w1;
-      final vpos = Float32List.sublistView(pos, base * 2, (base + rows * w1) * 2);
-      final vcol = Int32List.sublistView(cols, base, base + rows * w1);
-      final idx = Uint16List(band.cells.length * 6);
-      var n = 0;
-      for (final c in band.cells) {
-        final x = c % gw, y = c ~/ gw - r0;
-        final a = y * w1 + x, b = a + 1, cc = a + w1, d = cc + 1;
-        idx[n++] = a;
-        idx[n++] = b;
-        idx[n++] = cc;
-        idx[n++] = b;
-        idx[n++] = d;
-        idx[n++] = cc;
-      }
-      canvas.drawVertices(
-        ui.Vertices.raw(ui.VertexMode.triangles, vpos,
-            colors: vcol, indices: idx),
-        BlendMode.srcOver,
-        Paint()..isAntiAlias = true,
-      );
-    }
-  }
-
-  /// Per-corner ARGB: palette by height, lit from the upper-left, white-hot
-  /// peaks. Cached per (field, palette, height, zoom-bucket) — lighting uses
-  /// the height/step ratio, which shifts as you zoom.
-  Int32List _ridgeColors(double hMax, double stepModelPx) {
-    final f = field!;
-    final cs = corners!;
-    final zoomBucket = (cam.zoom * 2).round();
-    final key = Object.hash(
-        identityHashCode(f), palette.name, heightMul, zoomBucket);
-    if (_colorKey == key && _colorCache != null) return _colorCache!;
-    final gw = f.gw, gh = f.gh;
-    final w1 = gw + 1, h1 = gh + 1;
-    final out = Int32List(w1 * h1);
-    const lx = -0.45, ly = -0.45, lz = 0.77;
-    for (var y = 0; y < h1; y++) {
-      for (var x = 0; x < w1; x++) {
-        final k = y * w1 + x;
-        final h = cs[k];
-        if (h <= 0.005) {
-          out[k] = 0;
-          continue;
-        }
-        final hl = cs[y * w1 + math.max(0, x - 1)];
-        final hr = cs[y * w1 + math.min(gw, x + 1)];
-        final hu = cs[math.max(0, y - 1) * w1 + x];
-        final hd = cs[math.min(gh, y + 1) * w1 + x];
-        var nx = -(hr - hl) * hMax / (2 * stepModelPx);
-        var ny = -(hd - hu) * hMax / (2 * stepModelPx);
-        var nz = 1.0;
-        final len = math.sqrt(nx * nx + ny * ny + nz * nz);
-        nx /= len;
-        ny /= len;
-        nz /= len;
-        final ndl = (nx * lx + ny * ly + nz * lz).clamp(0.0, 1.0);
-        final lit = 0.55 + 0.45 * ndl;
-        var c = palette.at(h);
-        if (h > 0.9) c = Color.lerp(c, Colors.white, (h - 0.9) / 0.1)!;
-        final a = _smooth(0.02, 0.15, h);
-        final r = (c.r * 255 * lit).round().clamp(0, 255);
-        final g = (c.g * 255 * lit).round().clamp(0, 255);
-        final b = (c.b * 255 * lit).round().clamp(0, 255);
-        final ai = (a * 255).round().clamp(0, 255);
-        out[k] = (ai << 24) | (r << 16) | (g << 8) | b;
-      }
-    }
-    _colorKey = key;
-    _colorCache = out;
-    return out;
-  }
-
-  /// Lit cells far → near for the current yaw. Pan/zoom shift or scale every
-  /// cell equally, so the order only depends on yaw (bucketed to 1°).
-  List<_RidgeBand> _cellOrder() {
-    final f = field!;
-    final cs = corners!;
-    final yawBucket = cam.yawDeg.round();
-    final key = Object.hash(identityHashCode(f), yawBucket);
-    if (_orderKey == key && _orderCache != null) return _orderCache!;
-    final gw = f.gw, gh = f.gh;
-    final w1 = gw + 1;
-    final yawR = cam.yawDeg * math.pi / 180;
-    final cosY = math.cos(yawR), sinY = math.sin(yawR);
-    // Rows per band: as many as fit under the 16-bit vertex index (one extra
-    // row of vertices closes the last cell row).
-    final bandRows = math.max(1, 65500 ~/ w1 - 1);
-    final bands = <_RidgeBand>[];
-    for (var r0 = 0; r0 < gh; r0 += bandRows) {
-      final r1 = math.min(gh, r0 + bandRows);
-      final cells = <int>[];
-      final depth = <double>[];
-      for (var y = r0; y < r1; y++) {
-        for (var x = 0; x < gw; x++) {
-          final a = y * w1 + x;
-          if (cs[a] <= 0.005 &&
-              cs[a + 1] <= 0.005 &&
-              cs[a + w1] <= 0.005 &&
-              cs[a + w1 + 1] <= 0.005) {
-            continue;
-          }
-          cells.add(y * gw + x);
-          depth.add((x + 0.5) * sinY + (y + 0.5) * cosY);
-        }
-      }
-      if (cells.isEmpty) continue;
-      final orderIdx = List<int>.generate(cells.length, (i) => i)
-        ..sort((a, b) => depth[a].compareTo(depth[b]));
-      // Far-first inside the band; drop the nearest ones if a band is somehow
-      // enormous (dense city at full tilt) rather than stalling the frame.
-      final cap = math.min(orderIdx.length, 40000);
-      final out = Int32List(cap);
-      for (var i = 0; i < cap; i++) {
-        out[i] = cells[orderIdx[i]];
-      }
-      bands.add(_RidgeBand(r0, r1 - r0 + 1, out));
-    }
-    // Bands far → near as well: rows run north-south, so which end is far
-    // depends on the yaw.
-    bands.sort((a, b) => cosY >= 0
-        ? a.row0.compareTo(b.row0)
-        : b.row0.compareTo(a.row0));
-    _orderKey = key;
-    _orderCache = bands;
-    return bands;
-  }
-
-  static double _smooth(double e0, double e1, double x) {
-    final t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    return t * t * (3 - 2 * t);
   }
 
   @override
   bool shouldRepaint(covariant _Heat3DPainter old) =>
       old.camRev != camRev ||
-      old.field != field ||
+      old.ridge != ridge ||
       old.palette != palette ||
       old.heightMul != heightMul ||
       old.regionCells != regionCells ||
       old.regionMaxDays != regionMaxDays;
 }
 
-/// One horizontal slice of the ridge mesh, small enough for 16-bit indices.
-/// [rows] counts VERTEX rows (one more than the cell rows it covers).
-class _RidgeBand {
-  final int row0;
-  final int rows;
+class _Hint extends StatelessWidget {
+  final String text;
+  const _Hint(this.text);
 
-  /// Global cell indices (y·gw + x), far → near.
-  final Int32List cells;
-  const _RidgeBand(this.row0, this.rows, this.cells);
+  @override
+  Widget build(BuildContext context) => Positioned(
+        left: 24,
+        right: 24,
+        bottom: 48,
+        child: IgnorePointer(
+          child: Text(text,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white70)),
+        ),
+      );
+}
+
+class _BusyBadge extends StatelessWidget {
+  final String text;
+  const _BusyBadge(this.text);
+
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: Colors.black45,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          const SizedBox.square(
+            dimension: 9,
+            child: CircularProgressIndicator(
+                strokeWidth: 1.6, color: Colors.white54),
+          ),
+          const SizedBox(width: 6),
+          Text(text, style: PixelText.label.copyWith(color: Colors.white70)),
+        ]),
+      );
+}
+
+/// 顶栏上那两颗按钮的样子：看上去小巧，可点的范围照样有 48。
+class _Pill extends StatelessWidget {
+  final bool active;
+  final Widget child;
+  const _Pill({this.active = false, required this.child});
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        height: 48,
+        child: Center(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            decoration: BoxDecoration(
+              color: active ? Colors.white30 : Colors.black38,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: child,
+          ),
+        ),
+      );
 }
 
 /// 山脊 ↔ 区域 switch in the top bar.
@@ -1040,161 +869,109 @@ class _ModeToggle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 两段是一个二选一开关：选中态只靠底色深浅表示，读屏得靠 selected 才知道
-    // 自己此刻在哪一段；图标与文字整块排除，标签统一给一份。
+    // 选中态只靠底色深浅表示，读屏得靠 selected 才知道此刻在哪一段。
     // 注意 ExcludeSemantics 只包「画面」，绝不能包住 GestureDetector——那样会
     // 把它的 tap 动作一起排除掉，读屏就只能读、点不动了。
-    Widget seg(String label, IconData icon, bool active, bool target) =>
-        Semantics(
-          button: true,
-          selected: active,
-          label: '$label视图',
-          child: GestureDetector(
-            onTap: () => onChanged(target),
-            child: ExcludeSemantics(
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-                decoration: BoxDecoration(
-                  color: active ? Colors.white24 : Colors.transparent,
-                  borderRadius: BorderRadius.circular(5),
-                ),
-                child: Row(mainAxisSize: MainAxisSize.min, children: [
-                  Icon(icon,
-                      size: 14,
-                      color: active ? Colors.white : Colors.white54),
-                  const SizedBox(width: 4),
-                  Text(label,
-                      style: TextStyle(
-                          fontSize: 11.5,
-                          color: active ? Colors.white : Colors.white54)),
-                ]),
-              ),
+    Widget seg(String label, bool target) {
+      final active = regionMode == target;
+      return Semantics(
+        button: true,
+        selected: active,
+        label: '$label视图',
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => onChanged(target),
+          child: ExcludeSemantics(
+            child: _Pill(
+              active: active,
+              child: Text(label,
+                  style: TextStyle(
+                      fontSize: 12,
+                      color: active ? Colors.white : Colors.white70)),
             ),
           ),
-        );
-    return Container(
-      padding: const EdgeInsets.all(2),
-      decoration: BoxDecoration(
-        color: Colors.black38,
-        borderRadius: BorderRadius.circular(7),
-      ),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        seg('山脊', Icons.terrain_rounded, !regionMode, false),
-        seg('区域', Icons.public_rounded, regionMode, true),
-      ]),
-    );
+        ),
+      );
+    }
+
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      seg('山脊', false),
+      const SizedBox(width: 2),
+      seg('区域', true),
+    ]);
   }
 }
 
-/// The heat map's time window, promoted out of the style sheet: one tap to
-/// switch, and it always shows what is currently in effect.
+/// 看哪段时间。一点就能换，现在是哪段一直写在上面。
 class _TimeRangeChip extends ConsumerWidget {
-  final dynamic settings;
+  final AppSettings settings;
   const _TimeRangeChip({required this.settings});
 
-  static String labelOf(dynamic s) {
-    switch (s.heatRange) {
-      case 1:
-        return '今年';
-      case 2:
-        return '近 30 天';
-      case 3:
-        final f = s.heatRangeFromMs > 0
-            ? DateTime.fromMillisecondsSinceEpoch(s.heatRangeFromMs)
-            : null;
-        final t = s.heatRangeToMs > 0
-            ? DateTime.fromMillisecondsSinceEpoch(s.heatRangeToMs)
-            : null;
-        String d(DateTime? x) =>
-            x == null ? '' : '${x.month}/${x.day}';
-        final a = d(f), b = d(t);
-        return a.isEmpty && b.isEmpty ? '自定义' : '$a-$b';
-      default:
-        return '全部';
+  static const _presets = {0: '全部', 1: '今年', 2: '近 30 天'};
+
+  static String labelOf(AppSettings s) {
+    if (s.heatRange != 3) return _presets[s.heatRange] ?? '全部';
+    String day(int ms) {
+      final d = DateTime.fromMillisecondsSinceEpoch(ms);
+      return '${d.month}/${d.day}';
     }
+
+    return '${day(s.heatRangeFromMs)}-${day(s.heatRangeToMs)}';
+  }
+
+  Future<void> _pick(BuildContext context, WidgetRef ref, int range) async {
+    final settings = ref.read(settingsProvider.notifier);
+    if (range != 3) {
+      settings.update((p) => p.copyWith(heatRange: range));
+      return;
+    }
+    final s = this.settings, now = DateTime.now();
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2000),
+      lastDate: now,
+      initialDateRange: s.heatRangeFromMs > 0 && s.heatRangeToMs > 0
+          ? DateTimeRange(
+              start: DateTime.fromMillisecondsSinceEpoch(s.heatRangeFromMs),
+              end: DateTime.fromMillisecondsSinceEpoch(s.heatRangeToMs))
+          : null,
+    );
+    if (picked == null) return;
+    final end = picked.end;
+    settings.update((p) => p.copyWith(
+          heatRange: 3,
+          heatRangeFromMs: picked.start.millisecondsSinceEpoch,
+          // 最后那天也算在内。
+          heatRangeToMs: DateTime(end.year, end.month, end.day + 1)
+                  .millisecondsSinceEpoch -
+              1,
+        ));
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final s = settings;
     return PopupMenuButton<int>(
       // tooltip 置空（PopupMenuButton 不给就会用英文的 "Show menu"）：语义由下面
       // 的 Semantics 一次给全，否则读屏会先念「全部」再念一遍 tooltip。
       tooltip: '',
-      color: const Color(0xFF1A2733),
+      initialValue: settings.heatRange,
       position: PopupMenuPosition.under,
+      onSelected: (v) => _pick(context, ref, v),
       itemBuilder: (_) => [
-        for (final (v, t) in const [(0, '全部'), (1, '今年'), (2, '近 30 天')])
-          PopupMenuItem(
-            value: v,
-            height: 40,
-            child: Row(children: [
-              Icon(
-                  s.heatRange == v
-                      ? Icons.radio_button_checked
-                      : Icons.radio_button_off,
-                  size: 16,
-                  color: Colors.white70),
-              const SizedBox(width: 8),
-              Text(t, style: const TextStyle(color: Colors.white)),
-            ]),
-          ),
-        const PopupMenuItem(
-          value: 3,
-          height: 40,
-          child: Row(children: [
-            Icon(Icons.date_range_rounded, size: 16, color: Colors.white70),
-            SizedBox(width: 8),
-            Text('自定义…', style: TextStyle(color: Colors.white)),
-          ]),
-        ),
+        for (final MapEntry(key: v, value: text) in _presets.entries)
+          PopupMenuItem(value: v, child: Text(text)),
+        const PopupMenuItem(value: 3, child: Text('自己选日期…')),
       ],
-      onSelected: (v) async {
-        final upd = ref.read(settingsProvider.notifier);
-        if (v != 3) {
-          upd.update((p) => p.copyWith(heatRange: v));
-          return;
-        }
-        if (!context.mounted) return;
-        final now = DateTime.now();
-        final picked = await showDateRangePicker(
-          context: context,
-          firstDate: DateTime(2000),
-          lastDate: DateTime(now.year + 1),
-          initialDateRange: s.heatRangeFromMs > 0
-              ? DateTimeRange(
-                  start: DateTime.fromMillisecondsSinceEpoch(s.heatRangeFromMs),
-                  end: s.heatRangeToMs > 0
-                      ? DateTime.fromMillisecondsSinceEpoch(s.heatRangeToMs)
-                      : now)
-              : null,
-        );
-        if (picked == null) return;
-        upd.update((p) => p.copyWith(
-              heatRange: 3,
-              heatRangeFromMs: picked.start.millisecondsSinceEpoch,
-              heatRangeToMs: picked.end
-                  .add(const Duration(days: 1))
-                  .millisecondsSinceEpoch,
-            ));
-      },
       // 可见的只有「全部」「今年」这类词，听不出它说的是哪一维；标签补上「时间
       // 范围」这个主语，并说清点按会打开菜单。
       child: Semantics(
         button: true,
-        label: '时间范围：${labelOf(s)}，点按切换',
+        label: '时间范围：${labelOf(settings)}，点按切换',
         excludeSemantics: true,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-          decoration: BoxDecoration(
-            color: Colors.black38,
-            borderRadius: BorderRadius.circular(7),
-          ),
+        child: _Pill(
           child: Row(mainAxisSize: MainAxisSize.min, children: [
-            const Icon(Icons.schedule_rounded, size: 13, color: Colors.white70),
-            const SizedBox(width: 4),
-            Text(labelOf(s),
-                style: const TextStyle(fontSize: 11.5, color: Colors.white)),
+            Text(labelOf(settings),
+                style: const TextStyle(fontSize: 12, color: Colors.white)),
             const Icon(Icons.arrow_drop_down_rounded,
                 size: 16, color: Colors.white70),
           ]),
@@ -1204,86 +981,37 @@ class _TimeRangeChip extends ConsumerWidget {
   }
 }
 
-/// 「查看全部」— every region, busiest first.
-class _RegionListSheet extends StatelessWidget {
+/// 去过的每个地方，待得久的在前。点一个就飞过去。
+class _RegionList extends StatelessWidget {
   final List<RegionStat> regions;
-  const _RegionListSheet({required this.regions});
+  const _RegionList({required this.regions});
 
   @override
   Widget build(BuildContext context) {
-    final maxDays = regions.isEmpty ? 1 : regions.first.dayCount;
-    final totalDays = <int>{for (final r in regions) ...r.days}.length;
-    return SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-            child: Row(children: [
-              const Text('去过的地方',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600)),
-              const SizedBox(width: 10),
-              Text('${regions.length} 个地区 · $totalDays 天',
-                  style:
-                      const TextStyle(color: Colors.white54, fontSize: 12)),
-            ]),
-          ),
-          if (regions.isEmpty)
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 8, 16, 28),
-              child: Text('还没有可归属的记录 — 联网后会自动识别所在城市',
-                  style: TextStyle(color: Colors.white54)),
-            ),
-          Flexible(
-            child: ListView.builder(
-              shrinkWrap: true,
-              itemCount: regions.length,
-              itemBuilder: (_, i) {
-                final r = regions[i];
-                return ListTile(
-                  dense: true,
-                  leading: SizedBox(
-                    width: 34,
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: FlagBadge(country: r.country, size: 20),
-                    ),
-                  ),
-                  title: Text(r.displayName,
-                      style: const TextStyle(color: Colors.white)),
-                  subtitle: Text(
-                    [
-                      if (r.province.isNotEmpty && r.province != r.displayName)
-                        r.province,
-                      if (r.country.isNotEmpty) r.country,
-                    ].join(' · '),
-                    style:
-                        const TextStyle(color: Colors.white38, fontSize: 11),
-                  ),
-                  trailing: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Text('${r.dayCount} 天',
-                          style: TextStyle(
-                              color: Colors.white,
-                              fontSize:
-                                  12 + 4 * (r.dayCount / maxDays).clamp(0, 1))),
-                      Text('${r.points} 点',
-                          style: const TextStyle(
-                              color: Colors.white38, fontSize: 10)),
-                    ],
-                  ),
-                  onTap: () => Navigator.of(context).pop(r),
-                );
-              },
-            ),
-          ),
-        ],
-      ),
+    if (regions.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.fromLTRB(16, 8, 16, 28),
+        child: Text('还没有认出去过哪里，联网后会自动补上'),
+      );
+    }
+    return ListView.builder(
+      shrinkWrap: true,
+      itemCount: regions.length,
+      itemBuilder: (_, i) {
+        final r = regions[i];
+        return ListTile(
+          leading: FlagBadge(country: r.country, size: 20),
+          title: Text(r.displayName),
+          subtitle: switch ({r.province, r.country}
+              .where((s) => s.isNotEmpty && s != r.displayName)
+              .join(' · ')) {
+            '' => null,
+            final where => Text(where),
+          },
+          trailing: Text('${r.dayCount} 天'),
+          onTap: () => Navigator.of(context).pop(r),
+        );
+      },
     );
   }
 }

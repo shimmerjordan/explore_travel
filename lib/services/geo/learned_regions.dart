@@ -143,17 +143,6 @@ class LearnedRegionsStore {
 
   Future<List<LearnedRegion>> all() async => (await _loadAll()).values.toList();
 
-  Future<List<LearnedRegion>> forCountry(String country) async {
-    final all = await _loadAll();
-    return all.values.where((r) => r.country == country).toList();
-  }
-
-  /// True if the user has any confirmed point in [country].
-  Future<bool> hasCountry(String country) async {
-    final all = await _loadAll();
-    return all.containsKey('$country||');
-  }
-
   Future<void> clear() async {
     final p = await SharedPreferences.getInstance();
     await p.remove(_prefsKey);

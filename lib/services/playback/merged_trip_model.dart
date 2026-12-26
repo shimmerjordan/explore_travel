@@ -1,10 +1,10 @@
 import 'dart:convert';
 
-import 'replay_model.dart';
+import '../stats/record_spans.dart';
 
 /// The referential half of a 合并记录 (see `MergedTrips` in database.dart):
 /// which time windows of which layers belong to the bundle, and how those
-/// windows are matched back to live [ReplaySession]s.
+/// windows are matched back to live [RecordSpan]s.
 ///
 /// Layers are referenced by **uuid**, not local id — ids differ per device
 /// and get remapped on sync/restore; uuids are the stable identity.
@@ -43,15 +43,13 @@ List<TripSegment> decodeTripSegments(String raw) {
   }
 }
 
-/// Segments for a set of picked sessions. A hair of tolerance is baked into
-/// the WINDOW (±1 min) so a later re-derivation whose session boundaries
-/// moved a few seconds (a new point at the edge, a tightened noise gate)
-/// still matches.
-List<TripSegment> segmentsForSessions(
-    Iterable<ReplaySession> sessions, Map<int, String> layerUuidById) {
+/// 选中的几次记录各占的时间窗。首尾放宽一分钟：以后同步进来几个点，头尾挪了几秒也还
+/// 对得上。
+List<TripSegment> segmentsForSpans(
+    Iterable<RecordSpan> spans, Map<int, String> layerUuidById) {
   const pad = 60 * 1000;
   return [
-    for (final s in sessions)
+    for (final s in spans)
       if ((layerUuidById[s.layerId] ?? '').isNotEmpty)
         TripSegment(
           layerUuidById[s.layerId]!,
@@ -61,27 +59,18 @@ List<TripSegment> segmentsForSessions(
   ];
 }
 
-/// The live sessions a trip covers: same layer (by uuid) and the session
-/// STARTS inside one of the trip's windows. Matching on the start alone
-/// keeps a session that grew longer since the trip was saved.
-List<ReplaySession> resolveTripSessions(
+/// 合并记录里包着的那几次记录：同一个图层、时间上有重叠。两次记录之间至少隔十分钟，放宽
+/// 的那一分钟碰不到旁边的。
+List<RecordSpan> resolveTripSpans(
   List<TripSegment> segments,
-  List<ReplaySession> all,
+  List<RecordSpan> all,
   Map<int, String> layerUuidById,
-) {
-  final out = <ReplaySession>[];
-  for (final s in all) {
-    final uuid = layerUuidById[s.layerId] ?? '';
-    if (uuid.isEmpty) continue;
-    final startMs = s.start.millisecondsSinceEpoch;
-    for (final seg in segments) {
-      if (seg.layerUuid == uuid &&
-          startMs >= seg.startMs &&
-          startMs <= seg.endMs) {
-        out.add(s);
-        break;
-      }
-    }
-  }
-  return out;
-}
+) =>
+    [
+      for (final s in all)
+        if (segments.any((seg) =>
+            seg.layerUuid == layerUuidById[s.layerId] &&
+            s.start.millisecondsSinceEpoch < seg.endMs &&
+            s.end.millisecondsSinceEpoch > seg.startMs))
+          s
+    ];

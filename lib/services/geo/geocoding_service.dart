@@ -2,38 +2,47 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:geocoding/geocoding.dart' as gc;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/prefs.dart';
+import 'china_outlines.dart';
+import 'coord_converter.dart';
 import 'country_lookup.dart';
 import 'learned_regions.dart';
 import '../security/http_guard.dart';
 
-/// Layered reverse-geocoding with a persistent cell cache + a learned
-/// regions table. Resolution order:
-///
-///   1. 0.01° cell cache (instant, offline once warmed)
-///   2. Amap reverse geocoding (if amapApiKey is set) — best for China
-///   3. System geocoder (geocoding package) — uses iOS CLGeocoder /
-///      Android Geocoder; best outside China when device is online
-///   4. Bundled bbox table — last-resort coarse country guess, offline
-///
-/// Steps 2 and 3 cache the result in step 1's table, and also call into
-/// [LearnedRegionsStore] so the explore screen can show finer regions
-/// than what's bundled.
+/// 一个坐标是哪儿。
 class GeocodeResult {
   final String country;
   final String province;
   final String city;
-  final String source; // 'cache' | 'amap' | 'system' | 'bbox'
+
+  /// 楼、小区或者哪条街，给到访的地点起名用。不进格缓存：一格有一公里宽，隔壁不叫这个名字。
+  final String spot;
+
+  /// 'cache' | 'outline'（照边界认的）| 'amap' | 'system' | 'none'（问到了，那里没有名字）|
+  /// 'bbox'（没问成，按国界猜的）
+  final String source;
   const GeocodeResult({
     required this.country,
     required this.province,
     required this.city,
+    this.spot = '',
     required this.source,
   });
 
+  /// 问到了，但那里没有名字（海上、无人区）。
+  static const nowhere =
+      GeocodeResult(country: '', province: '', city: '', source: 'none');
+
   bool get isEmpty => country.isEmpty;
+
+  /// 只是照国界猜的，等有网了还要再问。
+  bool get guessed => source == 'bbox';
+
+  /// 联网问来的，问多了要歇一歇。
+  bool get asked => const {'amap', 'system', 'none'}.contains(source);
 
   Map<String, dynamic> toJson() => {
         'country': country,
@@ -49,6 +58,9 @@ class GeocodeResult {
       );
 }
 
+/// 查坐标是哪儿：先看格缓存，国内再照 [ChinaOutlines] 认，然后才问高德（填了密钥时）和系统
+/// 自带的地名服务，都没问成就照国界猜一个国家。问到的省市记进格缓存，也记进
+/// [LearnedRegionsStore]。
 class GeocodingService {
   static const _cellPrefsKey = 'geocode_cell_cache_v1';
   static const _grid = 0.01; // ~1.1 km on a side at the equator
@@ -58,6 +70,7 @@ class GeocodingService {
   static const cacheWriteDelay = Duration(seconds: 2);
 
   final LearnedRegionsStore learned;
+  final ChinaOutlines outlines;
   final Dio _dio = guardedDio();
   AppSettings _settings;
 
@@ -73,7 +86,10 @@ class GeocodingService {
   final Map<String, GeocodeResult> _pending = {};
   Timer? _flushTimer;
 
-  GeocodingService(AppSettings settings, this.learned) : _settings = settings;
+  GeocodingService(AppSettings settings, this.learned,
+      [ChinaOutlines? outlines])
+      : _settings = settings,
+        outlines = outlines ?? ChinaOutlines(OutlineFiles());
 
   void updateSettings(AppSettings s) {
     _settings = s;
@@ -135,29 +151,11 @@ class GeocodingService {
     }
   }
 
-  /// 服务随 app 存活（provider 不销毁），这里只是给显式收尾一个口子。
-  Future<void> dispose() => flush();
-
-  Future<int> cachedCellCount() async => (await _cache()).length;
-
-  Future<void> clearCache() async {
-    _flushTimer?.cancel();
-    _flushTimer = null;
-    _pending.clear();
-    final p = await SharedPreferences.getInstance();
-    // remove 同步清掉 prefs 内存表里的键，之后 getString 是 null，与 _cellsRaw
-    // 一致，内存副本继续作数。
-    _cells = {};
-    _cellsRaw = null;
-    await p.remove(_cellPrefsKey);
-  }
-
   // ─── Main resolve ──────────────────────────────────────────────────────
 
-  /// [allowNetwork] = false short-circuits to cache + bbox only. Used by
-  /// background passes that don't want to spend the user's data plan.
+  /// [ask] 是 false 时不去问高德和系统，别的都照做。
   Future<GeocodeResult> resolve(double lat, double lng,
-      {bool allowNetwork = true}) async {
+      {bool ask = true}) async {
     final cache = await _cache();
     final k = _cellKey(lat, lng);
     final cached = cache[k];
@@ -170,58 +168,70 @@ class GeocodingService {
       );
     }
 
-    if (allowNetwork) {
-      final r = await lookupOnline(lat, lng);
-      if (r != null) {
-        try {
-          await _persist(lat, lng, r);
-        } catch (e) {
-          debugPrint('[Geocoding] cache/learned write failed: $e');
-        }
-        return r;
-      }
+    GeocodeResult named(
+            ({String country, String province, String city}) at, String source) =>
+        GeocodeResult(
+            country: at.country,
+            province: at.province,
+            city: at.city,
+            source: source);
+
+    final here = await outlines.find(lat, lng);
+    if (here != null) return named(here, 'outline');
+
+    final online = ask ? await lookup(lat, lng) : null;
+    if (online != null && !online.isEmpty) return online;
+
+    final shore = await outlines.find(lat, lng, near: true);
+    if (shore != null) {
+      // 没处可问，再问也还是它，这就算认得了；只是没问成的，下次再问。
+      final alone = _hasSystem == false && (_settings.amapApiKey ?? '').isEmpty;
+      return named(shore, online?.source ?? (alone ? 'outline' : 'bbox'));
     }
 
-    // 4. Bbox fallback.
+    // 猜的国家不进缓存，下次有网再问。
+    var country = '未知';
     try {
-      final lk = await CountryLookup.instance;
-      final res = lk.lookup(lat, lng);
-      final r = GeocodeResult(
-        country: res.country,
+      country = (await CountryLookup.instance).lookup(lat, lng).country;
+    } catch (_) {}
+    return GeocodeResult(
+        country: country,
         province: '',
         city: '',
-        source: 'bbox',
-      );
-      // Don't pollute the cache with bbox guesses — they have lower trust
-      // and we want a fresh online attempt next time.
-      return r;
-    } catch (_) {
-      return const GeocodeResult(
-          country: '未知', province: '', city: '', source: 'bbox');
-    }
+        source: online == null ? 'bbox' : online.source);
   }
 
-  /// 在线反查：高德（配了 key 时）→ 系统地理编码器，返回第一个非空结果，都没有
-  /// 就 null。拆成可覆写的方法是给测试一个不走网络的口子。
+  /// 在线问一次，省市记进格缓存。没问成（断网、没有能用的服务）返回 null，问到了但那里没有
+  /// 名字是 [GeocodeResult.nowhere]。
+  Future<GeocodeResult?> lookup(double lat, double lng) async {
+    final r = await lookupOnline(lat, lng);
+    if (r == null || r.isEmpty) return r;
+    try {
+      await _persist(lat, lng, r);
+    } catch (e) {
+      debugPrint('[Geocoding] cache/learned write failed: $e');
+    }
+    return r;
+  }
+
+  /// 挨个服务问，返回第一个有名字的。拆成可覆写的方法是给测试一个不走网络的口子。
   @protected
   Future<GeocodeResult?> lookupOnline(double lat, double lng) async {
-    // 2. Amap if configured.
-    if ((_settings.amapApiKey ?? '').isNotEmpty) {
+    GeocodeResult? answer;
+    for (final ask in [
+      if ((_settings.amapApiKey ?? '').isNotEmpty) _amap,
+      if (await _systemReady()) _system,
+    ]) {
       try {
-        final r = await _amap(lat, lng);
-        if (!r.isEmpty) return r;
+        final r = await ask(lat, lng);
+        if (r != null && !r.isEmpty) return r;
+        answer ??= r;
       } catch (e) {
-        debugPrint('[Geocoding] Amap failed: $e');
+        // 不打印整个错误：里面可能带着坐标和 key。
+        debugPrint('[Geocoding] lookup failed: ${e.runtimeType}');
       }
     }
-    // 3. System geocoder.
-    try {
-      final r = await _system(lat, lng);
-      if (!r.isEmpty) return r;
-    } catch (e) {
-      debugPrint('[Geocoding] system geocoder failed: $e');
-    }
-    return null;
+    return answer;
   }
 
   Future<void> _persist(double lat, double lng, GeocodeResult r) async {
@@ -240,18 +250,28 @@ class GeocodingService {
     );
   }
 
-  // ─── Amap (国内最准) ──────────────────────────────────────────────────
+  /// 直辖市、特别行政区没有「市」这一级，省名就是市名；省里直管的县市再往下取一级。
+  static String _cityIn(String province, String city, [String district = '']) =>
+      city.isNotEmpty
+          ? city
+          : province.endsWith('市') || province.endsWith('特别行政区')
+              ? province
+              : district;
 
-  Future<GeocodeResult> _amap(double lat, double lng) async {
-    // Amap docs: https://restapi.amap.com/v3/geocode/regeo
-    // Coordinates must be GCJ-02. Geolocator gives WGS-84, so we relay
-    // straight through and accept ~50m offset rather than depend on
-    // CoordConverter here (callers can do better).
+  static String _firstNamed(List<String?> names) =>
+      names.firstWhere((n) => n != null && n.isNotEmpty, orElse: () => '')!;
+
+  // ─── 高德 ─────────────────────────────────────────────────────────────
+
+  /// https://restapi.amap.com/v3/geocode/regeo
+  Future<GeocodeResult?> _amap(double lat, double lng) async {
+    // 高德只认国测局坐标，直接拿 GPS 坐标去问会偏几百米，落到隔壁街区。
+    final at = CoordConverter.wgs84ToGcj02(lat, lng);
     final resp = await _dio.get(
       'https://restapi.amap.com/v3/geocode/regeo',
       queryParameters: {
         'key': _settings.amapApiKey,
-        'location': '$lng,$lat',
+        'location': '${at.lng.toStringAsFixed(6)},${at.lat.toStringAsFixed(6)}',
         'extensions': 'base',
         'output': 'json',
       },
@@ -260,47 +280,81 @@ class GeocodingService {
         sendTimeout: const Duration(seconds: 8),
       ),
     );
-    final data = resp.data;
-    if (data is! Map || data['status'] != '1') {
-      return const GeocodeResult(
-          country: '', province: '', city: '', source: 'amap');
+    return parseAmap(resp.data);
+  }
+
+  /// 高德的回答 → 地名。额度用完、key 不对都算没问成，返回 null。
+  @visibleForTesting
+  static GeocodeResult? parseAmap(Object? data) {
+    if (data is! Map || data['status'] != '1') return null;
+    final ac = data['regeocode']?['addressComponent'];
+    if (ac is! Map) return GeocodeResult.nowhere;
+    // 没有的字段，高德给的是空数组而不是空串。
+    String text(Object? v) => v is String ? v : '';
+    String inside(String key, String field) {
+      final v = ac[key];
+      return v is Map ? text(v[field]) : '';
     }
-    final ac =
-        (data['regeocode']?['addressComponent'] as Map?)?.cast<String, dynamic>();
-    if (ac == null) {
-      return const GeocodeResult(
-          country: '', province: '', city: '', source: 'amap');
-    }
-    final country = ac['country']?.toString() ?? '中国';
-    final province = ac['province']?.toString() ?? '';
-    String city = '';
-    final cityRaw = ac['city'];
-    if (cityRaw is String && cityRaw.isNotEmpty) {
-      city = cityRaw;
-    } else if (cityRaw is List && cityRaw.isNotEmpty) {
-      city = cityRaw.first?.toString() ?? '';
-    }
+
+    final province = text(ac['province']);
     return GeocodeResult(
-      country: country,
+      country: text(ac['country']),
       province: province,
-      city: city,
+      city: _cityIn(province, text(ac['city']), text(ac['district'])),
+      spot: _firstNamed([
+        inside('building', 'name'),
+        inside('neighborhood', 'name'),
+        inside('streetNumber', 'street') + inside('streetNumber', 'number'),
+        text(ac['township']),
+      ]),
       source: 'amap',
     );
   }
 
-  // ─── System geocoder (CLGeocoder / Android Geocoder) ──────────────────
+  // ─── 系统自带的地名服务 ───────────────────────────────────────────────
 
-  Future<GeocodeResult> _system(double lat, double lng) async {
-    final list = await gc.placemarkFromCoordinates(lat, lng);
-    if (list.isEmpty) {
-      return const GeocodeResult(
-          country: '', province: '', city: '', source: 'system');
+  bool? _hasSystem;
+
+  /// 从上次没问成算起，没失败过就不走。
+  final _sinceFailure = Stopwatch();
+
+  /// 没有谷歌服务的手机和车机上根本没有这个服务；有的话，刚失败过就先歇两分钟。
+  Future<bool> _systemReady() async {
+    try {
+      _hasSystem ??= await gc.isPresent();
+    } catch (_) {
+      _hasSystem = false;
     }
-    final p = list.first;
+    return _hasSystem! &&
+        (!_sinceFailure.isRunning || _sinceFailure.elapsed.inMinutes >= 2);
+  }
+
+  Future<GeocodeResult?> _system(double lat, double lng) async {
+    final List<gc.Placemark> found;
+    try {
+      found = await gc
+          .placemarkFromCoordinates(lat, lng)
+          .timeout(const Duration(seconds: 8));
+    } on PlatformException catch (e) {
+      if (e.code == 'NOT_FOUND') return GeocodeResult.nowhere;
+      _sinceFailure
+        ..reset()
+        ..start();
+      return null;
+    } on TimeoutException {
+      _sinceFailure
+        ..reset()
+        ..start();
+      return null;
+    }
+    if (found.isEmpty) return GeocodeResult.nowhere;
+    final p = found.first;
+    final province = p.administrativeArea ?? '';
     return GeocodeResult(
       country: p.country ?? '',
-      province: p.administrativeArea ?? '',
-      city: p.locality ?? p.subAdministrativeArea ?? '',
+      province: province,
+      city: _cityIn(province, _firstNamed([p.locality, p.subAdministrativeArea])),
+      spot: _firstNamed([p.thoroughfare, p.subLocality]),
       source: 'system',
     );
   }

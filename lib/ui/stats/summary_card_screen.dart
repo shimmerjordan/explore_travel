@@ -1,22 +1,19 @@
-/// 总结卡的预览与分享。
-///
-/// 先让用户看到要发出去的那张图，再决定发不发——这也顺带避开了离屏渲染的坑：
-/// 抓的是屏上真实布局过的 `RepaintBoundary`，与回放页导出视频同一套（那条路
-/// 已经真机验证过）。
-library;
-
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart';
+import 'package:share_plus/share_plus.dart' show XFile;
 
+import '../../app/providers.dart';
 import '../../services/stats/summary_card_data.dart';
+import '../common/adaptive.dart';
 import '../common/failure.dart';
+import '../common/share_file.dart';
 import 'summary_card.dart';
 
 /// 打开总结卡预览。[data] 由调用方按自己的范围装配好。
@@ -26,56 +23,54 @@ Future<void> openSummaryCard(BuildContext context, SummaryCardData data) {
   ));
 }
 
-class SummaryCardScreen extends StatefulWidget {
+/// 先让用户看到要发出去的那张图，再决定发不发。抓的就是屏上这张。
+class SummaryCardScreen extends ConsumerStatefulWidget {
   final SummaryCardData data;
   const SummaryCardScreen({super.key, required this.data});
 
   @override
-  State<SummaryCardScreen> createState() => _SummaryCardScreenState();
+  ConsumerState<SummaryCardScreen> createState() => _SummaryCardScreenState();
 }
 
-class _SummaryCardScreenState extends State<SummaryCardScreen> {
+class _SummaryCardScreenState extends ConsumerState<SummaryCardScreen> {
   final _cardKey = GlobalKey();
   bool _busy = false;
 
-  /// 抓成 1080 宽的 PNG。逻辑宽度固定（[kSummaryCardSize]），所以不同 DPI 的
-  /// 设备导出的图是一样大的。
-  Future<File?> _render() async {
+  /// 1080 宽的 PNG。卡片的逻辑尺寸固定（[kSummaryCardSize]），屏上缩放多少都不影响。
+  Future<Uint8List> _render() async {
     final boundary =
-        _cardKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-    if (boundary == null) return null;
-    final pixelRatio = (1080 / boundary.size.width).clamp(1.0, 4.0);
-    final image = await boundary.toImage(pixelRatio: pixelRatio);
+        _cardKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    final image =
+        await boundary.toImage(pixelRatio: 1080 / kSummaryCardSize.width);
     try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      if (bytes == null) return null;
-      final dir = await getApplicationDocumentsDirectory();
-      final stamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
-      final out = File(p.join(dir.path, 'exports', 'summary_$stamp.png'));
-      await out.parent.create(recursive: true);
-      await out.writeAsBytes(bytes.buffer.asUint8List(), flush: true);
-      return out;
+      final png = await image.toByteData(format: ui.ImageByteFormat.png);
+      return png!.buffer.asUint8List();
     } finally {
       image.dispose();
     }
   }
 
-  Future<void> _share() async {
-    if (_busy) return;
+  Future<void> _export(Future<void> Function(BuildContext, File) deliver) async {
     setState(() => _busy = true);
     try {
-      final file = await _render();
-      if (file == null) {
-        if (mounted) {
-          showFailure(context, action: '生成图片', onRetry: _share);
-        }
+      final png = await _render();
+      final name =
+          '总结卡_${DateFormat('yyyyMMdd_HHmmss').format(DateTime.now())}.png';
+      if (kIsWeb) {
+        await XFile.fromData(png, name: name, mimeType: 'image/png')
+            .saveTo(name);
         return;
       }
-      await Share.shareXFiles([XFile(file.path)],
-          subject: '${widget.data.range.title} · Explore Journal');
+      final file = await exportFile(name);
+      await file.writeAsBytes(png, flush: true);
+      if (mounted) await deliver(context, file);
     } catch (e, st) {
       if (mounted) {
-        showFailure(context, action: '分享', error: e, stack: st, onRetry: _share);
+        showFailure(context,
+            action: '导出图片',
+            error: e,
+            stack: st,
+            onRetry: () => _export(deliver));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -84,32 +79,55 @@ class _SummaryCardScreenState extends State<SummaryCardScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final card = Padding(
+      padding: const EdgeInsets.all(16),
+      child: FittedBox(
+        // 抓图的边界只包卡片本身。
+        child: RepaintBoundary(
+            key: _cardKey, child: SummaryCard(data: widget.data)),
+      ),
+    );
+    // 车机上没有能接图片的应用，分享面板点开是空的。
+    final direct = kIsWeb || ref.watch(deviceProvider).isCar;
+    final actions = [
+      FilledButton.icon(
+        onPressed: _busy ? null : () => _export(direct ? keepFile : saveFile),
+        icon: const Icon(Icons.save_alt),
+        label: Text(direct ? '保存图片' : '保存到手机'),
+      ),
+      if (!direct)
+        OutlinedButton.icon(
+          onPressed: _busy ? null : () => _export(shareFile),
+          icon: const Icon(Icons.share),
+          label: const Text('分享'),
+        ),
+    ];
     return Scaffold(
       appBar: AppBar(title: const Text('总结卡')),
-      body: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(vertical: 16),
-          child: Column(
-            children: [
-              // 抓图边界只包卡片本身——按钮、脚手架都不该进图里。
-              RepaintBoundary(
-                key: _cardKey,
-                child: SummaryCard(data: widget.data),
-              ),
-              const SizedBox(height: 20),
-              FilledButton.icon(
-                onPressed: _busy ? null : _share,
-                icon: _busy
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2))
-                    : const Icon(Icons.ios_share_rounded, size: 18),
-                label: Text(_busy ? '生成中…' : '分享这张图'),
-              ),
-            ],
-          ),
-        ),
+      body: SafeArea(
+        child: context.isWide
+            ? Row(children: [
+                Expanded(child: Center(child: card)),
+                Padding(
+                  padding: const EdgeInsets.only(right: 48),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    spacing: 16,
+                    children: actions,
+                  ),
+                ),
+              ])
+            : Column(children: [
+                Expanded(child: Center(child: card)),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                  child: Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 12,
+                      runSpacing: 8,
+                      children: actions),
+                ),
+              ]),
       ),
     );
   }

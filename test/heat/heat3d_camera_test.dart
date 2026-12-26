@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'dart:math' as math;
 import 'dart:ui';
 
@@ -160,5 +161,23 @@ void main() {
       final ideal = math.log(1) / math.ln2; // silence unused-import lint
       expect(ideal, 0);
     });
+  });
+
+  test('整张网格一次投影，和一个个点投影结果一样', () {
+    final cam = Heat3DCamera(
+        centerX01: 0.8,
+        centerY01: 0.4,
+        zoom: 15.3,
+        pitchDeg: 52,
+        yawDeg: 37,
+        viewport: const Size(393, 852));
+    final heights = Float32List.fromList([for (var i = 0; i < 35; i++) i / 35]);
+    final grid = cam.projectGrid(-120, 40, 9.5, 7, heights, 180);
+    for (var k = 0; k < 35; k++) {
+      final p = cam.project(
+          -120 + k % 7 * 9.5, 40 + k ~/ 7 * 9.5, heights[k] * 180);
+      expect(grid[k * 2], closeTo(p.dx, 1e-3));
+      expect(grid[k * 2 + 1], closeTo(p.dy, 1e-3));
+    }
   });
 }

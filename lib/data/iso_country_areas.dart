@@ -1,10 +1,9 @@
-/// Land area in km² for each country/region we know about. Used by the
-/// explore screen to compute "per-country progress" against the country's
-/// real area instead of its (typically inflated) bounding box.
-///
-/// Values are rounded UN/CIA Factbook numbers. Missing entries fall back
-/// to the bbox-based estimate (which over-reports for elongated countries
-/// like China and Russia).
+/// 全球陆地、整个地球表面的面积，km²。
+const kLandAreaKm2 = 148940000.0;
+const kEarthAreaKm2 = 510072000.0;
+
+/// Land area in km² for each country/region we know about, rounded UN/CIA
+/// Factbook numbers. 足迹页拿它算「占全国多少」，表里没有的就不写占比。
 const Map<String, double> kCountryAreasKm2 = {
   // Asia
   '中国': 9596961,

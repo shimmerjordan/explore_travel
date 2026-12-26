@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 /// Turns a replay into an mp4, frame by frame: the exporter owns the frame
@@ -49,19 +50,6 @@ class ExportPlan {
   }
 }
 
-class ExportResult {
-  final String path;
-  final int framesWritten;
-  final int width, height;
-  final bool cancelled;
-  const ExportResult(
-      {required this.path,
-      required this.framesWritten,
-      required this.width,
-      required this.height,
-      required this.cancelled});
-}
-
 /// Hardware encoders want even (some, 16-aligned) dimensions; a captured
 /// boundary is whatever the layout gave it. Crop from the top-left to the
 /// largest even size — at most one row/column of pixels is lost.
@@ -87,9 +75,10 @@ class ReplayVideoExporter {
   /// Drive [capture] over [plan.frameCount] frames and push each into
   /// [sink]. Frame 0 fixes the output size (even-cropped); later frames are
   /// cropped to it. [onProgress] gets 0..1; [isCancelled] is polled between
-  /// frames — a cancelled run still closes the sink so the partial file is
-  /// valid, and reports `cancelled: true` so the caller can delete it.
-  Future<ExportResult> run({
+  /// frames.
+  ///
+  /// 返回视频是否完整地写好了。取消、出错时 [outputPath] 上不会留下半截文件。
+  Future<bool> run({
     required Duration timelineTotal,
     required ExportPlan plan,
     required FrameCapture capture,
@@ -100,42 +89,38 @@ class ReplayVideoExporter {
   }) async {
     final n = plan.frameCount;
     if (n <= 0) throw ArgumentError('plan yields no frames');
-    var started = false;
-    var width = 0, height = 0, written = 0, cancelled = false;
+    var started = false, complete = false;
+    var width = 0, height = 0;
     try {
       for (var i = 0; i < n; i++) {
-        if (isCancelled?.call() ?? false) {
-          cancelled = true;
-          break;
-        }
+        if (isCancelled?.call() ?? false) return false;
         final frame = await capture(plan.virtualTimeOfFrame(i, timelineTotal));
-        if (frame == null) {
-          cancelled = true;
-          break;
-        }
+        if (frame == null) return false;
         if (!started) {
           width = evenDown(frame.width);
           height = evenDown(frame.height);
           if (width < 2 || height < 2) {
             throw StateError('frame too small: ${frame.width}×${frame.height}');
           }
+          started = true;
           await sink.start(
               width: width, height: height, fps: plan.fps, path: outputPath);
-          started = true;
         }
         await sink.addFrame(
             cropRgba(frame.rgba, frame.width, frame.height, width, height));
-        written++;
-        onProgress?.call(written / n);
+        onProgress?.call((i + 1) / n);
       }
+      await sink.finish();
+      return complete = true;
     } finally {
-      if (started) await sink.finish();
+      if (!complete && started) {
+        // 编码器得先关掉才肯放开文件。它自己也可能正是出错的那个。
+        try {
+          await sink.finish();
+        } catch (_) {}
+        final half = File(outputPath);
+        if (await half.exists()) await half.delete();
+      }
     }
-    return ExportResult(
-        path: outputPath,
-        framesWritten: written,
-        width: width,
-        height: height,
-        cancelled: cancelled || written < n);
   }
 }

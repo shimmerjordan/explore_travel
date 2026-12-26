@@ -165,8 +165,12 @@ List<RegionStat> foldRegions(
     final raw = names[c.key];
     if (raw == null || raw.isEmpty) continue;
     final parts = raw.split('|');
-    final country = parts.isNotEmpty ? parts[0] : '';
     final province = parts.length > 1 ? parts[1] : '';
+    // 港澳台在全 App 里单列，有的地名服务把它们写在省这一级。
+    final country = countryNameFor(
+        const {'HK', 'MO', 'TW'}.contains(isoCodeFor(province))
+            ? province
+            : parts[0]);
     final city = parts.length > 2 ? parts[2] : '';
     if (country.isEmpty && province.isEmpty && city.isEmpty) continue;
     final a = acc.putIfAbsent(

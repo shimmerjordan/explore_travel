@@ -1,221 +1,176 @@
-
 import 'package:latlong2/latlong.dart';
 
-import '../../core/geo_math.dart' show haversineMeters;
-import '../../data/db/database.dart' show TrackPoint;
-
-/// Pure-Dart playback model, shared by the replay screen and the video
-/// exporter (and unit-tested without a map):
+/// 回放用的数据：走过的线、去掉空档的时间轴。不碰地图和数据库，好单独测。
+/// 从库里怎么读出来见 replay_source.dart。
 ///
-///   * [splitIntoSessions] — one "session" is a contiguous run of GPS samples
-///     of ONE layer, separated from its neighbours by [kSessionGap] of
-///     silence. Splitting is per layer: two layers recorded at overlapping
-///     times used to be shuffled into one session whose distance zig-zagged
-///     between two unrelated trails.
-///   * [ReplaySession.pathUntil] — the trail drawn up to a moment in time,
-///     with the head interpolated between samples, so the cursor is TIME (a
-///     real ×N speed) rather than a point index (uneven sampling made the
-///     old index-stepping playback lurch).
-///   * [MergedTimeline] — a virtual clock over N selected sessions: the
-///     union of their time spans with the idle gaps between them removed.
-///     Sessions that overlap in real time play side by side; sessions days
-///     apart follow each other back to back.
+/// 时刻一律用毫秒数（`millisecondsSinceEpoch`）：播放时每秒要比较几万次，不值得为此
+/// 反复造 [DateTime]。
 
-const Duration kSessionGap = Duration(minutes: 10);
-const int kMinPointsPerSession = 10;
+/// 一条不断开的线。已经抽稀过：直路上只剩两头的点，每个点带着走到那里的时刻。
+class ReplayRun {
+  ReplayRun(this.points, this.at) : assert(points.length == at.length);
 
-class ReplaySession {
-  final int layerId;
+  /// 底图坐标，直接能画。
+  final List<LatLng> points;
 
-  /// Time-ascending, at least one point.
-  final List<TrackPoint> points;
+  /// 各点的时刻，从小到大。
+  final List<int> at;
 
-  ReplaySession(this.layerId, this.points)
-      : assert(points.isNotEmpty, 'a session needs at least one point');
+  int get start => at.first;
+  int get end => at.last;
 
-  DateTime get start => points.first.time;
-  DateTime get end => points.last.time;
-  Duration get duration => end.difference(start);
-  int get pointCount => points.length;
-
-  double get distanceKm {
-    double m = 0;
-    for (int i = 1; i < points.length; i++) {
-      m += haversineMeters(points[i - 1].lat, points[i - 1].lng, points[i].lat,
-          points[i].lng);
-    }
-    return m / 1000;
-  }
-
-  /// Index of the last point with `time <= t`, or -1 if [t] is before the
-  /// first point. Binary search — playback calls this per frame per session.
-  int _lastIndexAtOrBefore(DateTime t) {
-    var lo = 0, hi = points.length - 1, ans = -1;
+  /// 最后一个「时刻不晚于 [ms]」的点，还没开始是 -1。
+  int _indexAt(int ms) {
+    var lo = 0, hi = at.length - 1, found = -1;
     while (lo <= hi) {
       final mid = (lo + hi) >> 1;
-      if (points[mid].time.isAfter(t)) {
+      if (at[mid] > ms) {
         hi = mid - 1;
       } else {
-        ans = mid;
+        found = mid;
         lo = mid + 1;
       }
     }
-    return ans;
+    return found;
   }
 
-  /// Where this trail's head is at [t]: null before the session started, the
-  /// last point after it ended, otherwise interpolated between the two
-  /// samples bracketing [t].
-  LatLng? positionAt(DateTime t) {
-    final i = _lastIndexAtOrBefore(t);
-    if (i < 0) return null;
-    if (i >= points.length - 1) {
-      return LatLng(points.last.lat, points.last.lng);
-    }
-    return _interpolate(points[i], points[i + 1], t);
+  /// [ms] 这一刻走到了哪儿。走完之后停在最后一点。
+  LatLng headAt(int ms) {
+    final i = _indexAt(ms);
+    if (i < 0) return points.first;
+    if (i == points.length - 1) return points.last;
+    final a = points[i], b = points[i + 1];
+    final f = (ms - at[i]) / (at[i + 1] - at[i]);
+    return LatLng(a.latitude + (b.latitude - a.latitude) * f,
+        a.longitude + (b.longitude - a.longitude) * f);
   }
 
-  /// The trail up to [t] (inclusive) with an interpolated head appended.
-  /// Empty before the session starts.
-  List<LatLng> pathUntil(DateTime t) {
-    final i = _lastIndexAtOrBefore(t);
+  /// 到 [ms] 为止走过的部分，线头停在 [headAt]。
+  List<LatLng> until(int ms) {
+    final i = _indexAt(ms);
     if (i < 0) return const [];
-    final out = <LatLng>[
-      for (var k = 0; k <= i; k++) LatLng(points[k].lat, points[k].lng),
+    return [
+      ...points.getRange(0, i + 1),
+      if (i < points.length - 1 && ms > at[i]) headAt(ms),
     ];
-    if (i < points.length - 1) {
-      final head = _interpolate(points[i], points[i + 1], t);
-      if (head.latitude != out.last.latitude ||
-          head.longitude != out.last.longitude) {
-        out.add(head);
-      }
-    }
-    return out;
-  }
-
-  /// True when [t] falls inside this session's own time span.
-  bool isActiveAt(DateTime t) => !t.isBefore(start) && !t.isAfter(end);
-
-  static LatLng _interpolate(TrackPoint a, TrackPoint b, DateTime t) {
-    final span = b.time.difference(a.time).inMilliseconds;
-    if (span <= 0) return LatLng(b.lat, b.lng);
-    final f = (t.difference(a.time).inMilliseconds / span).clamp(0.0, 1.0);
-    return LatLng(a.lat + (b.lat - a.lat) * f, a.lng + (b.lng - a.lng) * f);
   }
 }
 
-/// Split raw points into per-layer sessions. Input order is irrelevant.
-/// Output is newest-first (what the list screen shows).
-List<ReplaySession> splitIntoSessions(
-  Iterable<TrackPoint> all, {
-  Duration gap = kSessionGap,
-  int minPoints = kMinPointsPerSession,
-}) {
-  final byLayer = <int, List<TrackPoint>>{};
-  for (final p in all) {
-    (byLayer[p.layerId] ??= []).add(p);
-  }
-  final out = <ReplaySession>[];
-  for (final entry in byLayer.entries) {
-    final pts = entry.value..sort((a, b) => a.time.compareTo(b.time));
-    var bucket = <TrackPoint>[pts.first];
-    void flush() {
-      if (bucket.length >= minPoints) {
-        out.add(ReplaySession(entry.key, List.of(bucket, growable: false)));
-      }
-    }
+/// 一次记录、或者一位队友在这段时间里走过的线。
+class ReplayTrack {
+  ReplayTrack(this.runs, {this.layerId, this.peerId, this.name = ''})
+      : assert(runs.isNotEmpty);
 
-    for (int i = 1; i < pts.length; i++) {
-      if (pts[i].time.difference(pts[i - 1].time) >= gap) {
-        flush();
-        bucket = <TrackPoint>[pts[i]];
+  final List<ReplayRun> runs;
+
+  /// 自己的记录在哪个图层；队友的是 null。
+  final int? layerId;
+  final String? peerId;
+
+  /// 队友的名字。
+  final String name;
+
+  int get start => runs.first.start;
+  int get end => runs.last.end;
+
+  /// 这时候线头在哪儿；还没开始、已经走完都是 null。
+  LatLng? headAt(int ms) => ms < start || ms > end
+      ? null
+      : runs.lastWhere((r) => r.start <= ms).headAt(ms);
+}
+
+/// 去掉空档之后的播放时间轴：停车、断开、两次记录之间的时间都不算，几次记录同时在走
+/// 就一起放。
+class ReplayTimeline {
+  ReplayTimeline._(this.segments, this.total);
+
+  /// [moving] 是在走动的那些时间段，顺序随意，可以重叠。
+  factory ReplayTimeline.of(Iterable<(int, int)> moving) {
+    final sorted = moving.where((m) => m.$2 > m.$1).toList()
+      ..sort((a, b) => a.$1.compareTo(b.$1));
+    final out = <(int, int)>[];
+    var total = 0;
+    for (final m in sorted) {
+      if (out.isNotEmpty && m.$1 <= out.last.$2) {
+        if (m.$2 <= out.last.$2) continue;
+        total += m.$2 - out.last.$2;
+        out.last = (out.last.$1, m.$2);
       } else {
-        bucket.add(pts[i]);
+        total += m.$2 - m.$1;
+        out.add(m);
       }
     }
-    flush();
+    return ReplayTimeline._(out, Duration(milliseconds: total));
   }
-  out.sort((a, b) => b.start.compareTo(a.start));
-  return out;
-}
 
-/// One contiguous stretch of real time during which at least one selected
-/// session is active.
-class TimelineSegment {
-  final DateTime start, end;
-  const TimelineSegment(this.start, this.end);
-  Duration get length => end.difference(start);
-}
-
-/// Virtual playback clock over a set of sessions — see the file comment.
-class MergedTimeline {
-  final List<ReplaySession> sessions;
-  final List<TimelineSegment> segments;
-
-  /// Total virtual length (sum of segment lengths).
+  final List<(int, int)> segments;
   final Duration total;
 
-  MergedTimeline._(this.sessions, this.segments, this.total);
+  bool get isEmpty => segments.isEmpty;
 
-  factory MergedTimeline(List<ReplaySession> sessions) {
-    if (sessions.isEmpty) {
-      return MergedTimeline._(const [], const [], Duration.zero);
+  /// 播放到 [cursor] 对应的真实时刻，以及上一次跳过空档是多久以前的事。
+  ({int at, int skipped, Duration since}) locate(Duration cursor) {
+    var left = cursor.inMilliseconds;
+    for (var i = 0;; i++) {
+      final (from, to) = segments[i];
+      if (left <= to - from || i == segments.length - 1) {
+        return (
+          at: (from + left).clamp(from, to),
+          skipped: i == 0 ? 0 : from - segments[i - 1].$2,
+          since: Duration(milliseconds: left),
+        );
+      }
+      left -= to - from;
     }
-    final spans = [for (final s in sessions) TimelineSegment(s.start, s.end)]
-      ..sort((a, b) => a.start.compareTo(b.start));
-    final merged = <TimelineSegment>[];
-    var cur = spans.first;
-    for (final s in spans.skip(1)) {
-      if (!s.start.isAfter(cur.end)) {
-        if (s.end.isAfter(cur.end)) cur = TimelineSegment(cur.start, s.end);
+  }
+}
+
+/// 一次回放要用的全部东西。
+class Replay {
+  Replay(this.own, this.peers, this.timeline, this.meters,
+      {this.hourly = const [], this.days = const {}})
+      : _byEnd = [
+          for (final t in own)
+            for (final r in t.runs) (track: t, run: r),
+          for (final t in peers)
+            for (final r in t.runs) (track: t, run: r),
+        ]..sort((a, b) => a.run.end.compareTo(b.run.end));
+
+  final List<ReplayTrack> own;
+  final List<ReplayTrack> peers;
+  final ReplayTimeline timeline;
+  final double meters;
+
+  /// 一天二十四小时各有多少秒在走，看得出什么钟点在路上。
+  final List<int> hourly;
+
+  /// 有记录的日子。
+  final Set<DateTime> days;
+
+  /// 所有的线按走完的先后排。走完的那些总是最前面的一截，记个数就知道是哪些，不用每帧
+  /// 重新画。
+  final List<({ReplayTrack track, ReplayRun run})> _byEnd;
+
+  int finishedAt(int ms) {
+    var lo = 0, hi = _byEnd.length;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (_byEnd[mid].run.end <= ms) {
+        lo = mid + 1;
       } else {
-        merged.add(cur);
-        cur = s;
+        hi = mid;
       }
     }
-    merged.add(cur);
-    var total = Duration.zero;
-    for (final m in merged) {
-      total += m.length;
-    }
-    return MergedTimeline._(
-        List.unmodifiable(sessions), List.unmodifiable(merged), total);
+    return lo;
   }
 
-  bool get isEmpty => sessions.isEmpty;
+  Iterable<({ReplayTrack track, ReplayRun run})> finished(int count) =>
+      _byEnd.take(count);
 
-  DateTime get realStart => segments.first.start;
-  DateTime get realEnd => segments.last.end;
+  /// 正走到一半的线。
+  Iterable<({ReplayTrack track, ReplayRun run})> walking(int ms) =>
+      _byEnd.skip(finishedAt(ms)).where((r) => r.run.start < ms);
 
-  /// Virtual position → the real instant it stands for.
-  DateTime realAt(Duration virtual) {
-    if (virtual <= Duration.zero) return realStart;
-    var remaining = virtual;
-    for (final seg in segments) {
-      if (remaining <= seg.length) return seg.start.add(remaining);
-      remaining -= seg.length;
-    }
-    return realEnd;
-  }
-
-  /// Real instant → virtual position. An instant inside an idle gap maps to
-  /// the end of the segment before it.
-  Duration virtualOf(DateTime real) {
-    var acc = Duration.zero;
-    for (final seg in segments) {
-      if (real.isBefore(seg.start)) return acc;
-      if (!real.isAfter(seg.end)) return acc + real.difference(seg.start);
-      acc += seg.length;
-    }
-    return acc;
-  }
-
-  /// Every point of every session — for fitting the camera.
-  Iterable<LatLng> allPoints() sync* {
-    for (final s in sessions) {
-      for (final p in s.points) {
-        yield LatLng(p.lat, p.lng);
-      }
-    }
-  }
+  Iterable<LatLng> get points =>
+      own.expand((t) => t.runs).expand((r) => r.points);
 }

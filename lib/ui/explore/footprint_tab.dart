@@ -1,157 +1,142 @@
-import 'dart:convert';
+import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../app/providers.dart';
 import '../../data/db/database.dart';
-import '../../services/stats/footprint_stats.dart';
+import '../../services/geo/admin_regions.dart';
+import '../../services/playback/replay_model.dart';
+import '../../services/playback/replay_source.dart';
+import '../../services/stats/country_days.dart';
 import '../../services/stats/footprint_summary.dart';
+import '../../services/stats/record_spans.dart';
 import '../../services/stats/summary_card_builder.dart';
+import '../../services/visits/distinct_visits.dart';
+import '../common/adaptive.dart';
 import '../common/empty_state.dart';
+import '../common/failure.dart';
+import '../common/format.dart';
 import '../common/pixel.dart';
+import '../common/progress.dart';
 import '../stats/summary_card_screen.dart';
+import 'figure.dart';
 
-/// 「足迹」— the numbers layer over the explore progress page: distance,
-/// recorded days & streaks, an activity calendar, hour-of-day rhythm, the
-/// countries / cities you actually stayed in, and your top places. All
-/// derived from track points + detected visits; nothing here is a dashboard
-/// of cards for their own sake (see PRODUCT.md) — a few figures with a face.
+/// 「统计」— distance, recorded days & streaks, an activity calendar,
+/// hour-of-day rhythm and your top places. Nothing here is a dashboard of
+/// cards for their own sake (see PRODUCT.md) — a few figures with a face.
 class FootprintTab extends ConsumerStatefulWidget {
-  const FootprintTab({super.key});
+  const FootprintTab({super.key, required this.places});
+
+  /// 去过哪些地方，来自「点亮地图」。
+  final AdminMapData places;
+
   @override
   ConsumerState<FootprintTab> createState() => _FootprintTabState();
 }
 
-class _Data {
-  final FootprintSummary summary;
-  final Map<String, int> daysPerCountry;
-  final List<Place> places;
-  final List<Visit> visits;
-  const _Data(this.summary, this.daysPerCountry, this.places, this.visits);
-}
+/// 统计之外还要另外查的几样。
+typedef _Details = ({
+  Map<String, Set<String>> countryDays,
+  List<Place> places,
+  List<Visit> visits,
+});
 
-class _FootprintTabState extends ConsumerState<FootprintTab> {
-  static const _snapKey = 'footprint_stats_v1';
-  FootprintSummary? _summary; // restored snapshot renders instantly
-  _Data? _data;
-  int _seenRefresh = -1;
+class _FootprintTabState extends ConsumerState<FootprintTab>
+    with AutomaticKeepAliveClientMixin {
+  FootprintSummary? _summary;
+  _Details? _details;
+
+  @override
+  bool get wantKeepAlive => true;
 
   @override
   void initState() {
     super.initState();
-    _restore().then((_) => _load());
+    unawaited(_start());
   }
 
-  Future<void> _restore() async {
-    try {
-      final p = await SharedPreferences.getInstance();
-      final raw = p.getString(_snapKey);
-      if (raw == null) return;
-      final j = jsonDecode(raw) as Map<String, dynamic>;
-      if (mounted) {
-        setState(() => _summary = FootprintSummary.fromJson(j));
-      }
-    } catch (_) {}
+  @override
+  void didUpdateWidget(FootprintTab old) {
+    super.didUpdateWidget(old);
+    if (old.places != widget.places) unawaited(_load());
   }
 
-  /// 与 CountryLookup 读同一份资源（rootBundle 会缓存字符串，二次加载几乎
-  /// 免费），转成能进 compute() 的平行数组。读不到就退成空表：国家一栏空着，
-  /// 别让整页统计跟着挂。
-  static Future<CountryBoxTable> _countryBoxes() async {
-    try {
-      final raw =
-          await rootBundle.loadString('assets/boundaries/countries.json');
-      return CountryBoxTable.fromCountriesJson(
-          jsonDecode(raw) as Map<String, dynamic>);
-    } catch (_) {
-      return CountryBoxTable.empty;
-    }
+  Future<void> _start() async {
+    final saved = await FootprintSummary.saved();
+    if (!mounted) return;
+    setState(() => _summary = saved);
+    await _load();
   }
 
   Future<void> _load() async {
     final db = ref.read(dbProvider);
-    final layers = await db.allLayers();
-    final pts = await db.cleanPoints(layers.map((l) => l.id).toList());
-    final countries = await _countryBoxes();
-    final n = pts.length;
-    final lat = Float64List(n), lng = Float64List(n);
-    final t = Int64List(n);
-    final layer = Int32List(n);
-    for (var i = 0; i < n; i++) {
-      lat[i] = pts[i].lat;
-      lng[i] = pts[i].lng;
-      t[i] = pts[i].time.millisecondsSinceEpoch;
-      layer[i] = pts[i].layerId;
-    }
-    // Distances, calendar AND the days-per-country pass all run in the one
-    // isolate hop — the country pass used to be a second full walk over every
-    // point on the UI isolate, right after the compute() had returned.
-    final input = FootprintInput(
-        lat, lng, t, layer, DateTime.now().timeZoneOffset.inMilliseconds,
-        countries: countries);
-    final summary = kIsWeb
-        ? computeFootprint(input)
-        : FootprintSummary.fromJson(
-            (await compute(computeFootprintFromMap, input.toMap()))
-                .map((k, v) => MapEntry(k, v)));
-
-    final places = await db.allPlaces();
-    final visits = await db.visitsBetween(
-        DateTime(2000), DateTime.now().add(const Duration(days: 1)));
-    if (!mounted) return;
+    final lit = widget.places;
+    final summary = await FootprintSummary.measure(db);
+    final details = (
+      countryDays: lit.countries.length == 1
+          ? {lit.countries.single: summary.dailyMeters.keys.toSet()}
+          : await countryDays(db, lit.lit),
+      places: await db.allPlaces(),
+      visits: await staysBetween(
+          db, DateTime(2000), DateTime.now().add(const Duration(days: 1))),
+    );
+    if (!mounted || lit != widget.places) return;
     setState(() {
       _summary = summary;
-      _data = _Data(summary, summary.daysPerCountry, places, visits);
+      _details = details;
     });
-    try {
-      final p = await SharedPreferences.getInstance();
-      await p.setString(_snapKey, jsonEncode(summary.toJson()));
-    } catch (_) {}
   }
 
-  /// 装配年度总结卡。轨迹点单独取一次（只要目标年份的），其余数字直接复用
-  /// 页面上已经算好的 [FootprintSummary]，保证卡片与页面对得上。
-  Future<void> _openYearCard(_Data d, int year) async {
+  /// 年度总结卡。数字用页面上已经算好的，只另外读那一年走过的路。
+  Future<void> _openYearCard(
+      FootprintSummary summary, _Details d, int year) async {
     final db = ref.read(dbProvider);
-    final layers = await db.allLayers();
-    final from = DateTime(year);
-    final to = DateTime(year + 1).subtract(const Duration(microseconds: 1));
-    final pts = await db.cleanPoints(layers.map((l) => l.id).toList());
-    final inYear = <SummaryPoint>[
-      for (final p in pts)
-        if (!p.time.isBefore(from) && !p.time.isAfter(to))
-          (lat: p.lat, lng: p.lng, time: p.time),
-    ];
+    final from = DateTime(year), to = DateTime(year + 1);
+    final Replay path;
+    try {
+      path = await withProgress(context, '正在做 $year 年的总结卡', (_) async {
+        final spans = await distinctSpans(db, await recordedSpans(db));
+        return loadReplay(db,
+            [for (final s in spans) if (s.start.year == year) s], gcj: false);
+      });
+    } catch (e, st) {
+      if (mounted) {
+        showFailure(context,
+            action: '做总结卡',
+            error: e,
+            stack: st,
+            onRetry: () => _openYearCard(summary, d, year));
+      }
+      return;
+    }
     if (!mounted) return;
-    final card = SummaryCardBuilder.year(
-      year: year,
-      summary: d.summary,
-      pointsInYear: inYear,
-      places: SummaryCardBuilder.placesFrom(d.visits, d.places,
-          from: from, to: to),
+    await openSummaryCard(
+      context,
+      SummaryCardBuilder.year(
+        year: year,
+        summary: summary,
+        countryDays: d.countryDays,
+        path: path,
+        places: SummaryCardBuilder.placesFrom(d.visits, d.places,
+            from: from, to: to),
+      ),
     );
-    if (!mounted) return;
-    await openSummaryCard(context, card);
   }
 
   @override
   Widget build(BuildContext context) {
-    final refresh = ref.watch(visitsRefreshProvider);
-    if (refresh != _seenRefresh) {
-      _seenRefresh = refresh;
-      if (_data != null) _load();
+    super.build(context);
+    ref.listen(visitsRefreshProvider, (_, __) => _load());
+    final s = _summary, d = _details;
+    if (s == null && d == null) {
+      return const LoadingState(label: '正在统计走过的路，头一回要久一点');
     }
-    final s = _summary;
-    if (s == null) return const Center(child: CircularProgressIndicator());
     // 一个轨迹点都没有时，这页每个数字都是 0、日历整片空白：那不像「还没开始」，
     // 更像坏了。所以整页换成一句能照着做的话。
-    if (s.pointCount == 0) {
+    if (s == null || s.dailyMeters.isEmpty) {
       return const EmptyState(
         title: '还没有走过的路',
         hint: '回地图页点底部中间那个圆按钮开始记录，或者到「图层与标签」里'
@@ -159,290 +144,276 @@ class _FootprintTabState extends ConsumerState<FootprintTab> {
         sprite: PixelSprites.steps,
       );
     }
-    final cs = Theme.of(context).colorScheme;
-    final now = DateTime.now();
-    final d = _data;
-
-    // Visits → places → countries/cities with real dwell.
-    final dwellByPlace = <int, int>{}; // seconds
-    final countByPlace = <int, int>{};
-    if (d != null) {
-      for (final v in d.visits) {
-        if (v.status == 2 || v.placeId == null) continue;
-        dwellByPlace[v.placeId!] = (dwellByPlace[v.placeId!] ?? 0) +
-            v.endedAt.difference(v.startedAt).inSeconds;
-        countByPlace[v.placeId!] = (countByPlace[v.placeId!] ?? 0) + 1;
-      }
-    }
-    final cityDwell = <String, int>{};
-    for (final p in d?.places ?? const <Place>[]) {
-      if (p.city == null) continue;
-      cityDwell[p.city!] = (cityDwell[p.city!] ?? 0) + (dwellByPlace[p.id] ?? 0);
-    }
-    final cities = cityDwell.entries.where((e) => e.value >= 3600).length;
-    final countries = <String>{
-      ...d?.daysPerCountry.keys ?? const <String>[],
-      for (final p in d?.places ?? const <Place>[])
-        if (p.country != null && p.country!.isNotEmpty) p.country!,
-    };
-    final topPlaces = (d?.places ?? const <Place>[])
-        .where((p) => (countByPlace[p.id] ?? 0) > 0)
-        .toList()
-      ..sort((a, b) => (countByPlace[b.id] ?? 0).compareTo(countByPlace[a.id] ?? 0));
-
-    Widget label(String t) =>
-        Text(t, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant));
-    Widget section(String t) => Padding(
-          padding: const EdgeInsets.only(top: 22, bottom: 8),
-          child: Text(t,
-              style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurfaceVariant,
-                  letterSpacing: 0.5)),
-        );
-
-    return ListView(
+    final wide = context.isWide;
+    final walked = _walked(context, s, d, months: wide ? 12 : 6);
+    final habits = [..._hours(context, s), if (d != null) ..._been(context, d)];
+    return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 40),
-      children: [
-        // ── Hero: distance ──
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: Text(formatKm(s.totalMeters),
-                  style: PixelText.display.copyWith(color: cs.onSurface)),
+      child: wide
+          ? Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(flex: 3, child: _column(walked)),
+                const SizedBox(width: 40),
+                Expanded(flex: 2, child: _column(habits)),
+              ],
+            )
+          : _column([...walked, ...habits]),
+    );
+  }
+
+  static Widget _column(List<Widget> children) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch, children: children);
+
+  static Widget _label(BuildContext context, String text) => Text(text,
+      style: TextStyle(
+          fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant));
+
+  static Widget _section(BuildContext context, String text) => Padding(
+        padding: const EdgeInsets.only(top: 22, bottom: 8),
+        child: Text(text,
+            style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: Theme.of(context).colorScheme.onSurfaceVariant)),
+      );
+
+  /// 走了多远、哪几天在走。
+  List<Widget> _walked(BuildContext context, FootprintSummary s, _Details? d,
+      {required int months}) {
+    final now = DateTime.now();
+    final longest = s.longestDay!;
+    return [
+      Row(
+        children: [
+          Expanded(
+            child: Text(fmtDistance(s.totalMeters),
+                style: PixelText.display
+                    .copyWith(color: Theme.of(context).colorScheme.onSurface)),
+          ),
+          if (d != null)
+            IconButton(
+              tooltip: '生成 ${now.year} 年总结卡',
+              icon: const Icon(Icons.auto_awesome_rounded),
+              onPressed: () => _openYearCard(s, d, now.year),
             ),
-            if (d != null)
-              IconButton(
-                tooltip: '生成 ${now.year} 年总结卡',
-                icon: const Icon(Icons.auto_awesome_rounded),
-                onPressed: () => _openYearCard(d, now.year),
+        ],
+      ),
+      _label(
+          context,
+          '今年 ${fmtDistance(s.metersInYear(now.year))} · '
+          '本月 ${fmtDistance(s.metersInMonth(now.year, now.month))} · '
+          '最长一天 ${fmtDistance(longest.value)}（${longest.key}）'),
+      const SizedBox(height: 18),
+      Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Figure('${s.recordedDays}', '记录天数'),
+          Figure('${s.currentStreak(now)}', '当前连续'),
+          Figure('${s.longestStreakDays}', '最长连续'),
+          Figure('${now.difference(s.firstDay!).inDays + 1}', '开始至今'),
+        ],
+      ),
+      _section(context, '活动日历 · 近 $months 个月'),
+      ActivityCalendar(daily: s.dailyMeters, months: months, now: now),
+      const SizedBox(height: 6),
+      _label(context, '颜色越深走得越远：2、10、30 公里各深一档'),
+    ];
+  }
+
+  /// 一天里几点在走。
+  List<Widget> _hours(BuildContext context, FootprintSummary s) {
+    final cs = Theme.of(context).colorScheme;
+    return [
+      _section(context, '一天里的节律'),
+      SizedBox(
+        height: 56,
+        child: CustomPaint(
+          painter: _HourBarsPainter(
+              s.hourly, cs.primary, cs.onSurface.withValues(alpha: 0.08)),
+        ),
+      ),
+      Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          for (final h in const ['0', '6', '12', '18', '24'])
+            _label(context, h)
+        ],
+      ),
+    ];
+  }
+
+  /// 在哪些国家待过几天、最常去哪儿。
+  List<Widget> _been(BuildContext context, _Details d) {
+    final countries = d.countryDays.entries.toList()
+      ..sort((a, b) => b.value.length.compareTo(a.value.length));
+    final seconds = <int, int>{}, times = <int, int>{};
+    for (final v in d.visits) {
+      final id = v.placeId;
+      if (id == null) continue;
+      seconds[id] = (seconds[id] ?? 0) +
+          v.endedAt.difference(v.startedAt).inSeconds;
+      times[id] = (times[id] ?? 0) + 1;
+    }
+    final top = d.places.where((p) => times.containsKey(p.id)).toList()
+      ..sort((a, b) => times[b.id]!.compareTo(times[a.id]!));
+    return [
+      // 只去过一个国家的话，天数和「记录天数」是同一个数，不用再说一遍。
+      if (countries.length > 1) ...[
+        _section(context, '各国待了几天'),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final MapEntry(key: name, value: days) in countries.take(12))
+              Chip(
+                visualDensity: VisualDensity.compact,
+                label: Text('$name ${days.length} 天'),
               ),
           ],
         ),
-        label('走过的路 · 今年 ${formatKm(s.metersInYear(now.year))} · '
-            '本月 ${formatKm(s.metersInMonth(now.year, now.month))}'
-            '${s.longestDay != null ? ' · 最长一天 ${formatKm(s.longestDay!.value)}（${s.longestDay!.key}）' : ''}'),
-        const SizedBox(height: 18),
-        Row(
-          children: [
-            _Figure('${s.recordedDays}', '记录天数'),
-            _Figure('${s.currentStreak(now)}', '当前连续'),
-            _Figure('${s.longestStreak}', '最长连续'),
-            _Figure(
-                s.first == null
-                    ? '—'
-                    : '${now.difference(s.first!).inDays + 1}',
-                '足迹天龄'),
-          ],
-        ),
-
-        section('活动日历 · 近 6 个月'),
-        _ActivityCalendar(daily: s.dailyMeters, months: 6, now: now),
-        const SizedBox(height: 6),
-        label('颜色越深走得越远：空 · <2 km · <10 km · <30 km · 更多'),
-
-        section('一天里的节律'),
-        SizedBox(height: 56, child: _HourBars(hourly: s.hourly)),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [label('0'), label('6'), label('12'), label('18'), label('24')],
-        ),
-
-        section('国家与城市'),
-        if (d == null)
-          label('统计中…')
-        else ...[
-          Row(
-            children: [
-              _Figure('${countries.length}', '国家 / 地区'),
-              _Figure('$cities', '城市（停留 ≥1 小时）'),
-              _Figure('${d.places.length}', '地点'),
-            ],
-          ),
-          if (d.daysPerCountry.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final e in (d.daysPerCountry.entries.toList()
-                      ..sort((a, b) => b.value.compareTo(a.value)))
-                    .take(12))
-                  Chip(
-                    visualDensity: VisualDensity.compact,
-                    label: Text('${e.key} ${e.value} 天',
-                        style: const TextStyle(fontSize: 12)),
-                  ),
-              ],
-            ),
-          ],
-          if (d.visits.isEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: label('城市按到访停留时长统计——到「足迹时间轴」确认几处到访后这里会更准。'),
-            ),
-        ],
-
-        if (topPlaces.isNotEmpty) ...[
-          section('最常去的地方'),
-          for (final p in topPlaces.take(5))
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              leading: Icon(
-                  p.source == 1 ? Icons.place_rounded : Icons.place_outlined,
-                  color: cs.primary),
-              title: Text(p.name),
-              subtitle: Text(
-                  '${countByPlace[p.id]} 次 · 累计 ${formatDuration(Duration(seconds: dwellByPlace[p.id] ?? 0))}'
-                  '${p.city != null && !p.name.contains(p.city!) ? ' · ${p.city}' : ''}'),
-              onTap: () {
-                ref.read(mapFocusProvider.notifier).state =
-                    (lat: p.lat, lng: p.lng, zoom: 16);
-                context.go('/');
-              },
-            ),
-        ],
-        const SizedBox(height: 12),
-        label('里程按相邻定位点累加；间隔超过 30 分钟或隐含速度超过 300 km/h 的段不计。'),
       ],
-    );
-  }
-}
-
-class _Figure extends StatelessWidget {
-  final String value, label;
-  const _Figure(this.value, this.label);
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Expanded(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(value, style: PixelText.headline.copyWith(color: cs.onSurface)),
-          Text(label,
-              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
-        ],
-      ),
-    );
+      if (top.isNotEmpty) ...[
+        _section(context, '最常去的地方'),
+        for (final p in top.take(5))
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(
+                p.source == 1 ? Icons.place_rounded : Icons.place_outlined,
+                color: Theme.of(context).colorScheme.primary),
+            title: Text(p.name),
+            subtitle: Text(
+                '${times[p.id]} 次 · 一共 ${fmtDuration(Duration(seconds: seconds[p.id]!))}'
+                '${p.city != null && !p.name.contains(p.city!) ? ' · ${p.city}' : ''}'),
+            onTap: () {
+              ref.read(mapFocusProvider.notifier).state =
+                  (lat: p.lat, lng: p.lng, zoom: 16);
+              context.go('/');
+            },
+          ),
+      ],
+    ];
   }
 }
 
 /// GitHub-style week columns × 7 rows, most recent week on the right. Cells
 /// are crisp squares on the pixel grid; intensity by daily distance.
-class _ActivityCalendar extends StatelessWidget {
+class ActivityCalendar extends StatelessWidget {
   final Map<String, double> daily;
   final int months;
   final DateTime now;
-  const _ActivityCalendar(
-      {required this.daily, required this.months, required this.now});
+  const ActivityCalendar(
+      {super.key,
+      required this.daily,
+      required this.months,
+      required this.now});
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return LayoutBuilder(builder: (ctx, c) {
-      final weeks = (months * 4.4).ceil();
-      final cell = ((c.maxWidth - 24) / weeks).clamp(6.0, 14.0);
-      return SizedBox(
-        height: cell * 7 + 6 * 2 + 14,
-        child: CustomPaint(
-          painter: _CalendarPainter(
-            daily: daily,
-            weeks: weeks,
-            cell: cell,
-            now: now,
-            on: cs.primary,
-            off: cs.onSurface.withValues(alpha: 0.08),
-            text: cs.onSurfaceVariant,
-          ),
-        ),
+    final text = DefaultTextStyle.of(context).style.copyWith(
+        fontSize: MediaQuery.textScalerOf(context).scale(12),
+        height: 1.2,
+        color: cs.onSurfaceVariant);
+    return LayoutBuilder(builder: (context, box) {
+      final painter = CalendarPainter(
+        daily: daily,
+        weeks: (months * 4.4).ceil(),
+        width: box.maxWidth,
+        now: now,
+        on: cs.primary,
+        off: cs.onSurface.withValues(alpha: 0.08),
+        text: text,
       );
+      return CustomPaint(painter: painter, size: painter.size);
     });
   }
 }
 
-class _CalendarPainter extends CustomPainter {
-  final Map<String, double> daily;
-  final int weeks;
-  final double cell;
-  final DateTime now;
-  final Color on, off, text;
-  _CalendarPainter({
+@visibleForTesting
+class CalendarPainter extends CustomPainter {
+  CalendarPainter({
     required this.daily,
     required this.weeks,
-    required this.cell,
+    required double width,
     required this.now,
     required this.on,
     required this.off,
     required this.text,
-  });
+  })  : left = text.fontSize! + 8,
+        top = text.fontSize! * 1.2 + 4,
+        cell = ((width - text.fontSize! - 8) / weeks - _gap).clamp(2.0, 14.0);
+
+  final Map<String, double> daily;
+  final int weeks;
+  final DateTime now;
+  final Color on, off;
+  final TextStyle text;
+
+  /// 左边留给星期、上边留给月份。
+  final double left, top;
+  final double cell;
+  static const _gap = 2.0;
+
+  Size get size => Size(left + weeks * (cell + _gap), top + 7 * (cell + _gap));
+
+  /// 倒数第 [weeksAgo] 周、星期 [row]（0 是周一）那一格。
+  Rect cellAt(int weeksAgo, int row) => Rect.fromLTWH(
+      left + (weeks - 1 - weeksAgo) * (cell + _gap),
+      top + row * (cell + _gap),
+      cell,
+      cell);
 
   @override
   void paint(Canvas canvas, Size size) {
-    const gap = 2.0;
+    void write(String s, Offset at) {
+      final p = TextPainter(
+          text: TextSpan(text: s, style: text),
+          textDirection: TextDirection.ltr)
+        ..layout();
+      // 月初正好在最后一列时，字会伸到右边外面。
+      p.paint(canvas, Offset(math.min(at.dx, size.width - p.width), at.dy));
+    }
+
+    for (final (row, name) in const [(0, '一'), (3, '四'), (6, '日')]) {
+      write(name,
+          Offset(0, cellAt(0, row).center.dy - text.fontSize! * 1.2 / 2));
+    }
     final today = DateTime(now.year, now.month, now.day);
-    // Rightmost column = this week (Mon..Sun rows).
-    final thisMonday = today.subtract(Duration(days: today.weekday - 1));
     final paint = Paint();
-    final left = 24.0; // room for weekday labels
-    final tp = TextPainter(textDirection: TextDirection.ltr);
-    for (final (row, lbl) in const [(0, '一'), (3, '四'), (6, '日')]) {
-      tp.text = TextSpan(text: lbl, style: TextStyle(fontSize: 9, color: text));
-      tp.layout();
-      tp.paint(canvas, Offset(0, 14 + row * (cell + gap) + (cell - tp.height) / 2));
-    }
-    String? lastMonth;
-    for (var w = 0; w < weeks; w++) {
-      final monday = thisMonday.subtract(Duration(days: 7 * (weeks - 1 - w)));
-      final x = left + w * (cell + gap);
-      final m = '${monday.month}月';
-      if (m != lastMonth && monday.day <= 7) {
-        tp.text = TextSpan(text: m, style: TextStyle(fontSize: 9, color: text));
-        tp.layout();
-        tp.paint(canvas, Offset(x, 0));
-        lastMonth = m;
+    var month = 0;
+    for (var w = weeks - 1; w >= 0; w--) {
+      final monday = DateTime(
+          today.year, today.month, today.day - (today.weekday - 1) - 7 * w);
+      if (monday.month != month && monday.day <= 7) {
+        month = monday.month;
+        write('$month月', Offset(cellAt(w, 0).left, 0));
       }
-      for (var r = 0; r < 7; r++) {
-        final d = monday.add(Duration(days: r));
-        if (d.isAfter(today)) continue;
-        final meters = daily[FootprintSummary.dayKey(d)];
-        final y = 14 + r * (cell + gap);
-        if (meters == null) {
-          paint.color = off;
-        } else {
-          final level = meters < 2000
-              ? 0.3
-              : meters < 10000
-                  ? 0.55
-                  : meters < 30000
-                      ? 0.8
-                      : 1.0;
-          paint.color = on.withValues(alpha: level);
-        }
-        canvas.drawRect(Rect.fromLTWH(x, y, cell, cell), paint);
+      for (var row = 0; row < 7; row++) {
+        final day = DateTime(monday.year, monday.month, monday.day + row);
+        if (day.isAfter(today)) break;
+        final meters = daily[FootprintSummary.dayKey(day)];
+        paint.color = meters == null
+            ? off
+            : on.withValues(
+                alpha: meters < 2000
+                    ? 0.3
+                    : meters < 10000
+                        ? 0.55
+                        : meters < 30000
+                            ? 0.8
+                            : 1);
+        canvas.drawRect(cellAt(w, row), paint);
       }
     }
   }
 
   @override
-  bool shouldRepaint(covariant _CalendarPainter old) =>
-      old.daily != daily || old.weeks != weeks || old.cell != cell;
-}
-
-class _HourBars extends StatelessWidget {
-  final List<int> hourly;
-  const _HourBars({required this.hourly});
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return CustomPaint(
-      painter: _HourBarsPainter(hourly, cs.primary, cs.onSurface.withValues(alpha: 0.08)),
-      child: const SizedBox.expand(),
-    );
-  }
+  bool shouldRepaint(CalendarPainter old) =>
+      old.daily != daily ||
+      old.size != size ||
+      old.on != on ||
+      old.now.day != now.day;
 }
 
 class _HourBarsPainter extends CustomPainter {
@@ -451,7 +422,6 @@ class _HourBarsPainter extends CustomPainter {
   _HourBarsPainter(this.hourly, this.on, this.off);
   @override
   void paint(Canvas canvas, Size size) {
-    if (hourly.length != 24) return;
     final mx = hourly.fold<int>(0, math.max);
     final w = size.width / 24;
     final p = Paint();
@@ -465,5 +435,6 @@ class _HourBarsPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _HourBarsPainter old) => old.hourly != hourly;
+  bool shouldRepaint(_HourBarsPainter old) =>
+      old.hourly != hourly || old.on != on;
 }

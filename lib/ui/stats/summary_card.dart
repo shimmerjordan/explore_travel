@@ -11,11 +11,13 @@
 library;
 
 import 'dart:math' as math;
+import 'dart:ui' show PointMode;
 
 import 'package:flutter/material.dart';
 
-import '../../services/stats/footprint_stats.dart' show formatKm;
+import '../../services/map/fog_raster.dart' show TrailWidth;
 import '../../services/stats/summary_card_data.dart';
+import '../common/format.dart';
 import '../common/pixel.dart';
 
 /// 卡片的逻辑尺寸。9:16，抓图时按 1080 宽换算 pixelRatio。
@@ -34,53 +36,56 @@ class SummaryCard extends StatelessWidget {
     const muted = Color(0xFF8FA3AD);
     const brand = Color(0xFF26A69A);
 
-    return SizedBox.fromSize(
-      size: kSummaryCardSize,
-      child: ColoredBox(
-        color: bg,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(28, 32, 28, 24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(data.range.title,
-                  style: PixelText.headline.copyWith(color: ink)),
-              const SizedBox(height: 4),
-              Text('走过的路', style: TextStyle(fontSize: 11, color: muted)),
-              const SizedBox(height: 10),
-              if (data.isEmpty)
-                _Empty(muted: muted)
-              else ...[
-                Text(formatKm(data.totalMeters),
-                    style: PixelText.display.copyWith(color: brand)),
-                const SizedBox(height: 18),
-                _Stats(data: data, ink: ink, muted: muted),
-                const SizedBox(height: 18),
-                // 形状吃掉全部剩余空间。注意下面**不能**再有第二个 flex：
-                // 之前页脚前还留着一个 Spacer，两个 flex 平分剩余，结果形状只
-                // 拿到一半、页脚上方空出一大片（真机第一版就是这个毛病）。
-                Expanded(
-                  child: data.hasShape
-                      ? _Shape(shape: data.shape, color: brand)
-                      : _NoShape(muted: muted),
-                ),
-                const SizedBox(height: 14),
-                _HourStrip(hourly: data.hourly, color: brand, muted: muted),
-                if (data.places.isNotEmpty) ...[
+    // 同理也不跟随系统的字体放大。
+    return MediaQuery.withNoTextScaling(
+      child: SizedBox.fromSize(
+        size: kSummaryCardSize,
+        child: ColoredBox(
+          color: bg,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(28, 32, 28, 24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(data.range.title,
+                    style: PixelText.headline.copyWith(color: ink)),
+                const SizedBox(height: 4),
+                Text('走过的路', style: TextStyle(fontSize: 12, color: muted)),
+                const SizedBox(height: 10),
+                if (data.isEmpty)
+                  _Empty(muted: muted)
+                else ...[
+                  Text(fmtDistance(data.totalMeters),
+                      style: PixelText.display.copyWith(color: brand)),
+                  const SizedBox(height: 18),
+                  _Stats(data: data, ink: ink, muted: muted),
+                  const SizedBox(height: 18),
+                  // 形状吃掉全部剩余空间。注意下面**不能**再有第二个 flex：
+                  // 之前页脚前还留着一个 Spacer，两个 flex 平分剩余，结果形状只
+                  // 拿到一半、页脚上方空出一大片（真机第一版就是这个毛病）。
+                  Expanded(
+                    child: data.hasShape
+                        ? _Shape(shape: data.shape, color: brand)
+                        : _NoShape(muted: muted),
+                  ),
                   const SizedBox(height: 14),
-                  _Places(places: data.places, ink: ink, muted: muted),
+                  _HourStrip(hourly: data.hourly, color: brand, muted: muted),
+                  if (data.places.isNotEmpty) ...[
+                    const SizedBox(height: 14),
+                    _Places(places: data.places, ink: ink, muted: muted),
+                  ],
                 ],
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    const PixelSprite(rows: PixelSprites.map, color: brand, cell: 2),
+                    const SizedBox(width: 8),
+                    Text('Explore Journal',
+                        style: TextStyle(fontSize: 12, color: muted)),
+                  ],
+                ),
               ],
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  const PixelSprite(rows: PixelSprites.map, color: brand, cell: 2),
-                  const SizedBox(width: 8),
-                  Text('Explore Journal',
-                      style: TextStyle(fontSize: 10, color: muted)),
-                ],
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -108,7 +113,7 @@ class _NoShape extends StatelessWidget {
         // FOW 位图导入的历史没有轨迹点。说清楚，别摆一张空画布。
         child: Text('这段时间的迷雾来自导入，没有轨迹可画',
             textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 11, color: muted)),
+            style: TextStyle(fontSize: 12, color: muted)),
       );
 }
 
@@ -128,7 +133,7 @@ class _Stats extends StatelessWidget {
                   style: TextStyle(
                       fontSize: 18, fontWeight: FontWeight.w700, color: ink)),
               const SizedBox(height: 2),
-              Text(label, style: TextStyle(fontSize: 10, color: muted)),
+              Text(label, style: TextStyle(fontSize: 12, color: muted)),
             ],
           ),
         );
@@ -169,39 +174,37 @@ class _ShapePainter extends CustomPainter {
     Offset at(SummaryShapePoint p) =>
         Offset(dx + p.x * side, dy + p.y * side);
 
-    // 年度卡里常常是几座城市各一小团：只画线的话，每团都是几像素的发丝，
-    // 缩成分享图后基本看不见。所以先在每个顶点点一颗小圆，让稀疏的团也有
-    // 视觉重量，再画线把同一段连起来。
-    final dot = Paint()..color = color.withValues(alpha: 0.55);
-    for (final p in shape) {
-      canvas.drawCircle(at(p), 1.1, dot);
-    }
-
-    // 先画一层粗而透明的光晕，再画细实线——同一条几何画两遍，是应用里
-    // 热图与轨迹一直用的"发光"做法，不用 blur（省一次 saveLayer）。
-    for (final pass in [
-      (width: 5.0, alpha: 0.22),
-      (width: 1.6, alpha: 1.0),
-    ]) {
-      final paint = Paint()
-        ..color = color.withValues(alpha: pass.alpha)
-        ..strokeWidth = pass.width
-        ..style = PaintingStyle.stroke
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round;
-      final path = Path();
-      var pen = false;
-      for (final p in shape) {
-        final o = at(p);
-        if (p.connected && pen) {
-          path.lineTo(o.dx, o.dy);
-        } else {
-          path.moveTo(o.dx, o.dy);
-          pen = true;
-        }
+    // 粗细取地图缩到最小时的那一档（[TrailWidth.minRadius]），与世界视图上的轨迹
+    // 一样细。落单的点画成同样粗的圆点：年度卡里几座城市各是一小团，只画线会
+    // 漏掉它们。
+    const r = TrailWidth.minRadius;
+    final path = Path();
+    final lone = <Offset>[];
+    for (var i = 0; i < shape.length; i++) {
+      final o = at(shape[i]);
+      if (shape[i].connected) {
+        path.lineTo(o.dx, o.dy);
+      } else {
+        path.moveTo(o.dx, o.dy);
+        if (i + 1 == shape.length || !shape[i + 1].connected) lone.add(o);
       }
-      canvas.drawPath(path, paint);
     }
+    canvas
+      ..drawPath(
+          path,
+          Paint()
+            ..color = color
+            ..strokeWidth = 2 * r
+            ..style = PaintingStyle.stroke
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round)
+      ..drawPoints(
+          PointMode.points,
+          lone,
+          Paint()
+            ..color = color
+            ..strokeWidth = 2 * r
+            ..strokeCap = StrokeCap.round);
   }
 
   @override
@@ -247,7 +250,7 @@ class _HourStrip extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               for (final h in ['0', '6', '12', '18', '24'])
-                Text(h, style: TextStyle(fontSize: 8, color: muted)),
+                Text(h, style: TextStyle(fontSize: 12, color: muted)),
             ],
           ),
         ],
@@ -261,16 +264,11 @@ class _Places extends StatelessWidget {
   const _Places(
       {required this.places, required this.ink, required this.muted});
 
-  String _dwell(int seconds) {
-    if (seconds >= 3600) return '${(seconds / 3600).toStringAsFixed(1)} 小时';
-    return '${(seconds / 60).round()} 分钟';
-  }
-
   @override
   Widget build(BuildContext context) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('待得最久', style: TextStyle(fontSize: 10, color: muted)),
+          Text('待得最久', style: TextStyle(fontSize: 12, color: muted)),
           const SizedBox(height: 5),
           for (final pl in places)
             Padding(
@@ -281,11 +279,11 @@ class _Places extends StatelessWidget {
                     child: Text(pl.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 11, color: ink)),
+                        style: TextStyle(fontSize: 12, color: ink)),
                   ),
                   const SizedBox(width: 8),
-                  Text(_dwell(pl.dwellSeconds),
-                      style: TextStyle(fontSize: 10, color: muted)),
+                  Text(fmtDuration(Duration(seconds: pl.dwellSeconds)),
+                      style: TextStyle(fontSize: 12, color: muted)),
                 ],
               ),
             ),

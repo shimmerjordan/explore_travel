@@ -6,7 +6,7 @@ library;
 
 import 'dart:math' as math;
 
-import '../../core/geo_math.dart' show haversineMeters;
+import 'package:latlong2/latlong.dart';
 
 /// 卡片覆盖的时间范围。[title] 是给人看的标题（「2026 年」「7 月 9 日的旅程」）。
 class SummaryRange {
@@ -39,7 +39,7 @@ class SummaryShapePoint {
   final double x;
   final double y;
 
-  /// 与上一个点是否连成一段（间隔太久就断开，避免画出跨城直线）。
+  /// 与上一个点是否连成一段（地图上断开的地方这里也断开，避免画出跨城直线）。
   final bool connected;
   const SummaryShapePoint(this.x, this.y, {required this.connected});
 }
@@ -79,74 +79,35 @@ class SummaryCardData {
   /// 这段范围里一个点都没有——卡片该说"这段时间还没有记录"，而不是摆一排 0。
   bool get isEmpty => totalMeters <= 0 && recordedDays == 0 && shape.isEmpty;
 
-  /// 把轨迹点归一化进 0..1 的正方形（等比，留边）。
-  ///
-  /// [gapSeconds] 之外的相邻点断开：跨城的一次移动不该在卡片上连成一条直线，
-  /// 与里程统计里 30 分钟的切段口径一致。
-  static List<SummaryShapePoint> buildShape(
-    List<({double lat, double lng, DateTime time})> points, {
-    int gapSeconds = 1800,
-    int maxPoints = 4000,
-  }) {
-    if (points.length < 2) return const [];
-    final sorted = [...points]..sort((a, b) => a.time.compareTo(b.time));
-    // 抽稀：卡片只有一千多像素宽，几万个点画上去既慢又没有信息增量。
-    final step = (sorted.length / maxPoints).ceil().clamp(1, 1 << 30);
-    final kept = <({double lat, double lng, DateTime time})>[];
-    for (var i = 0; i < sorted.length; i += step) {
-      kept.add(sorted[i]);
-    }
-    if (kept.last != sorted.last) kept.add(sorted.last);
-
-    var minLat = kept.first.lat, maxLat = kept.first.lat;
-    var minLng = kept.first.lng, maxLng = kept.first.lng;
-    for (final p in kept) {
-      if (p.lat < minLat) minLat = p.lat;
-      if (p.lat > maxLat) maxLat = p.lat;
-      if (p.lng < minLng) minLng = p.lng;
-      if (p.lng > maxLng) maxLng = p.lng;
+  /// 把走过的线归一化进 0..1 的正方形（等比，留边）。[runs] 里每条线内部是连着的，
+  /// 线与线之间不连。
+  static List<SummaryShapePoint> buildShape(Iterable<List<LatLng>> runs) {
+    var minLat = 90.0, maxLat = -90.0, minLng = 180.0, maxLng = -180.0;
+    for (final p in runs.expand((r) => r)) {
+      minLat = math.min(minLat, p.latitude);
+      maxLat = math.max(maxLat, p.latitude);
+      minLng = math.min(minLng, p.longitude);
+      maxLng = math.max(maxLng, p.longitude);
     }
     // 经度按纬度收缩，否则高纬度的形状会被横向拉扁。
-    final latSpan = (maxLat - minLat).abs();
-    final lngSpan = (maxLng - minLng).abs();
-    final midLatRad = ((minLat + maxLat) / 2) * math.pi / 180.0;
-    final lngScale = math.cos(midLatRad).abs().clamp(0.05, 1.0);
-    final w = lngSpan * lngScale;
-    final h = latSpan;
-    final span = (w > h ? w : h);
-    if (span <= 0) return const []; // 全程站在原地，没有形状可言
+    final lngScale = math
+        .cos((minLat + maxLat) / 2 * math.pi / 180)
+        .abs()
+        .clamp(0.05, 1.0);
+    final w = (maxLng - minLng) * lngScale;
+    final h = maxLat - minLat;
+    final span = math.max(w, h);
+    if (span <= 0) return const []; // 没有点，或者全程站在原地
 
-    final out = <SummaryShapePoint>[];
-    DateTime? prev;
-    for (final p in kept) {
-      final nx = ((p.lng - minLng) * lngScale - w / 2) / span + 0.5;
-      final ny = 0.5 - ((p.lat - minLat) - h / 2) / span; // 上北
-      final connected = prev != null &&
-          p.time.difference(prev).inSeconds.abs() <= gapSeconds;
-      out.add(SummaryShapePoint(nx, ny, connected: connected));
-      prev = p.time;
-    }
-    return out;
-  }
-
-  /// 相邻点距离之和，用于没有 [FootprintSummary] 可用时（单段旅程）现算里程。
-  static double pathMeters(
-    List<({double lat, double lng, DateTime time})> points, {
-    int gapSeconds = 1800,
-    double maxSpeedMps = 83.3, // 300 km/h
-  }) {
-    if (points.length < 2) return 0;
-    final sorted = [...points]..sort((a, b) => a.time.compareTo(b.time));
-    var sum = 0.0;
-    for (var i = 1; i < sorted.length; i++) {
-      final a = sorted[i - 1], b = sorted[i];
-      final dt = b.time.difference(a.time).inSeconds;
-      if (dt <= 0 || dt > gapSeconds) continue;
-      final d = haversineMeters(a.lat, a.lng, b.lat, b.lng);
-      if (d / dt > maxSpeedMps) continue; // 与足迹统计同一条噪点规则
-      sum += d;
-    }
-    return sum;
+    return [
+      for (final run in runs)
+        for (final (i, p) in run.indexed)
+          SummaryShapePoint(
+            ((p.longitude - minLng) * lngScale - w / 2) / span + 0.5,
+            0.5 - ((p.latitude - minLat) - h / 2) / span, // 上北
+            connected: i > 0,
+          ),
+    ];
   }
 
   /// 把小时直方图归一化到 0..1。

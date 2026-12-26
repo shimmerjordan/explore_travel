@@ -1,67 +1,88 @@
-import 'dart:typed_data';
+import 'dart:convert';
 
-import '../location/point_filter.dart';
+import 'package:drift/drift.dart' show Variable;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../../data/db/database.dart';
+import '../location/point_filter.dart' show PointFlags;
+import '../location/track_link.dart';
+import 'distinct_tracks.dart';
 import 'footprint_stats.dart';
+import 'off_main.dart';
 
-/// Everything the 足迹 stats tab shows, computed from packed point arrays so
-/// it can run in `compute()`. Distances follow [pathDistanceMeters]'s rules
-/// (no bridging across > 30 min gaps, no > 300 km/h jumps).
+/// 每天走了多远、都在几点走。里程按 [legMeters] 的规矩累加，和时间轴上的是同一个数；同一趟
+/// 录了两份的只算一份。
 class FootprintSummary {
-  /// yyyy-mm-dd → metres.
+  const FootprintSummary({required this.dailyMeters, required this.hourly});
+
+  factory FootprintSummary._of(_Ledger ledger) {
+    final daily = <String, double>{};
+    final hourly = List.filled(24, 0);
+    for (final m in ledger.values) {
+      for (final e in m.days.entries) {
+        daily[e.key] = (daily[e.key] ?? 0) + e.value;
+      }
+      for (var h = 0; h < 24; h++) {
+        hourly[h] += m.hours[h];
+      }
+    }
+    return FootprintSummary(dailyMeters: daily, hourly: hourly);
+  }
+
+  /// yyyy-mm-dd → 米。有记录但没挪窝的那天是 0。
   final Map<String, double> dailyMeters;
 
-  /// 24 bins: clean fixes per local hour-of-day.
+  /// 一天里每个钟头一共走了多少秒，见 [movingSeconds]。
   final List<int> hourly;
-  final int pointCount;
-  final DateTime? first;
-  final DateTime? last;
 
-  /// yyyy-mm-dd → countries with at least one fix that day (sorted). Empty
-  /// when the input carried no [CountryBoxTable].
-  final Map<String, List<String>> dayCountries;
+  /// 第一版把误差太大的点也算进了里程，存下的不能再用。
+  static const _key = 'footprint_stats_v2', _oldKey = 'footprint_stats_v1';
 
-  const FootprintSummary({
-    required this.dailyMeters,
-    required this.hourly,
-    required this.pointCount,
-    required this.first,
-    required this.last,
-    this.dayCountries = const {},
-  });
+  /// 上次算好的，一打开先显示它。
+  static Future<FootprintSummary?> saved() async {
+    final ledger = await _savedLedger();
+    return ledger.isEmpty ? null : FootprintSummary._of(ledger);
+  }
 
-  static const empty = FootprintSummary(
-      dailyMeters: {}, hourly: [], pointCount: 0, first: null, last: null);
+  /// 算到眼下为止，并存下来。
+  ///
+  /// 三年的轨迹有上千万个点，读一遍要将近一分钟，所以按月记账：点数和最大的编号都没变的
+  /// 月份直接用上次的，平时打开只重算正在走的这个月。
+  static Future<FootprintSummary> measure(AppDb db) async {
+    final ledger = await offMain(db, _job(await _savedLedger()));
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+        _key, jsonEncode(ledger.map((k, m) => MapEntry(k, _toJson(m)))));
+    await prefs.remove(_oldKey);
+    return FootprintSummary._of(ledger);
+  }
+
+  static Future<_Ledger> _savedLedger() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return (jsonDecode(prefs.getString(_key)!) as Map)
+          .map((k, m) => MapEntry('$k', _fromJson(m as Map)));
+    } catch (_) {
+      return {};
+    }
+  }
 
   double get totalMeters => dailyMeters.values.fold(0.0, (a, b) => a + b);
 
-  /// Country → number of days with a fix there (Dawarich: "≥1 point that day").
-  Map<String, int> get daysPerCountry {
-    final out = <String, int>{};
-    for (final cs in dayCountries.values) {
-      for (final c in cs) {
-        out[c] = (out[c] ?? 0) + 1;
-      }
-    }
-    return out;
-  }
+  double metersInYear(int year) => _metersIn('$year-');
 
-  double metersInYear(int year) {
-    final p = '$year-';
-    var s = 0.0;
-    for (final e in dailyMeters.entries) {
-      if (e.key.startsWith(p)) s += e.value;
-    }
-    return s;
-  }
+  double metersInMonth(int year, int month) =>
+      _metersIn('$year-${month.toString().padLeft(2, '0')}-');
 
-  double metersInMonth(int year, int month) {
-    final p = '$year-${month.toString().padLeft(2, '0')}-';
-    var s = 0.0;
-    for (final e in dailyMeters.entries) {
-      if (e.key.startsWith(p)) s += e.value;
-    }
-    return s;
-  }
+  double _metersIn(String prefix) => dailyMeters.entries
+      .where((e) => e.key.startsWith(prefix))
+      .fold(0.0, (s, e) => s + e.value);
+
+  /// 头一天。
+  DateTime? get firstDay => dailyMeters.isEmpty
+      ? null
+      : DateTime.parse(
+          dailyMeters.keys.reduce((a, b) => a.compareTo(b) < 0 ? a : b));
 
   /// Days with any recorded fix (a day with points but 0 m still counts).
   int get recordedDays => dailyMeters.length;
@@ -70,233 +91,153 @@ class FootprintSummary {
   /// produced a fix yet doesn't break the streak).
   int currentStreak(DateTime now) {
     var d = DateTime(now.year, now.month, now.day);
-    if (!dailyMeters.containsKey(dayKey(d))) {
-      d = d.subtract(const Duration(days: 1));
-      if (!dailyMeters.containsKey(dayKey(d))) return 0;
-    }
+    if (!dailyMeters.containsKey(dayKey(d))) d = _before(d);
     var n = 0;
     while (dailyMeters.containsKey(dayKey(d))) {
       n++;
-      d = d.subtract(const Duration(days: 1));
+      d = _before(d);
     }
     return n;
   }
 
-  int get longestStreak {
-    if (dailyMeters.isEmpty) return 0;
-    final days = dailyMeters.keys.map(DateTime.parse).toList()..sort();
-    var best = 1, run = 1;
-    for (var i = 1; i < days.length; i++) {
-      if (days[i].difference(days[i - 1]).inDays == 1) {
-        run++;
-        if (run > best) best = run;
-      } else {
-        run = 1;
-      }
-    }
-    return best;
-  }
+  static DateTime _before(DateTime d) => DateTime(d.year, d.month, d.day - 1);
+
+  int get longestStreakDays =>
+      longestStreak(dailyMeters.keys.map(DateTime.parse));
 
   /// The day with the most distance.
-  MapEntry<String, double>? get longestDay {
-    MapEntry<String, double>? best;
-    for (final e in dailyMeters.entries) {
-      if (best == null || e.value > best.value) best = e;
-    }
-    return best;
-  }
+  MapEntry<String, double>? get longestDay => dailyMeters.isEmpty
+      ? null
+      : dailyMeters.entries.reduce((a, b) => b.value > a.value ? b : a);
 
   static String dayKey(DateTime d) =>
       '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
-
-  Map<String, Object?> toJson() => {
-        'daily': dailyMeters,
-        'hourly': hourly,
-        'points': pointCount,
-        'first': first?.millisecondsSinceEpoch,
-        'last': last?.millisecondsSinceEpoch,
-        'dayCountries': dayCountries,
-      };
-
-  static FootprintSummary fromJson(Map<String, dynamic> j) => FootprintSummary(
-        dailyMeters: (j['daily'] as Map)
-            .map((k, v) => MapEntry(k.toString(), (v as num).toDouble())),
-        hourly: (j['hourly'] as List).map((e) => (e as num).toInt()).toList(),
-        pointCount: (j['points'] as num?)?.toInt() ?? 0,
-        first: j['first'] == null
-            ? null
-            : DateTime.fromMillisecondsSinceEpoch((j['first'] as num).toInt()),
-        last: j['last'] == null
-            ? null
-            : DateTime.fromMillisecondsSinceEpoch((j['last'] as num).toInt()),
-        // Snapshots written before this field existed simply have none.
-        dayCountries: (j['dayCountries'] as Map?)?.map((k, v) => MapEntry(
-                k.toString(), (v as List).map((e) => e.toString()).toList())) ??
-            const {},
-      );
 }
 
-/// Coarse lat/lng → country table in a form `compute()` can carry: parallel
-/// arrays, nothing but strings and doubles.
-///
-/// 与 `CountryLookup` 读的是同一份 assets/boundaries/countries.json，判定规则
-/// 也相同（取面积最小的包含框；都不含则「未知」→ 这里返回 null）。不直接把
-/// CountryLookup 递进 isolate，是因为它的框表是私有字段、又挂着 Flutter 资源
-/// 加载；统计这边只要「坐标 → 国家名」一件事，平行数组既能原样进 compute() 的
-/// 入参，也让这份逻辑保持纯 Dart、测试可以喂一张假表。
-class CountryBoxTable {
-  final List<String> names;
-
-  /// n × 4: minLat, minLng, maxLat, maxLng — the order `bbox` uses in the asset.
-  final Float64List bounds;
-  const CountryBoxTable(this.names, this.bounds);
-
-  static final empty = CountryBoxTable(const [], Float64List(0));
-
-  /// Parse the asset document: `{"countries": {"<name>": {"bbox": [4 nums]}}}`.
-  /// Entries with a short bbox are skipped, exactly as `CountryLookup` does.
-  factory CountryBoxTable.fromCountriesJson(Map<String, dynamic> j) {
-    final countries = (j['countries'] as Map?)?.cast<String, dynamic>() ??
-        const <String, dynamic>{};
-    final names = <String>[];
-    final bounds = <double>[];
-    for (final e in countries.entries) {
-      final bbox = ((e.value as Map)['bbox'] as List?)?.cast<num>();
-      if (bbox == null || bbox.length < 4) continue;
-      names.add(e.key);
-      bounds.addAll([
-        bbox[0].toDouble(),
-        bbox[1].toDouble(),
-        bbox[2].toDouble(),
-        bbox[3].toDouble(),
-      ]);
-    }
-    return CountryBoxTable(names, Float64List.fromList(bounds));
+/// 最多连着几天都有记录。
+int longestStreak(Iterable<DateTime> days) {
+  // 换成从某天起的第几天再比：夏令时那天只有 23 小时，按时长算会断开。
+  final sorted = [
+    for (final d in days)
+      DateTime.utc(d.year, d.month, d.day).millisecondsSinceEpoch ~/ 86400000
+  ]..sort();
+  var best = 0, run = 0;
+  for (var i = 0; i < sorted.length; i++) {
+    run = i > 0 && sorted[i] == sorted[i - 1] + 1 ? run + 1 : 1;
+    if (run > best) best = run;
   }
+  return best;
+}
 
-  int get length => names.length;
+/// 一个月的账。[count]、[lastId] 用来看这个月的点有没有变过。
+typedef _Month = ({
+  int count,
+  int lastId,
+  Map<String, double> days,
+  List<int> hours,
+});
+typedef _Ledger = Map<String, _Month>;
 
-  /// Smallest-area box containing the point; null when none does.
-  String? countryAt(double lat, double lng) {
-    var best = -1;
-    var bestArea = double.infinity;
-    for (var i = 0; i < names.length; i++) {
-      final o = i << 2;
-      if (lat < bounds[o] || lat > bounds[o + 2]) continue;
-      if (lng < bounds[o + 1] || lng > bounds[o + 3]) continue;
-      final area = (bounds[o + 2] - bounds[o]) * (bounds[o + 3] - bounds[o + 1]);
-      if (area < bestArea) {
-        bestArea = area;
-        best = i;
+Map<String, Object> _toJson(_Month m) =>
+    {'n': m.count, 'id': m.lastId, 'days': m.days, 'hours': m.hours};
+
+_Month _fromJson(Map m) => (
+      count: m['n'] as int,
+      lastId: m['id'] as int,
+      days: (m['days'] as Map)
+          .map((k, v) => MapEntry('$k', (v as num).toDouble())),
+      hours: (m['hours'] as List).cast<int>(),
+    );
+
+Future<_Ledger> Function(AppDb) _job(_Ledger old) => (db) async {
+      final out = <String, _Month>{};
+      var from = -1 << 40;
+      while (true) {
+        final first = (await db.customSelect(
+                'SELECT MIN(time) AS t FROM track_points WHERE time >= ?',
+                variables: [Variable(from)]).getSingle())
+            .data['t'] as int?;
+        if (first == null) return out;
+        final d = _date(first);
+        final month = DateTime(d.year, d.month);
+        final next = DateTime(d.year, d.month + 1);
+        final now = (await db.customSelect(
+                'SELECT COUNT(*) AS n, MAX(id) AS id FROM track_points '
+                'WHERE time >= ? AND time < ?',
+                variables: [
+                  Variable(_sec(month)),
+                  Variable(_sec(next))
+                ]).getSingle())
+            .data;
+        final count = now['n'] as int, lastId = now['id'] as int;
+        final key = '${month.year}-${month.month}';
+        final was = old[key];
+        if (was != null && was.count == count && was.lastId == lastId) {
+          out[key] = was;
+        } else {
+          final hours = List.filled(24, 0);
+          out[key] = (
+            count: count,
+            lastId: lastId,
+            days: await _days(db, month, next, hours),
+            hours: hours,
+          );
+        }
+        from = _sec(next);
       }
-    }
-    return best < 0 ? null : names[best];
-  }
-}
+    };
 
-/// Packed input: parallel arrays sorted by (layer, time) — what
-/// `AppDb.cleanPoints` returns, flattened.
-class FootprintInput {
-  final Float64List lat, lng;
-  final Int64List timeMs;
-  final Int32List layer;
-
-  /// Local-time offset (ms) to bucket UTC instants into calendar days. Passed
-  /// in because isolates don't know the main isolate's timezone reliably.
-  final int tzOffsetMs;
-
-  /// Optional: enables the days-per-country pass.
-  final CountryBoxTable? countries;
-  const FootprintInput(this.lat, this.lng, this.timeMs, this.layer, this.tzOffsetMs,
-      {this.countries});
-
-  Map<String, Object> toMap() => {
-        'lat': lat,
-        'lng': lng,
-        'timeMs': timeMs,
-        'layer': layer,
-        'tz': tzOffsetMs,
-        if (countries != null) 'countryNames': countries!.names,
-        if (countries != null) 'countryBounds': countries!.bounds,
-      };
-  static FootprintInput fromMap(Map<String, Object> m) => FootprintInput(
-        m['lat'] as Float64List,
-        m['lng'] as Float64List,
-        m['timeMs'] as Int64List,
-        m['layer'] as Int32List,
-        m['tz'] as int,
-        countries: m['countryNames'] == null
-            ? null
-            : CountryBoxTable((m['countryNames'] as List).cast<String>(),
-                m['countryBounds'] as Float64List),
-      );
-}
-
-Map<String, Object?> computeFootprintFromMap(Map<String, Object> m) =>
-    computeFootprint(FootprintInput.fromMap(m)).toJson();
-
-FootprintSummary computeFootprint(FootprintInput input) {
-  final n = input.lat.length;
-  if (n == 0) return FootprintSummary.empty;
-  final daily = <String, double>{};
-  final hourly = List<int>.filled(24, 0);
-  int? minT, maxT;
-  String keyOf(int tMs) {
-    final local = DateTime.fromMillisecondsSinceEpoch(tMs + input.tzOffsetMs, isUtc: true);
-    return FootprintSummary.dayKey(local);
-  }
-
-  // Days per country: ONE bbox lookup per (day, 2-hour slot, layer) — a day
-  // counts for a country if any sample lands in it (Dawarich: "≥1 point that
-  // day"); >500 km/h fixes are already gone. 每个时段只查一次，是因为 bbox 查询
-  // 要扫整张表，几十万个点逐个查太贵；点已按（图层, 时间）排好序，所以同一
-  // 时段的点一定连续，记住上一个时段即可去重。时段号 = 本地毫秒 ~/ 2h，与
-  // 「本地日期 + 小时 ~/ 2」一一对应（UTC 日界正好落在 86400000 的整数倍上）。
-  final countries = input.countries;
-  final lookupCountries = countries != null && countries.length > 0;
-  final dayCountries = <String, Set<String>>{};
-  var lastSlot = -1, lastSlotLayer = 0;
-
-  for (var i = 0; i < n; i++) {
-    final t = input.timeMs[i];
-    if (minT == null || t < minT) minT = t;
-    if (maxT == null || t > maxT) maxT = t;
-    final shifted = t + input.tzOffsetMs;
-    final local = DateTime.fromMillisecondsSinceEpoch(shifted, isUtc: true);
-    hourly[local.hour]++;
-    daily.putIfAbsent(FootprintSummary.dayKey(local), () => 0.0);
-    if (lookupCountries) {
-      final slot = shifted ~/ 7200000;
-      if (slot != lastSlot || input.layer[i] != lastSlotLayer) {
-        lastSlot = slot;
-        lastSlotLayer = input.layer[i];
-        final c = countries.countryAt(input.lat[i], input.lng[i]);
-        if (c != null) {
-          (dayCountries[FootprintSummary.dayKey(local)] ??= {}).add(c);
+/// 从 [month] 到 [next] 每天走了多远，顺便把几点在走记进 [hours]。
+Future<Map<String, double>> _days(
+    AppDb db, DateTime month, DateTime next, List<int> hours) async {
+  final out = <String, double>{};
+  for (var day = month; day.isBefore(next);) {
+    final tomorrow = DateTime(day.year, day.month, day.day + 1);
+    final from = _sec(day);
+    // 多往前看一段，半夜那一步才接得上；它算在走到的那天。
+    final rows = await db.customSelect(
+        'SELECT layer_id, time, lat, lng, accuracy, flags FROM track_points '
+        'WHERE time >= ? AND time < ? AND flags & ${PointFlags.anomaly} = 0 '
+        'ORDER BY time, id',
+        variables: [
+          Variable(from - kMaxGapMs ~/ 1000),
+          Variable(_sec(tomorrow))
+        ]).get();
+    if (rows.isNotEmpty && rows.last.data['time'] as int >= from) {
+      var meters = 0.0;
+      final drawn = [
+        for (final r in rows)
+          if (TrackLink.drawable(
+              flags: 0, accuracy: r.data['accuracy'] as double?))
+            (layer: r.data['layer_id'] as int, fix: _fixOf(r.data))
+      ];
+      for (final track
+          in distinctTracks(drawn, (p) => p.fix, layer: (p) => p.layer)) {
+        TrackFix? a;
+        for (final (:fix, layer: _) in track) {
+          final sec = fix.tMs ~/ 1000;
+          if (a != null && sec >= from) {
+            meters +=
+                legMeters(a.lat, a.lng, fix.lat, fix.lng, fix.tMs - a.tMs);
+            hours[_date(sec).hour] += movingSeconds(a, fix);
+          }
+          a = fix;
         }
       }
+      out[FootprintSummary.dayKey(day)] = meters;
     }
-    if (i == 0 || input.layer[i] != input.layer[i - 1]) continue;
-    final dt = t - input.timeMs[i - 1];
-    if (dt <= 0 || dt > kMaxGapMs) continue;
-    final d = PointFilter.haversineMeters(
-        input.lat[i - 1], input.lng[i - 1], input.lat[i], input.lng[i]);
-    final kmh = d / 1000 / (dt / 3600000);
-    if (kmh > kMaxSpeedKmh) continue;
-    // Attribute the segment to the day of its END fix (a midnight walk lands
-    // on the day you arrived — Dawarich partitions by the later row too).
-    final k = keyOf(t);
-    daily[k] = (daily[k] ?? 0) + d;
+    day = tomorrow;
   }
-  return FootprintSummary(
-    dailyMeters: daily,
-    hourly: hourly,
-    pointCount: n,
-    first: DateTime.fromMillisecondsSinceEpoch(minT!),
-    last: DateTime.fromMillisecondsSinceEpoch(maxT!),
-    // Sorted so the persisted snapshot is deterministic.
-    dayCountries: {
-      for (final e in dayCountries.entries) e.key: (e.value.toList()..sort()),
-    },
-  );
+  return out;
 }
+
+TrackFix _fixOf(Map<String, Object?> row) => (
+      lat: row['lat'] as double,
+      lng: row['lng'] as double,
+      tMs: (row['time'] as int) * 1000,
+      flags: row['flags'] as int,
+      accuracy: null,
+    );
+
+DateTime _date(int sec) => DateTime.fromMillisecondsSinceEpoch(sec * 1000);
+int _sec(DateTime t) => t.millisecondsSinceEpoch ~/ 1000;

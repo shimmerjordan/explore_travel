@@ -32,7 +32,7 @@ import 'app/startup_maintenance.dart'
     show runStartupDbMaintenance, thinLegacyFog;
 import 'app/providers.dart'
     show groupLifecycleProvider, dbProvider, fogRefreshProvider,
-        runInitialVisitDetection, visitEngineProvider, visitsRefreshProvider,
+        visitEngineProvider,
         settingsProvider;
 import 'services/vault/auth_controller.dart';
 import 'ui/auth/login_screen.dart';
@@ -162,9 +162,7 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
       // widget tests do — leaves nothing pending.
       if (!kIsWeb) {
         _visitKick = Timer(const Duration(seconds: 8), () {
-          if (!mounted) return;
-          runInitialVisitDetection(ref.read(visitEngineProvider))
-              .then((_) => ref.read(visitsRefreshProvider.notifier).state++);
+          if (mounted) ref.read(visitEngineProvider).start();
         });
       }
     });

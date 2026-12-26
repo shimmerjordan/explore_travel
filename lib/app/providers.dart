@@ -2,9 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:crypto/crypto.dart' as crypto_hash;
 import 'package:drift/drift.dart' show Value;
-import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:flutter/widgets.dart'
     show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:uuid/uuid.dart';
@@ -169,14 +169,11 @@ final musicServiceProvider = Provider((ref) {
 final learnedRegionsProvider =
     Provider<LearnedRegionsStore>((_) => LearnedRegionsStore());
 
-/// Stay detection → visits/places. Long-lived; geocodes new places through
-/// the shared [GeocodingService] (network only if the user allowed prewarm
-/// geocoding — detection must never spend the data plan on its own).
+/// 从轨迹认到访。每个新地点只查一次名字。
 final visitEngineProvider = Provider<VisitEngine>((ref) {
   final engine = VisitEngine(
     ref.read(dbProvider),
-    geocoder: (lat, lng) => ref.read(geocodingServiceProvider).resolve(lat, lng,
-        allowNetwork: ref.read(settingsProvider).geocodingPrewarm),
+    lookup: (lat, lng) => ref.read(geocodingServiceProvider).lookup(lat, lng),
   );
   final sub = engine.changes
       .listen((_) => ref.read(visitsRefreshProvider.notifier).state++);
@@ -191,24 +188,8 @@ final visitEngineProvider = Provider<VisitEngine>((ref) {
 /// timeline and stats pages refresh.
 final visitsRefreshProvider = StateProvider<int>((ref) => 0);
 
-/// One-shot: the first launch after the visits feature lands walks the whole
-/// history (month by month, off the UI isolate). Subsequent launches do
-/// nothing — recording stops and imports keep the table current.
-Future<void> runInitialVisitDetection(VisitEngine engine) async {
-  const key = 'visits_initial_v1';
-  try {
-    final prefs = await SharedPreferences.getInstance();
-    if (prefs.getBool(key) == true) return;
-    final n = await engine.detectAll();
-    await prefs.setBool(key, true);
-    debugPrint('[VISITS] initial full-history detection: $n visits');
-  } catch (e) {
-    debugPrint('[VISITS] initial detection failed: $e');
-  }
-}
-
-/// Where the map should fly next (a visit, a place). Consumed once by the
-/// map screen, like [fogImportFocusProvider] but with a caller-chosen zoom.
+/// 地图接下来要去哪儿：时间轴点了某次到访，或者刚导入的足迹（多半离现在的位置很远，不带
+/// 过去就像没导入）。地图页去过一次就清掉。
 final mapFocusProvider =
     StateProvider<({double lat, double lng, double zoom})?>((ref) => null);
 

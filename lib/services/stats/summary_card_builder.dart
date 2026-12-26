@@ -6,66 +6,69 @@
 library;
 
 import '../../data/db/database.dart';
+import '../playback/replay_model.dart';
 import 'footprint_summary.dart';
 import 'summary_card_data.dart';
 
-typedef SummaryPoint = ({double lat, double lng, DateTime time});
-
 abstract final class SummaryCardBuilder {
-  /// 年度卡：里程、天数、连续天数、国家都来自已经算好的 [FootprintSummary]
-  /// （与足迹页显示的是同一份数字，不重算，避免两处对不上）。
+  /// 年度卡：里程、天数、连续天数都来自已经算好的 [FootprintSummary]（与足迹页显示的
+  /// 是同一份数字，不重算，避免两处对不上）；作息和形状从那一年的记录 [path] 里取。
+  /// [countryDays] 是国家 → 在那儿的哪几天。
   static SummaryCardData year({
     required int year,
     required FootprintSummary summary,
-    required List<SummaryPoint> pointsInYear,
+    required Map<String, Set<String>> countryDays,
+    required Replay path,
     required List<SummaryPlace> places,
   }) {
-    final range = SummaryRange.year(year);
     final prefix = '$year-';
-    final days = summary.dailyMeters.keys.where((k) => k.startsWith(prefix));
-    final countries = <String>{
-      for (final e in summary.dayCountries.entries)
-        if (e.key.startsWith(prefix)) ...e.value,
-    }.toList()
-      ..sort();
-    return SummaryCardData(
-      range: range,
-      totalMeters: summary.metersInYear(year),
-      recordedDays: days.length,
-      longestStreakDays: _longestStreak(days.toList()),
-      countries: countries,
-      hourly: SummaryCardData.normalizeHourly(summary.hourly),
-      places: places,
-      shape: SummaryCardData.buildShape(pointsInYear),
-    );
+    final days = [
+      for (final k in summary.dailyMeters.keys)
+        if (k.startsWith(prefix)) DateTime.parse(k)
+    ];
+    return _card(SummaryRange.year(year), path,
+        meters: summary.metersInYear(year),
+        days: days,
+        countries: [
+          for (final MapEntry(key: country, value: days) in countryDays.entries)
+            if (days.any((d) => d.startsWith(prefix))) country
+        ],
+        places: places);
   }
 
-  /// 旅程卡：一段记录（或合并记录）。这里没有现成的 [FootprintSummary]，
-  /// 里程与作息就地从点算，规则与足迹统计一致（见 [SummaryCardData.pathMeters]）。
+  /// 旅程卡：一次记录，或者合起来的几次。
   static SummaryCardData trip({
     required String title,
     required DateTime from,
     required DateTime to,
-    required List<SummaryPoint> points,
+    required Replay path,
     required List<SummaryPlace> places,
-  }) {
-    final hourly = List<int>.filled(24, 0);
-    final days = <String>{};
-    for (final p in points) {
-      hourly[p.time.hour]++;
-      days.add(_dayKey(p.time));
-    }
-    return SummaryCardData(
-      range: SummaryRange(from: from, to: to, title: title),
-      totalMeters: SummaryCardData.pathMeters(points),
-      recordedDays: days.length,
-      longestStreakDays: _longestStreak(days.toList()),
-      countries: const [], // 单段旅程不做国家归属：一次出行通常就一个国家
-      hourly: SummaryCardData.normalizeHourly(hourly),
-      places: places,
-      shape: SummaryCardData.buildShape(points),
-    );
-  }
+  }) =>
+      _card(SummaryRange(from: from, to: to, title: title), path,
+          meters: path.meters,
+          days: path.days,
+          countries: const [], // 单段旅程不做国家归属：一次出行通常就一个国家
+          places: places);
+
+  static SummaryCardData _card(
+    SummaryRange range,
+    Replay path, {
+    required double meters,
+    required Iterable<DateTime> days,
+    required List<String> countries,
+    required List<SummaryPlace> places,
+  }) =>
+      SummaryCardData(
+        range: range,
+        totalMeters: meters,
+        recordedDays: days.length,
+        longestStreakDays: longestStreak(days),
+        countries: countries,
+        hourly: SummaryCardData.normalizeHourly(path.hourly),
+        places: places,
+        shape: SummaryCardData.buildShape(
+            path.own.expand((t) => t.runs).map((r) => r.points)),
+      );
 
   /// 由 visits + places 折出「待得最久」的前 [limit] 处。
   /// 只算已确认或自动识别的到访（status 2 = 用户否掉的，排除）。
@@ -102,27 +105,5 @@ abstract final class SummaryCardBuilder {
   static bool isNamedPlace(String name) {
     final n = name.trim();
     return n.isNotEmpty && !n.endsWith('未命名地点');
-  }
-
-  static String _dayKey(DateTime t) =>
-      '${t.year}-${t.month.toString().padLeft(2, '0')}-'
-      '${t.day.toString().padLeft(2, '0')}';
-
-  /// 最长连续有记录的天数。与 [FootprintSummary.longestStreak] 同一算法，
-  /// 只是作用在筛过的日期子集上。
-  static int _longestStreak(List<String> dayKeys) {
-    if (dayKeys.isEmpty) return 0;
-    final days = dayKeys.map(DateTime.parse).toList()..sort();
-    var best = 1, run = 1;
-    for (var i = 1; i < days.length; i++) {
-      final gap = days[i].difference(days[i - 1]).inDays;
-      if (gap == 1) {
-        run++;
-        if (run > best) best = run;
-      } else if (gap > 1) {
-        run = 1;
-      }
-    }
-    return best;
   }
 }

@@ -19,7 +19,7 @@ import '../location/point_filter.dart';
 ///     runs with ≥ [minPoints] fixes and ≥ [minDurationS]; centre = mean
 ///     weighted by 1/accuracy, radius = max distance (floor [minRadiusM]).
 ///
-/// Pure functions, no IO — run them in `compute()` for a whole month.
+/// Pure functions, no IO — `VisitBuilder` runs them off the UI isolate.
 class StayPoint {
   final double lat;
   final double lng;
@@ -219,45 +219,3 @@ List<Stay> detectStays(List<StayPoint> points,
   final bridged = _bridgeGaps(runs, params);
   return _assemble(bridged, params);
 }
-
-/// `compute()` entry: flat arrays in, flat stays out (8 doubles per stay:
-/// startMs, endMs, lat, lng, radius, count, bridgedS, medianAcc).
-List<double> detectStaysPacked(Map<String, Object> m) {
-  final lat = m['lat'] as List<double>;
-  final lng = m['lng'] as List<double>;
-  final t = m['tMs'] as List<int>;
-  final acc = m['acc'] as List<double>; // NaN = unknown
-  final pts = <StayPoint>[
-    for (var i = 0; i < lat.length; i++)
-      StayPoint(lat[i], lng[i], t[i], accuracy: acc[i].isNaN ? null : acc[i]),
-  ];
-  final stays = detectStays(pts);
-  final out = <double>[];
-  for (final s in stays) {
-    out.addAll([
-      s.startMs.toDouble(),
-      s.endMs.toDouble(),
-      s.lat,
-      s.lng,
-      s.radiusM,
-      s.count.toDouble(),
-      s.bridgedS.toDouble(),
-      s.medianAccM,
-    ]);
-  }
-  return out;
-}
-
-List<Stay> unpackStays(List<double> packed) => [
-      for (var i = 0; i + 7 < packed.length; i += 8)
-        Stay(
-          startMs: packed[i].toInt(),
-          endMs: packed[i + 1].toInt(),
-          lat: packed[i + 2],
-          lng: packed[i + 3],
-          radiusM: packed[i + 4],
-          count: packed[i + 5].toInt(),
-          bridgedS: packed[i + 6].toInt(),
-          medianAccM: packed[i + 7],
-        ),
-    ];

@@ -1,6 +1,12 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'heat_source.dart';
+import 'heat_tile_provider.dart' show heatFogBlockPx, kHeatFogBaselineMaxZoom;
+
+/// Web-Mercator 世界坐标（0..1）里的一块矩形。
+typedef WorldRect = ({double x0, double y0, double x1, double y1});
+
 /// Screen-space density field behind the 3D "heat ridge" view.
 ///
 /// The 2D tiles accumulate coverage in 8-bit additive alpha, which saturates
@@ -15,10 +21,11 @@ class HeatFieldInput {
   /// n × 4 screen-px line segments (x0,y0,x1,y1).
   final Float32List lines;
 
-  /// m × 2 isolated fixes.
+  /// m × 2 isolated fixes + how many passes each stands for.
   final Float32List dots;
+  final Float32List? dotPasses;
 
-  /// k × 2 fog-block centres + k weights (popcount fraction) + block side px.
+  /// k × 2 fog-block centres + k weights (0..1) + block side px.
   final Float32List fogPts;
   final Float32List fogW;
   final double fogBlockPx;
@@ -26,10 +33,47 @@ class HeatFieldInput {
   const HeatFieldInput({
     required this.lines,
     required this.dots,
+    this.dotPasses,
     required this.fogPts,
     required this.fogW,
     required this.fogBlockPx,
   });
+
+  /// 把 [box] 里的路搬到以它左上角为原点的像素坐标，像素大小按 [zoom] 级算。
+  factory HeatFieldInput.of(HeatIndex full, WorldRect box, double zoom) {
+    final index = full.at(zoom);
+    final scale = 256 * math.pow(2.0, zoom);
+    final lines = Float32Buf(), dots = Float32Buf(), passes = Float32Buf();
+    final fogPts = Float32Buf(), fogW = Float32Buf();
+    final segs = index.segs;
+    index.forEachIn(box.x0, box.y0, box.x1, box.y1, (i) {
+      final o = i << 2;
+      final ax = (segs[o] - box.x0) * scale, ay = (segs[o + 1] - box.y0) * scale;
+      if (index.kinds[i] == 1) {
+        if (zoom.floor() > kHeatFogBaselineMaxZoom) return;
+        fogPts.add2(ax, ay);
+        fogW.add(index.weights[i]);
+        return;
+      }
+      final bx = (segs[o + 2] - box.x0) * scale;
+      final by = (segs[o + 3] - box.y0) * scale;
+      if ((ax - bx).abs() < 0.5 && (ay - by).abs() < 0.5) {
+        dots.add2(ax, ay);
+        passes.add(index.weights[i]);
+      } else {
+        lines.add4(ax, ay, bx, by);
+      }
+    });
+    return HeatFieldInput(
+      lines: lines.view(),
+      dots: dots.view(),
+      dotPasses: passes.view(),
+      fogPts: fogPts.view(),
+      fogW: fogW.view(),
+      fogBlockPx:
+          heatFogBlockPx(zoom.floor()) * math.pow(2.0, zoom - zoom.floor()),
+    );
+  }
 
   bool get isEmpty => lines.isEmpty && dots.isEmpty && fogPts.isEmpty;
 }
@@ -189,7 +233,7 @@ HeatField buildHeatField({
   }
   final dots = input.dots;
   for (var i = 0; i + 1 < dots.length; i += 2) {
-    stamp(kernel, dots[i], dots[i + 1], 0.5);
+    stamp(kernel, dots[i], dots[i + 1], 0.5 * (input.dotPasses?[i >> 1] ?? 1));
   }
   // Fog baseline: faint, so imported-fog-only areas read as "been here" but
   // never compete with a real walked line.

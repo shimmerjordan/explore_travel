@@ -120,20 +120,4 @@ void main() {
     expect(s.lat, closeTo(30.0000, 0.0001));
     expect(s.medianAccM, 5);
   });
-
-  test('packed round trip preserves stays', () {
-    final pts = dwell(home, 0, 60);
-    final direct = detectStays(pts);
-    final packed = detectStaysPacked({
-      'lat': [for (final p in pts) p.lat],
-      'lng': [for (final p in pts) p.lng],
-      'tMs': [for (final p in pts) p.tMs],
-      'acc': [for (final p in pts) p.accuracy ?? double.nan],
-    });
-    final back = unpackStays(packed);
-    expect(back.length, direct.length);
-    expect(back.first.startMs, direct.first.startMs);
-    expect(back.first.count, direct.first.count);
-    expect(back.first.lat, closeTo(direct.first.lat, 1e-9));
-  });
 }

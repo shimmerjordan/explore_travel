@@ -1,28 +1,47 @@
 import '../../data/db/database.dart';
 import '../location/point_filter.dart';
+import '../location/track_link.dart';
+import 'distinct_tracks.dart';
 
-/// Distance rules shared by the timeline legs and the stats page — the
-/// Dawarich `Stats::DailyDistanceQuery` conventions:
-///  * consecutive fixes more than [kMaxGapMs] apart are NOT joined (a stopped
-///    recording that resumes the next morning is not a 30 km straight line);
-///  * an implied speed over [kMaxSpeedKmh] is a GPS jump, not travel.
+/// 隔得比这还久的两个点之间不算里程：停录后第二天早上在别处接着录，中间那条直线
+/// 不是走出来的。
 const int kMaxGapMs = 30 * 60 * 1000;
-const double kMaxSpeedKmh = 300;
 
-/// Sum of segment lengths in [pts] (ONE layer, time-ascending), in metres.
-double pathDistanceMeters(List<TrackPoint> pts) {
-  var total = 0.0;
-  for (var i = 1; i < pts.length; i++) {
-    final a = pts[i - 1], b = pts[i];
-    if (a.layerId != b.layerId) continue;
-    final dtMs = b.time.millisecondsSinceEpoch - a.time.millisecondsSinceEpoch;
-    if (dtMs <= 0 || dtMs > kMaxGapMs) continue;
-    final d = PointFilter.haversineMeters(a.lat, a.lng, b.lat, b.lng);
-    final kmh = d / 1000 / (dtMs / 3600000);
-    if (kmh > kMaxSpeedKmh) continue;
-    total += d;
-  }
-  return total;
+/// 相邻两个定位点之间算走了多少米，隔了 [ms] 毫秒。时间轴、足迹统计、回放都用它。
+///
+/// 快到飞机都追不上的是定位跳了，不算；上限和画线用的是同一个，免得高铁上线画出来
+/// 了、里程却是零。
+double legMeters(double lat1, double lng1, double lat2, double lng2, int ms) {
+  if (ms <= 0 || ms > kMaxGapMs) return 0;
+  final d = PointFilter.haversineMeters(lat1, lng1, lat2, lng2);
+  return d / (ms / 1000) > PointFilter.maxSpeedMps ? 0 : d;
+}
+
+/// 从 [a] 到 [b] 的这段时间里有多少秒在走。停着不动也会隔一阵记一个点，那种不算；慢悠悠
+/// 逛街一秒也有半米，三十厘米以下当成停着、定位在飘。
+int movingSeconds(TrackFix a, TrackFix b) {
+  final ms = b.tMs - a.tMs;
+  final meters = legMeters(a.lat, a.lng, b.lat, b.lng, ms);
+  return meters > 0 && meters >= 0.3 * ms / 1000 ? ms ~/ 1000 : 0;
+}
+
+/// 沿着 [points] 走了多少米，同一趟录了两份的只算一份。每个图层里的点按时间排好。
+///
+/// 地图上不画的点不算：室内靠基站定位，一晚上能来回跳出几十公里。
+double pathDistanceMeters(Iterable<TrackPoint> points) {
+  TrackFix fix(TrackPoint p) => (
+        lat: p.lat,
+        lng: p.lng,
+        tMs: p.time.millisecondsSinceEpoch,
+        flags: p.flags,
+        accuracy: p.accuracy,
+      );
+  final drawn = [
+    for (final p in points)
+      if (TrackLink.drawable(flags: p.flags, accuracy: p.accuracy)) p
+  ];
+  return distinctTracks(drawn, fix, layer: (p) => p.layerId)
+      .fold(0.0, (sum, track) => sum + metersAlong(track.map(fix)));
 }
 
 /// Coarse travel mode from average speed (km/h). Display only — this is the
@@ -32,17 +51,4 @@ String travelModeLabel(double kmh) {
   if (kmh < 25) return '骑行';
   if (kmh < 150) return '驾车';
   return '火车 / 飞行';
-}
-
-String formatKm(double meters) => meters >= 10000
-    ? '${(meters / 1000).toStringAsFixed(0)} km'
-    : meters >= 1000
-        ? '${(meters / 1000).toStringAsFixed(1)} km'
-        : '${meters.round()} m';
-
-String formatDuration(Duration d) {
-  if (d.inMinutes < 1) return '${d.inSeconds} 秒';
-  if (d.inHours < 1) return '${d.inMinutes} 分';
-  final h = d.inHours, m = d.inMinutes % 60;
-  return m == 0 ? '$h 小时' : '$h 小时 $m 分';
 }

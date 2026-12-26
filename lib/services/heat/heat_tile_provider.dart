@@ -5,10 +5,8 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
-import '../../data/db/database.dart';
-import '../../models/models.dart';
-import '../fog/fog_engine.dart';
-import '../geo/coord_converter.dart';
+import '../../core/prefs.dart';
+import '../map/fog_raster.dart' show TrailWidth;
 import 'heat_palette.dart';
 import 'heat_source.dart';
 
@@ -18,16 +16,15 @@ import 'heat_source.dart';
 // white peak — the Strava / 人生点点 look. The accumulated coverage is then
 // pushed through the palette LUT.
 //
-// 只有 3D 热图（heat_tilt_screen / tile3d_engine）在用：它直接调 loadHeatSnapshot
-// 拿快照、按需 bakeHeatTile。曾经的 2D flutter_map 图层已删除。
+// 只有 3D 热图（heat_tilt_screen / tile3d_engine）在用。
 
-/// Core stroke width in *tile pixels* at zoom [z] for a tile of [dim] px.
-/// 3 px at z14 (one fog cell), doubling per zoom, clamped so a street is at
-/// least a hairline at country scale and doesn't become a blob up close.
-double heatStrokePx(int z, double widthMul, {int dim = 256}) {
-  final base = 3.0 * math.pow(2.0, z - 14).toDouble();
-  return base.clamp(1.0, 14.0) * widthMul * (dim / 256.0);
-}
+/// 亮芯在 [zoom] 级、边长 [dim] 的瓦片上画多宽（瓦片像素）。外圈光晕是它的两倍，
+/// 正好等于这条路在迷雾里的宽度（[TrailWidth]），两张图上同一条路一样粗。
+///
+/// 亮芯只占一半：叠加是按定位点一段段加上去的，芯子越宽、相邻两段重叠越多，走过
+/// 一次的路就会和走过几十次的一样白。
+double heatStrokePx(double zoom, double widthMul, {int dim = 256}) =>
+    TrailWidth.radiusAt(zoom) * widthMul * (dim / 256.0);
 
 /// Highest zoom at which fog blocks are drawn as heat baseline (block = 64 px
 /// there; one level further they are 128 px slabs).
@@ -56,8 +53,8 @@ Future<ui.Image> bakeHeatTile(
 Future<ui.Image?> _bakeHeatTile(
     HeatSnapshot snap, int tx, int ty, int z, int dim) async {
   final scale = (1 << z).toDouble();
-  final core = heatStrokePx(z, snap.width, dim: dim);
-  final wide = core * 3;
+  final core = heatStrokePx(z.toDouble(), snap.width, dim: dim);
+  final wide = core * 2;
   final blockPx = heatFogBlockPx(z, dim: dim);
   final marginPx = math.max(wide, blockPx) / 2 + 1;
   final tileWorld = 1.0 / scale;
@@ -65,32 +62,41 @@ Future<ui.Image?> _bakeHeatTile(
   final wx0 = tx / scale - mWorld, wx1 = (tx + 1) / scale + mWorld;
   final wy0 = ty / scale - mWorld, wy1 = (ty + 1) / scale + mWorld;
 
-  final lines = _F32Buf();
-  final dots = _F32Buf();
+  final lines = Float32Buf();
+  // 缩小了看，一个像素顶好多步：按步数分档，每档一次画完。
+  final dots = <int, Float32Buf>{};
   // Fog blocks binned by weight (8 alpha steps → 8 draw calls, not 4k).
-  final fogBins = List.generate(8, (_) => _F32Buf());
-  final segs = snap.index.segs;
-  snap.index.forEachIn(wx0, wy0, wx1, wy1, (i) {
+  final fogBins = List.generate(8, (_) => Float32Buf());
+  final index = snap.index.at(z.toDouble());
+  final segs = index.segs;
+  index.forEachIn(wx0, wy0, wx1, wy1, (i) {
     final o = i << 2;
     final px0 = (segs[o] * scale - tx) * dim;
     final py0 = (segs[o + 1] * scale - ty) * dim;
     final px1 = (segs[o + 2] * scale - tx) * dim;
     final py1 = (segs[o + 3] * scale - ty) * dim;
-    if (snap.index.kinds[i] == 1) {
+    if (index.kinds[i] == 1) {
       // Past z14 a fog block is ≥128 px: as a flat square it reads as a grey
       // slab on the map, not "faint heat". The fog veil already shows the
       // explored area at those zooms — leave the baseline to the overview.
       if (z > kHeatFogBaselineMaxZoom) return;
-      final w = snap.index.weights[i];
+      final w = index.weights[i];
       final bin = (w * 7.999).floor().clamp(0, 7);
       fogBins[bin].add2(px0, py0);
       return;
     }
     final dx = px1 - px0, dy = py1 - py0;
+    final steps = index.weights[i];
     if (dx * dx + dy * dy < 0.25) {
-      dots.add2(px0, py0);
-    } else {
-      lines.add4(px0, py0, px1, py1);
+      final level = (2 * math.log(steps) / math.ln2).round();
+      (dots[level] ??= Float32Buf()).add2(px0, py0);
+      return;
+    }
+    // 读的时候跳过的那几步按直线补上，一步一步叠着画：并成一笔再调亮的话，接头处会亮成
+    // 一串珠子。
+    for (var j = 0; j < steps; j++) {
+      lines.add4(px0 + dx * j / steps, py0 + dy * j / steps,
+          px0 + dx * (j + 1) / steps, py0 + dy * (j + 1) / steps);
     }
   });
   if (lines.isEmpty && dots.isEmpty && fogBins.every((b) => b.isEmpty)) {
@@ -118,17 +124,15 @@ Future<ui.Image?> _bakeHeatTile(
     canvas.drawRawPoints(ui.PointMode.points, buf.view(),
         stroke(blockPx, 0.05 * exp * w, cap: ui.StrokeCap.square));
   }
-  final halo = stroke(wide, 0.035 * exp);
-  final body = stroke(core, 0.10 * exp);
-  if (!lines.isEmpty) {
-    final v = lines.view();
-    canvas.drawRawPoints(ui.PointMode.lines, v, halo);
-    canvas.drawRawPoints(ui.PointMode.lines, v, body);
-  }
-  if (!dots.isEmpty) {
-    final v = dots.view();
-    canvas.drawRawPoints(ui.PointMode.points, v, halo);
-    canvas.drawRawPoints(ui.PointMode.points, v, body);
+  for (final (mode, buf, level) in [
+    if (!lines.isEmpty) (ui.PointMode.lines, lines, 0),
+    for (final MapEntry(key: level, value: buf) in dots.entries)
+      (ui.PointMode.points, buf, level),
+  ]) {
+    final v = buf.view(), glow = exp * math.pow(2, level / 2);
+    canvas
+      ..drawRawPoints(mode, v, stroke(wide, 0.035 * glow))
+      ..drawRawPoints(mode, v, stroke(core, 0.10 * glow));
   }
   final coverage = await rec.endRecording().toImage(dim, dim);
   final bd = await coverage.toByteData(format: ui.ImageByteFormat.rawRgba);
@@ -152,48 +156,19 @@ Future<ui.Image> _decode(Uint8List rgba, int dim) {
   return c.future;
 }
 
-/// Growable Float32List (drawRawPoints wants a Float32List view).
-class _F32Buf {
-  Float32List _buf = Float32List(256);
-  int _len = 0;
-  bool get isEmpty => _len == 0;
-  void _grow(int need) {
-    if (_len + need <= _buf.length) return;
-    final n = Float32List(math.max(_buf.length * 2, _len + need));
-    n.setRange(0, _len, _buf);
-    _buf = n;
-  }
-
-  void add2(double a, double b) {
-    _grow(2);
-    _buf[_len++] = a;
-    _buf[_len++] = b;
-  }
-
-  void add4(double a, double b, double c, double d) {
-    _grow(4);
-    _buf[_len++] = a;
-    _buf[_len++] = b;
-    _buf[_len++] = c;
-    _buf[_len++] = d;
-  }
-
-  Float32List view() => Float32List.sublistView(_buf, 0, _len);
-}
-
-/// Test seam.
-@visibleForTesting
-Future<ui.Image> bakeHeatTileForTest(
-        HeatSnapshot snap, int tx, int ty, int z, int dim) =>
-    bakeHeatTile(snap, tx, ty, z, dim);
-
-/// Style knobs, straight from AppSettings.
+/// 只管怎么画、不影响读哪些记录的几项设置。
 class HeatStyle {
   final int palette;
   final double exposure;
   final double width;
   const HeatStyle(
       {required this.palette, required this.exposure, required this.width});
+
+  HeatStyle.of(AppSettings s)
+      : this(
+            palette: s.heatPalette,
+            exposure: s.heatExposure,
+            width: s.heatWidth * TrailWidth.levels[s.trailLevel]);
 
   @override
   bool operator ==(Object other) =>
@@ -203,97 +178,10 @@ class HeatStyle {
       other.width == width;
   @override
   int get hashCode => Object.hash(palette, exposure, width);
-}
 
-/// Load clean points (+ fog blocks) and build a ready-to-bake [HeatSnapshot]
-/// for the 3D heat mode.
-Future<HeatSnapshot> loadHeatSnapshot({
-  required AppDb db,
-  required List<int> layerIds,
-  required MapProvider mapProvider,
-  required HeatStyle style,
-  DateTime? from,
-  DateTime? to,
-  bool includeFog = true,
-  int generation = 1,
-}) async {
-  final pts = await db.cleanPoints(layerIds, from: from, to: to);
-  final fog = includeFog && layerIds.isNotEmpty
-      ? await db.fogTilesForLayers(layerIds, FogEngine.tileZoom)
-      : const <FogTile>[];
-  // 这里只把 drift 行拆成原语列（每点 4 次字段读，比把几十万个数据类对象
-  // 拷进 isolate 便宜得多）；每块 512 字节的 popcount 和后续索引构建都在
-  // isolate 里做 —— 几万块迷雾的 popcount 曾是这条路上最大的一次主线程停顿。
-  final n = pts.length;
-  final lat = Float64List(n), lng = Float64List(n);
-  final timeMs = Int64List(n);
-  final layer = Int32List(n);
-  for (var i = 0; i < n; i++) {
-    final p = pts[i];
-    lat[i] = p.lat;
-    lng[i] = p.lng;
-    timeMs[i] = p.time.millisecondsSinceEpoch;
-    layer[i] = p.layerId;
-  }
-  final fogBx = Int32List(fog.length), fogBy = Int32List(fog.length);
-  final fogBitmaps = <Uint8List>[];
-  for (var i = 0; i < fog.length; i++) {
-    fogBx[i] = fog[i].tileX;
-    fogBy[i] = fog[i].tileY;
-    fogBitmaps.add(fog[i].bitmap);
-  }
-  final payload = <String, Object>{
-    'lat': lat,
-    'lng': lng,
-    'timeMs': timeMs,
-    'layer': layer,
-    'gcj02': CoordConverter.needsGcj02(mapProvider),
-    'fogBx': fogBx,
-    'fogBy': fogBy,
-    'fogBitmaps': fogBitmaps,
-  };
-  final index = kIsWeb
-      ? buildHeatIndexFromBlobs(payload)
-      : await compute(buildHeatIndexFromBlobs, payload);
-  return HeatSnapshot(
-    index: index,
-    lut: HeatPalette.byIndex(style.palette).lut(),
-    exposure: style.exposure,
-    width: style.width,
-    generation: generation,
-  );
-}
-
-/// `compute()` entry for [loadHeatSnapshot]: the packed point columns of a
-/// [HeatBuildInput] plus the RAW fog bitmaps (`fogBitmaps`: `List<Uint8List>`,
-/// parallel to `fogBx` / `fogBy`). Counts each block's set bits here, then
-/// hands the finished [HeatBuildInput] map to [buildHeatIndexFromMap].
-/// 单独放在这个文件而不是 heat_source.dart：那边是「纯数据 → 索引」的构建器，
-/// 位图数一数这种预处理属于装载这一侧。
-HeatIndex buildHeatIndexFromBlobs(Map<String, Object> m) {
-  final bitmaps = m['fogBitmaps'] as List<Uint8List>;
-  final fogPop = Int32List(bitmaps.length);
-  for (var i = 0; i < bitmaps.length; i++) {
-    var c = 0;
-    for (final b in bitmaps[i]) {
-      if (b != 0) c += _popcount8(b);
-    }
-    fogPop[i] = c;
-  }
-  return buildHeatIndexFromMap(<String, Object>{
-    'lat': m['lat']!,
-    'lng': m['lng']!,
-    'timeMs': m['timeMs']!,
-    'layer': m['layer']!,
-    'gcj02': m['gcj02']!,
-    'fogBx': m['fogBx']!,
-    'fogBy': m['fogBy']!,
-    'fogPop': fogPop,
-  });
-}
-
-int _popcount8(int b) {
-  b = b - ((b >> 1) & 0x55);
-  b = (b & 0x33) + ((b >> 2) & 0x33);
-  return (b + (b >> 4)) & 0x0F;
+  HeatSnapshot paint(HeatIndex index) => HeatSnapshot(
+      index: index,
+      lut: HeatPalette.byIndex(palette).lut(),
+      exposure: exposure,
+      width: width);
 }

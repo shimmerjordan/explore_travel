@@ -979,17 +979,6 @@ class AppDb extends _$AppDb {
   static String pointDedupKey(int sec, double lat, double lng) =>
       '$sec|${(lat * 1e6).round()}|${(lng * 1e6).round()}';
 
-  /// Earliest / latest point time across all layers (null when empty).
-  Future<(DateTime, DateTime)?> pointTimeSpan() async {
-    final q = selectOnly(trackPoints)
-      ..addColumns([trackPoints.time.min(), trackPoints.time.max()]);
-    final row = await q.getSingleOrNull();
-    final lo = row?.read(trackPoints.time.min());
-    final hi = row?.read(trackPoints.time.max());
-    if (lo == null || hi == null) return null;
-    return (lo, hi);
-  }
-
   Future<FogTile?> getFogTile(int x, int y, int z, int layer) async {
     return (select(fogTiles)
           ..where((t) =>
@@ -1309,21 +1298,6 @@ class AppDb extends _$AppDb {
       (update(places)..where((p) => p.id.equals(id))).write(
           patch.copyWith(updatedAt: Value(await _editedAt('places', id))));
 
-  /// Delete a place; its visits are re-pointed to [reassignTo] (or left
-  /// place-less) so history is never lost with a rename-and-merge.
-  Future<void> deletePlace(int id, {int? reassignTo}) async {
-    await (update(visits)..where((v) => v.placeId.equals(id)))
-        .write(VisitsCompanion(
-      placeId: Value(reassignTo),
-      updatedAt: Value(DateTime.now()),
-    ));
-    final row =
-        await (select(places)..where((p) => p.id.equals(id))).getSingleOrNull();
-    if (row != null && row.uuid.isNotEmpty) {
-      await recordTombstones('places', [row.uuid]);
-    }
-    await (delete(places)..where((p) => p.id.equals(id))).go();
-  }
   /// 叫得出名字的地点：用户起过名的，或者查到了名字、有到访在用的。
   Future<List<Place>> namedPlaces() => (select(places)
         ..where((p) =>
@@ -1411,37 +1385,6 @@ class AppDb extends _$AppDb {
   Future<void> updateVisit(int id, VisitsCompanion patch) async =>
       (update(visits)..where((v) => v.id.equals(id))).write(
           patch.copyWith(updatedAt: Value(await _editedAt('visits', id))));
-
-  /// Soft delete: the row stays as a tombstone so detection never suggests
-  /// this stay again. (A confirmed visit the user deletes is still an anchor.)
-  Future<void> softDeleteVisit(int id) => updateVisit(
-      id, VisitsCompanion(deletedAt: Value(DateTime.now())));
-
-  /// (placeId → visit count) over live, non-declined visits.
-  Future<Map<int, int>> visitCountsByPlace() async {
-    final rows = await customSelect(
-      'SELECT place_id AS pid, COUNT(*) AS c FROM visits '
-      'WHERE deleted_at IS NULL AND status != 2 AND place_id IS NOT NULL '
-      'GROUP BY place_id',
-      readsFrom: {visits},
-    ).get();
-    return {for (final r in rows) r.read<int>('pid'): r.read<int>('c')};
-  }
-
-  /// Local calendar days (yyyy-mm-dd) that have any clean point, within
-  /// [from, to]. Drives the timeline's date strip weight.
-  Future<Set<String>> daysWithPoints(DateTime from, DateTime to) async {
-    final rows = await customSelect(
-      "SELECT DISTINCT date(time, 'unixepoch', 'localtime') AS d "
-      'FROM track_points WHERE time BETWEEN ? AND ? AND flags & 1 = 0',
-      variables: [
-        Variable.withInt(from.millisecondsSinceEpoch ~/ 1000),
-        Variable.withInt(to.millisecondsSinceEpoch ~/ 1000),
-      ],
-      readsFrom: {trackPoints},
-    ).get();
-    return {for (final r in rows) r.read<String>('d')};
-  }
 
   /// 有轨迹或手账的日子，本地日期 yyyy-MM-dd。轨迹从一天直接跳到下一个有点的日子，不逐点
   /// 扫：录了几年是上千万个点，日子只有一千来个。

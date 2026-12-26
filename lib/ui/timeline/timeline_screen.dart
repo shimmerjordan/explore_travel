@@ -1,378 +1,475 @@
-import 'package:drift/drift.dart' show Value;
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
 import '../../app/providers.dart';
+import '../../core/geo_math.dart' show haversineMeters;
 import '../../data/db/database.dart';
-import '../../services/location/point_filter.dart';
 import '../../services/stats/footprint_stats.dart';
+import '../../services/visits/distinct_visits.dart';
+import '../../services/visits/visit_builder.dart' show kUnnamedPlace;
+import '../common/adaptive.dart';
+import '../common/empty_state.dart';
+import '../common/failure.dart';
+import '../common/format.dart';
 import '../common/pixel.dart';
+import '../journal/journal_page.dart' show openJournalDetail;
+import '../widgets/responsive_content.dart';
 
-/// 足迹时间轴 — one day as a list of stays and the legs between them, the
-/// way 人生点点 / Arc / Dawarich's Timeline read a day. Stays come from the
-/// detector (see VisitEngine); the user confirms, renames, merges or removes
-/// them here. Journal entries of the day sit inline at their time.
+/// 足迹时间轴：一天里待过哪些地方、中间怎么走的，手账按时间插在里面。到访是从轨迹认出来的
+/// （见 `VisitEngine`），在这里确认、起名、归并、删除。
 class TimelineScreen extends ConsumerStatefulWidget {
   const TimelineScreen({super.key});
   @override
   ConsumerState<TimelineScreen> createState() => _TimelineScreenState();
 }
 
-class _DayData {
-  final List<Visit> visits;
-  final Map<int, Place> places;
-  final List<TrackPoint> points;
-  final List<JournalEntry> journals;
-  const _DayData(this.visits, this.places, this.points, this.journals);
-}
+String _key(DateTime d) => DateFormat('yyyy-MM-dd').format(d);
+
+DateTime _dateOf(DateTime t) => DateTime(t.year, t.month, t.day);
+
+String _weekday(DateTime d) => '一二三四五六日'[d.weekday - 1];
+
+String _clock(DateTime t) => DateFormat('HH:mm').format(t);
 
 class _TimelineScreenState extends ConsumerState<TimelineScreen> {
-  late DateTime _day = _midnight(DateTime.now());
-  Future<_DayData>? _future;
-  Set<String> _dataDays = {};
-  int _seenRefresh = -1;
+  /// 选中的日子，第一次读完之前为空。
+  DateTime? _day;
 
-  static DateTime _midnight(DateTime d) => DateTime(d.year, d.month, d.day);
-  static String _key(DateTime d) => DateFormat('yyyy-MM-dd').format(d);
+  /// 有轨迹或手账的日子。
+  Set<String> _days = const {};
+  _DayData? _data;
+  Object? _error;
+  bool _redoing = false;
+
+  /// 连着换几天时，先发出去的那次读可能后到，只认最后一次。
+  int _turn = 0;
 
   @override
   void initState() {
     super.initState();
-    _reload();
-    _jumpToLatestIfEmptyToday();
+    _load();
+    // 刚录的也要看得到。网页版只展示同步来的，不自己认。
+    if (!ref.read(viewOnlyProvider)) {
+      unawaited(ref.read(visitEngineProvider).catchUp());
+    }
   }
 
-  /// First open: if today has nothing yet, land on the last day that does.
-  Future<void> _jumpToLatestIfEmptyToday() async {
+  Future<void> _load() async {
+    final turn = ++_turn;
     final db = ref.read(dbProvider);
-    final today = _midnight(DateTime.now());
-    final days = await db.daysWithPoints(
-        today.subtract(const Duration(days: 365)),
-        today.add(const Duration(days: 1)));
-    if (!mounted || days.isEmpty || days.contains(_key(today))) return;
-    final latest = days.reduce((a, b) => a.compareTo(b) >= 0 ? a : b);
-    setState(() {
-      _day = DateTime.parse(latest);
-      _reload();
-    });
-  }
-
-  void _reload() {
-    final db = ref.read(dbProvider);
-    final from = _day, to = _day.add(const Duration(days: 1));
-    _future = () async {
-      final visits = await db.visitsBetween(from, to);
-      final places = {for (final p in await db.allPlaces()) p.id: p};
-      final layers = await db.allLayers();
-      final pts = await db.cleanPoints(layers.map((l) => l.id).toList(),
-          from: from, to: to);
-      pts.sort((a, b) => a.time.compareTo(b.time));
-      final journals = await db.journalBetween(from, to);
-      // Strip weights for ±10 days around the selected one.
-      _dataDays = await db.daysWithPoints(
-          from.subtract(const Duration(days: 10)),
-          to.add(const Duration(days: 10)));
-      return _DayData(visits, places, pts, journals);
-    }();
-  }
-
-  void _setDay(DateTime d) => setState(() {
-        _day = _midnight(d);
-        _reload();
+    try {
+      final days = await db.daysWithContent();
+      final day = _day ?? _latest(days);
+      final data = await _DayData.load(db, day);
+      if (!mounted || turn != _turn) return;
+      setState(() {
+        _days = days;
+        _day = day;
+        _data = data;
+        _error = null;
       });
+    } catch (e) {
+      if (mounted && turn == _turn) setState(() => _error = e);
+    }
+  }
+
+  /// 最近有记录的那天，打开就有东西看。
+  static DateTime _latest(Set<String> days) {
+    final today = _key(DateTime.now());
+    final past = days.where((d) => d.compareTo(today) <= 0).toList()..sort();
+    return DateTime.parse(past.lastOrNull ?? today);
+  }
+
+  void _pick(DateTime d) {
+    setState(() => _day = _dateOf(d));
+    _load();
+  }
+
+  bool _selectable(DateTime d) =>
+      d == _day || _days.contains(_key(d)) || _key(d) == _key(DateTime.now());
+
+  Future<void> _pickFromCalendar() async {
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _day,
+      firstDate: _firstDate,
+      lastDate: _lastDate,
+      selectableDayPredicate: _selectable,
+    );
+    if (picked != null) _pick(picked);
+  }
+
+  /// 导入的老照片、补记的手账，日子可以很早。
+  static final _firstDate = DateTime(1900);
+
+  /// 选中的日子可能在今天之后（设备时间走错时记下的手账），日历要够得到它。
+  DateTime get _lastDate {
+    final today = _dateOf(DateTime.now());
+    return _day!.isAfter(today) ? _day! : today;
+  }
+
+  Future<void> _redo() async {
+    final day = _day!;
+    setState(() => _redoing = true);
+    try {
+      await ref.read(visitEngineProvider).detectRange(
+          day, DateTime(day.year, day.month, day.day + 1));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('这一天去过的地方重新认过了')));
+      }
+    } catch (e, st) {
+      if (mounted) showFailure(context, action: '重新识别', error: e, stack: st);
+    }
+    if (mounted) setState(() => _redoing = false);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final refresh = ref.watch(visitsRefreshProvider);
-    if (refresh != _seenRefresh) {
-      _seenRefresh = refresh;
-      _reload();
-    }
-    final cs = Theme.of(context).colorScheme;
+    ref.listen(visitsRefreshProvider, (_, __) => _load());
+    ref.listen(journalRefreshProvider, (_, __) => _load());
+    final day = _day, data = _data;
+    final wide = context.isWide;
     return Scaffold(
       appBar: AppBar(
         title: Text('足迹时间轴',
-            style: PixelText.headline.copyWith(color: cs.onSurface)),
+            style: PixelText.headline
+                .copyWith(color: Theme.of(context).colorScheme.onSurface)),
         actions: [
-          IconButton(
-            tooltip: '选择日期',
-            icon: const Icon(Icons.calendar_month_rounded),
-            onPressed: () async {
-              final picked = await showDatePicker(
-                context: context,
-                initialDate: _day,
-                firstDate: DateTime(2000),
-                lastDate: DateTime.now(),
-              );
-              if (picked != null) _setDay(picked);
-            },
-          ),
-          IconButton(
-            tooltip: '重新识别这一天的到访',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: () async {
-              await ref
-                  .read(visitEngineProvider)
-                  .detectRange(_day, _day.add(const Duration(days: 1)));
-              ref.read(visitsRefreshProvider.notifier).state++;
-            },
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          _DayStrip(
-            day: _day,
-            dataDays: _dataDays,
-            onPick: _setDay,
-          ),
-          const Divider(height: 1),
-          Expanded(
-            child: FutureBuilder<_DayData>(
-              future: _future,
-              builder: (ctx, snap) {
-                if (!snap.hasData) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-                return _DayBody(
-                  data: snap.data!,
-                  day: _day,
-                  onChanged: () {
-                    ref.read(visitsRefreshProvider.notifier).state++;
-                  },
-                );
-              },
+          if (!wide)
+            IconButton(
+              tooltip: '选择日期',
+              icon: const Icon(Icons.calendar_month_rounded),
+              onPressed: day == null ? null : _pickFromCalendar,
             ),
-          ),
+          if (!ref.watch(viewOnlyProvider))
+            IconButton(
+              tooltip: '重新识别这一天去过的地方',
+              icon: const Icon(Icons.refresh_rounded),
+              onPressed: day == null || _redoing ? null : _redo,
+            ),
         ],
       ),
+      body: _error != null
+          ? EmptyState(
+              title: failureMessage('读取时间轴', _error),
+              sprite: PixelSprites.map,
+              actionLabel: '重试',
+              onAction: _load,
+            )
+          : day == null || data == null
+              ? const LoadingState()
+              : wide
+                  ? Row(children: [
+                      SizedBox(
+                        width: 340,
+                        child: SingleChildScrollView(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              CalendarDatePicker(
+                                key: ValueKey(day),
+                                initialDate: day,
+                                firstDate: _firstDate,
+                                lastDate: _lastDate,
+                                selectableDayPredicate: _selectable,
+                                onDateChanged: _pick,
+                              ),
+                              Padding(
+                                padding: const EdgeInsets.all(16),
+                                child: _Summary(data),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const VerticalDivider(width: 1),
+                      Expanded(
+                          child: ResponsiveContent(child: _DayList(data))),
+                    ])
+                  : Column(children: [
+                      _DayStrip(day: day, days: _days, onPick: _pick),
+                      const Divider(height: 1),
+                      Expanded(child: _DayList(data, header: _Summary(data))),
+                    ]),
     );
   }
 }
 
-/// A week of day chips centred on the selected day; days with any recorded
-/// point are heavier (人生点点's 字重日历 idea, one row of it).
-class _DayStrip extends StatelessWidget {
-  final DateTime day;
-  final Set<String> dataDays;
-  final ValueChanged<DateTime> onPick;
+// ─── 一天的内容 ─────────────────────────────────────────────────────────────
+
+sealed class _Item {
+  const _Item(this.at);
+  final DateTime at;
+}
+
+class _Stay extends _Item {
+  _Stay(this.visit, this.twins, this.place) : super(visit.startedAt);
+  final Visit visit;
+
+  /// 别的图层里认出来的同一次停留。
+  final List<Visit> twins;
+  final Place? place;
+
+  bool get confirmed => visit.status == 1;
+  bool get unsure => !confirmed && visit.confidence < 70;
+  String get name => place?.name ?? kUnnamedPlace;
+}
+
+class _Leg extends _Item {
+  const _Leg(super.at, this.to, this.meters);
+  final DateTime to;
+  final double meters;
+}
+
+class _Note extends _Item {
+  _Note(this.entry) : super(entry.time);
+  final JournalEntry entry;
+}
+
+class _DayData {
+  const _DayData(this.date, this.items, this.doubtful, this.points);
+  final DateTime date;
+
+  /// 停留、路程、手账，按时间排好。
+  final List<_Item> items;
+
+  /// 多半不是停留的，收在最后。
+  final List<_Stay> doubtful;
+  final int points;
+
+  static Future<_DayData> load(AppDb db, DateTime date) async {
+    final next = DateTime(date.year, date.month, date.day + 1);
+    final end = next.subtract(const Duration(seconds: 1));
+    final layers = await db.allLayers();
+    final points = await db.cleanPoints([for (final l in layers) l.id],
+        from: date, to: end);
+    final places = {for (final p in await db.allPlaces()) p.id: p};
+    final stays = [
+      for (final (:visit, :twins) in distinctVisits([
+        for (final v in await db.visitsBetween(date, end))
+          if (v.status != 2) v
+      ]))
+        _Stay(visit, twins, places[visit.placeId]),
+    ];
+    bool sure(_Stay s) => s.confirmed || s.visit.confidence >= 40;
+    final shown = stays.where(sure).toList();
+
+    final items = <_Item>[
+      ...shown,
+      for (final j in await db.journalBetween(date, end)) _Note(j),
+    ];
+    var from = date;
+    void walk(DateTime to) {
+      final leg = _legBetween(points, from, to);
+      if (leg != null) items.add(leg);
+    }
+
+    for (final s in shown) {
+      walk(s.at);
+      if (s.visit.endedAt.isAfter(from)) from = s.visit.endedAt;
+    }
+    walk(next);
+    items.sort((a, b) => a.at.compareTo(b.at));
+    return _DayData(
+        date, items, stays.where((s) => !sure(s)).toList(), points.length);
+  }
+
+  /// [from] 到 [to] 之间走了多远，不到一百米不算。
+  static _Leg? _legBetween(
+      List<TrackPoint> points, DateTime from, DateTime to) {
+    final part = [
+      for (final p in points)
+        if (!p.time.isBefore(from) && !p.time.isAfter(to)) p
+    ];
+    final meters = pathDistanceMeters(part);
+    if (meters < 100) return null;
+    final times = part.map((p) => p.time);
+    return _Leg(times.reduce((a, b) => a.isBefore(b) ? a : b),
+        times.reduce((a, b) => a.isAfter(b) ? a : b), meters);
+  }
+}
+
+// ─── 日期 ───────────────────────────────────────────────────────────────────
+
+/// 一条往回滑不到头的日期，最右边是今天。有记录的日子加粗带点。
+class _DayStrip extends StatefulWidget {
   const _DayStrip(
-      {required this.day, required this.dataDays, required this.onPick});
+      {required this.day, required this.days, required this.onPick});
+  final DateTime day;
+  final Set<String> days;
+  final ValueChanged<DateTime> onPick;
+
+  @override
+  State<_DayStrip> createState() => _DayStripState();
+}
+
+class _DayStripState extends State<_DayStrip> {
+  static const _width = 52.0;
+
+  late final _scroll = ScrollController(initialScrollOffset: _offset);
+
+  /// 选中的那天左右各露出三天。
+  double get _offset {
+    DateTime utc(DateTime d) => DateTime.utc(d.year, d.month, d.day);
+    final ago = utc(DateTime.now()).difference(utc(widget.day)).inDays;
+    return math.max(0, ago - 3) * _width;
+  }
+
+  @override
+  void didUpdateWidget(_DayStrip old) {
+    super.didUpdateWidget(old);
+    if (old.day != widget.day) {
+      _scroll.animateTo(_offset,
+          duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
+    }
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     final today = DateTime.now();
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Row(
-        children: [
-          IconButton(
-            icon: const Icon(Icons.chevron_left_rounded),
-            onPressed: () => onPick(day.subtract(const Duration(days: 7))),
-          ),
-          Expanded(
-            child: Row(
-              children: [
-                for (var i = -3; i <= 3; i++)
-                  Expanded(child: _chip(context, day.add(Duration(days: i)),
-                      cs, today)),
-              ],
-            ),
-          ),
-          IconButton(
-            icon: const Icon(Icons.chevron_right_rounded),
-            onPressed: day.add(const Duration(days: 1)).isAfter(today)
-                ? null
-                : () => onPick(day.add(const Duration(days: 7))),
-          ),
-        ],
+    return SizedBox(
+      height: 28 + MediaQuery.textScalerOf(context).scale(44),
+      child: ListView.builder(
+        controller: _scroll,
+        scrollDirection: Axis.horizontal,
+        reverse: true,
+        itemExtent: _width,
+        itemBuilder: (context, ago) =>
+            _chip(DateTime(today.year, today.month, today.day - ago)),
       ),
     );
   }
 
-  Widget _chip(BuildContext context, DateTime d, ColorScheme cs, DateTime today) {
-    final selected = d.year == day.year && d.month == day.month && d.day == day.day;
-    final future = d.isAfter(today);
-    final has = dataDays.contains(DateFormat('yyyy-MM-dd').format(d));
-    return GestureDetector(
-      onTap: future ? null : () => onPick(d),
-      child: Container(
-        margin: const EdgeInsets.symmetric(horizontal: 2),
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        decoration: BoxDecoration(
-          color: selected ? cs.primaryContainer : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Column(
-          children: [
-            Text(
-              const ['一', '二', '三', '四', '五', '六', '日'][d.weekday - 1],
-              style: TextStyle(
-                  fontSize: 11,
-                  color: future ? cs.outlineVariant : cs.onSurfaceVariant),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              '${d.day}',
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: has ? FontWeight.w800 : FontWeight.w300,
-                color: future
-                    ? cs.outlineVariant
-                    : selected
-                        ? cs.onPrimaryContainer
-                        : cs.onSurface,
+  Widget _chip(DateTime d) {
+    final cs = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final selected = d == widget.day;
+    final has = widget.days.contains(_key(d));
+    return Semantics(
+      label: '${d.month}月${d.day}日 周${_weekday(d)}${has ? '，有记录' : ''}',
+      button: true,
+      selected: selected,
+      onTap: () => widget.onPick(d),
+      excludeSemantics: true,
+      child: InkWell(
+        onTap: () => widget.onPick(d),
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
+          decoration: BoxDecoration(
+            color: selected ? cs.primaryContainer : null,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              // 滑远了要知道到了几月。
+              Text(d.day == 1 ? '${d.month}月' : _weekday(d),
+                  style: text.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+              Text(
+                '${d.day}',
+                style: text.titleMedium?.copyWith(
+                  fontWeight: has ? FontWeight.w800 : FontWeight.w300,
+                  color: selected ? cs.onPrimaryContainer : cs.onSurface,
+                ),
               ),
-            ),
-            SizedBox(
-              height: 6,
-              child: has
-                  ? Container(
-                      width: 4,
-                      height: 4,
-                      margin: const EdgeInsets.only(top: 2),
-                      decoration: BoxDecoration(
-                          color: cs.primary, shape: BoxShape.circle),
-                    )
-                  : null,
-            ),
-          ],
+              Container(
+                width: 4,
+                height: 4,
+                margin: const EdgeInsets.only(top: 2),
+                decoration: BoxDecoration(
+                    color: has ? cs.primary : null, shape: BoxShape.circle),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-sealed class _Item {
-  DateTime get at;
-}
-
-class _VisitItem extends _Item {
-  final Visit v;
-  _VisitItem(this.v);
-  @override
-  DateTime get at => v.startedAt;
-}
-
-class _LegItem extends _Item {
-  final DateTime from, to;
-  final double meters;
-  _LegItem(this.from, this.to, this.meters);
-  @override
-  DateTime get at => from;
-  Duration get duration => to.difference(from);
-  double get kmh => duration.inSeconds <= 0
-      ? 0
-      : meters / 1000 / (duration.inSeconds / 3600);
-}
-
-class _JournalItem extends _Item {
-  final JournalEntry j;
-  _JournalItem(this.j);
-  @override
-  DateTime get at => j.time;
-}
-
-class _DayBody extends ConsumerWidget {
+class _Summary extends StatelessWidget {
+  const _Summary(this.data);
   final _DayData data;
-  final DateTime day;
-  final VoidCallback onChanged;
-  const _DayBody(
-      {required this.data, required this.day, required this.onChanged});
 
-  List<_Item> _build() {
-    final shown = data.visits
-        .where((v) => v.status != 2 && v.confidence >= 40)
-        .toList()
-      ..sort((a, b) => a.startedAt.compareTo(b.startedAt));
-    final items = <_Item>[];
-    // Legs: points strictly between consecutive shown visits (and before the
-    // first / after the last), if they cover any real distance.
-    DateTime cursor = day;
-    final pts = data.points;
-    void leg(DateTime a, DateTime b) {
-      final seg = pts
-          .where((p) => p.time.isAfter(a) && p.time.isBefore(b))
-          .toList();
-      if (seg.length < 2) return;
-      final m = pathDistanceMeters(seg);
-      if (m < 100) return;
-      items.add(_LegItem(seg.first.time, seg.last.time, m));
-    }
-    for (final v in shown) {
-      leg(cursor, v.startedAt);
-      items.add(_VisitItem(v));
-      cursor = v.endedAt;
-    }
-    leg(cursor, day.add(const Duration(days: 1)));
-    for (final j in data.journals) {
-      items.add(_JournalItem(j));
-    }
-    items.sort((a, b) => a.at.compareTo(b.at));
-    return items;
+  @override
+  Widget build(BuildContext context) {
+    final d = data.date;
+    final text = Theme.of(context).textTheme;
+    Widget stat(String value, String label) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(value, style: PixelText.headline),
+            Text(label,
+                style: text.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant)),
+          ],
+        );
+    final legs = data.items.whereType<_Leg>();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+            '${d.year == DateTime.now().year ? '' : '${d.year}年'}'
+            '${d.month}月${d.day}日 周${_weekday(d)}',
+            style: text.titleMedium),
+        const SizedBox(height: 8),
+        Wrap(spacing: 20, runSpacing: 8, children: [
+          stat(fmtDistance(legs.fold(0, (sum, l) => sum + l.meters)), '路程'),
+          stat('${data.items.whereType<_Stay>().length}', '到访'),
+          stat('${data.points}', '定位点'),
+        ]),
+      ],
+    );
   }
+}
+
+// ─── 列表 ───────────────────────────────────────────────────────────────────
+
+class _DayList extends ConsumerWidget {
+  const _DayList(this.data, {this.header});
+  final _DayData data;
+  final Widget? header;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final cs = Theme.of(context).colorScheme;
-    final items = _build();
-    final low = data.visits
-        .where((v) => v.status != 2 && v.confidence < 40)
-        .toList();
-    final totalM = pathDistanceMeters(data.points);
-    final visitCount = data.visits.where((v) => v.status != 2 && v.confidence >= 40).length;
-
-    if (data.points.isEmpty && data.visits.isEmpty && data.journals.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Text('这一天没有记录',
-              style: TextStyle(color: cs.onSurfaceVariant)),
-        ),
-      );
-    }
-
+    final doubtful = data.doubtful;
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
       children: [
-        Row(
-          children: [
-            _Stat(formatKm(totalM), '里程'),
-            const SizedBox(width: 20),
-            _Stat('$visitCount', '到访'),
-            const SizedBox(width: 20),
-            _Stat('${data.points.length}', '定位点'),
-          ],
-        ),
-        const SizedBox(height: 12),
-        for (final it in items)
-          switch (it) {
-            _VisitItem() => _VisitTile(
-                v: it.v,
-                place: it.v.placeId == null ? null : data.places[it.v.placeId!],
-                places: data.places,
-                onChanged: onChanged),
-            _LegItem() => _LegTile(it),
-            _JournalItem() => _JournalTile(it.j),
+        if (header != null) ...[header!, const SizedBox(height: 12)],
+        if (data.items.isEmpty && doubtful.isEmpty)
+          EmptyState(
+            title: data.points == 0 ? '这一天没有记录' : '这一天没有停留，也没走多远',
+            hint: '有轨迹或手账的日子，日期会加粗。',
+            sprite: PixelSprites.map,
+            expand: false,
+          ),
+        for (final item in data.items)
+          switch (item) {
+            _Stay() => _StayTile(item, data.date),
+            _Leg() => _LegTile(item),
+            _Note() => _NoteTile(item.entry),
           },
-        if (low.isNotEmpty)
+        if (doubtful.isNotEmpty)
           Theme(
             data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
             child: ExpansionTile(
               tilePadding: EdgeInsets.zero,
-              title: Text('${low.length} 条低置信度到访',
-                  style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant)),
-              children: [
-                for (final v in low)
-                  _VisitTile(
-                      v: v,
-                      place: v.placeId == null ? null : data.places[v.placeId!],
-                      places: data.places,
-                      onChanged: onChanged),
-              ],
+              title: Text('还有 ${doubtful.length} 处像是停留，不太确定',
+                  style: Theme.of(context).textTheme.bodySmall),
+              children: [for (final s in doubtful) _StayTile(s, data.date)],
             ),
           ),
       ],
@@ -380,303 +477,289 @@ class _DayBody extends ConsumerWidget {
   }
 }
 
-class _Stat extends StatelessWidget {
-  final String value, label;
-  const _Stat(this.value, this.label);
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(value, style: PixelText.headline.copyWith(color: cs.onSurface)),
-        Text(label, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
-      ],
-    );
-  }
-}
+enum _Act { confirm, name, assign, map, delete }
 
-class _VisitTile extends ConsumerWidget {
-  final Visit v;
-  final Place? place;
-  final Map<int, Place> places;
-  final VoidCallback onChanged;
-  const _VisitTile(
-      {required this.v,
-      required this.place,
-      required this.places,
-      required this.onChanged});
+class _StayTile extends ConsumerWidget {
+  const _StayTile(this.stay, this.date);
+  final _Stay stay;
+  final DateTime date;
+
+  Visit get visit => stay.visit;
+
+  /// 不在这一天的写日期：隔夜、连着几天的停留，光写钟点会看成当天的。
+  String _short(DateTime t) =>
+      _dateOf(t) == date ? _clock(t) : '${t.month}/${t.day}';
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final cs = Theme.of(context).colorScheme;
-    final fmt = DateFormat('HH:mm');
-    final confirmed = v.status == 1;
-    final medium = !confirmed && v.confidence < 70;
-    final name = place?.name ?? '未知地点';
-    final sub = [
-      formatDuration(v.endedAt.difference(v.startedAt)),
-      if (place?.city != null && !(name.contains(place!.city!))) place!.city!,
-      if (!confirmed) '建议 · 置信 ${v.confidence}',
-    ].join(' · ');
-    return Opacity(
-      opacity: medium ? 0.65 : 1,
-      child: InkWell(
-        onTap: () => _showActions(context, ref),
-        borderRadius: BorderRadius.circular(10),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(
-                width: 48,
-                child: Column(
-                  children: [
-                    Text(fmt.format(v.startedAt),
-                        style: TextStyle(fontSize: 12, color: cs.onSurface)),
-                    Text(fmt.format(v.endedAt),
-                        style: TextStyle(
-                            fontSize: 12, color: cs.onSurfaceVariant)),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              Container(
-                width: 12,
-                height: 12,
-                margin: const EdgeInsets.only(top: 3),
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: confirmed ? cs.primary : Colors.transparent,
-                  border: Border.all(color: cs.primary, width: 2),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(name,
-                        style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
-                            fontStyle:
-                                confirmed ? FontStyle.normal : FontStyle.italic,
-                            color: cs.onSurface)),
-                    Text(sub,
-                        style: TextStyle(
-                            fontSize: 12, color: cs.onSurfaceVariant)),
-                  ],
-                ),
-              ),
-              Icon(Icons.more_horiz_rounded, color: cs.outline, size: 20),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Future<void> _showActions(BuildContext context, WidgetRef ref) async {
-    final engine = ref.read(visitEngineProvider);
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      useRootNavigator: true,
-      builder: (_) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+    final text = Theme.of(context).textTheme;
+    final small = text.bodySmall?.copyWith(color: cs.onSurfaceVariant);
+    final city = stay.place?.city ?? '';
+    final readOnly = ref.watch(viewOnlyProvider);
+    return InkWell(
+      onTap: () =>
+          readOnly ? _showOnMap(context, ref) : _openActions(context, ref),
+      borderRadius: BorderRadius.circular(10),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ListTile(
-              title: Text(place?.name ?? '未知地点',
-                  style: const TextStyle(fontWeight: FontWeight.w600)),
-              subtitle: Text(
-                  '${DateFormat('MM-dd HH:mm').format(v.startedAt)} → '
-                  '${DateFormat('HH:mm').format(v.endedAt)} · ${v.pointCount} 个定位点 · 半径 ${v.radius.round()} m'),
+            SizedBox(
+              width: 48,
+              child: Column(children: [
+                Text(_short(visit.startedAt), style: text.bodySmall),
+                Text(_short(visit.endedAt), style: small),
+              ]),
             ),
-            if (v.status != 1)
-              ListTile(
-                leading: const Icon(Icons.check_circle_outline_rounded),
-                title: const Text('确认到访'),
-                onTap: () => Navigator.pop(context, 'confirm'),
+            const SizedBox(width: 8),
+            Container(
+              width: 12,
+              height: 12,
+              margin: const EdgeInsets.only(top: 3),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: stay.confirmed ? cs.primary : null,
+                border: Border.all(color: cs.primary, width: 2),
               ),
-            ListTile(
-              leading: const Icon(Icons.drive_file_rename_outline_rounded),
-              title: const Text('重命名地点'),
-              onTap: () => Navigator.pop(context, 'rename'),
             ),
-            ListTile(
-              leading: const Icon(Icons.merge_rounded),
-              title: const Text('归入已有地点'),
-              onTap: () => Navigator.pop(context, 'assign'),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(stay.name,
+                      style: text.titleSmall
+                          ?.copyWith(fontWeight: FontWeight.w600)),
+                  Text(
+                    [
+                      fmtDuration(
+                          visit.endedAt.difference(visit.startedAt)),
+                      if (city.isNotEmpty && !stay.name.contains(city)) city,
+                      if (stay.unsure) '不太确定',
+                    ].join(' · '),
+                    style: small,
+                  ),
+                ],
+              ),
             ),
-            ListTile(
-              leading: const Icon(Icons.map_outlined),
-              title: const Text('在地图上查看'),
-              onTap: () => Navigator.pop(context, 'map'),
-            ),
-            ListTile(
-              leading: Icon(Icons.delete_outline_rounded,
-                  color: Theme.of(context).colorScheme.error),
-              title: Text('删除（不再建议）',
-                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
-              onTap: () => Navigator.pop(context, 'delete'),
-            ),
+            if (!readOnly)
+              Icon(Icons.more_horiz_rounded, color: cs.outline, size: 20),
           ],
         ),
       ),
     );
-    if (action == null || !context.mounted) return;
-    switch (action) {
-      case 'confirm':
-        await engine.confirm(v.id);
-        onChanged();
-      case 'delete':
-        await engine.remove(v.id);
-        onChanged();
-      case 'map':
-        ref.read(mapFocusProvider.notifier).state =
-            (lat: v.lat, lng: v.lng, zoom: 16);
-        if (context.mounted) context.go('/');
-      case 'rename':
-        final ctrl = TextEditingController(
-            text: place == null || place!.name.endsWith('未命名地点')
-                ? ''
-                : place!.name);
+  }
+
+  void _showOnMap(BuildContext context, WidgetRef ref) {
+    ref.read(mapFocusProvider.notifier).state =
+        (lat: visit.lat, lng: visit.lng, zoom: 16);
+    context.go('/');
+  }
+
+  Future<void> _openActions(BuildContext context, WidgetRef ref) async {
+    final act = await showAppSheet<_Act>(
+      context: context,
+      title: stay.name,
+      builder: (context) {
+        final error = Theme.of(context).colorScheme.error;
+        Widget item(IconData icon, String label, _Act act, [Color? color]) =>
+            ListTile(
+              leading: Icon(icon, color: color),
+              title: Text(label, style: TextStyle(color: color)),
+              onTap: () => Navigator.of(context).pop(act),
+            );
+        final v = visit;
+        String full(DateTime t) => '${t.month}月${t.day}日 ${_clock(t)}';
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Text(
+                  '${full(v.startedAt)} 到 '
+                  '${_dateOf(v.startedAt) == _dateOf(v.endedAt) ? _clock(v.endedAt) : full(v.endedAt)}',
+                  style: Theme.of(context).textTheme.bodySmall),
+            ),
+            if (!stay.confirmed)
+              item(Icons.check_circle_outline_rounded, '确认来过这里',
+                  _Act.confirm),
+            item(Icons.drive_file_rename_outline_rounded, '给地点起名',
+                _Act.name),
+            item(Icons.merge_rounded, '归到别的地点', _Act.assign),
+            item(Icons.map_outlined, '在地图上看', _Act.map),
+            item(Icons.delete_outline_rounded, '删除，以后不再提', _Act.delete,
+                error),
+          ],
+        );
+      },
+    );
+    if (act == null || !context.mounted) return;
+    final engine = ref.read(visitEngineProvider);
+    switch (act) {
+      case _Act.confirm:
+        await engine.confirm(visit);
+      case _Act.name:
         final name = await showDialog<String>(
-          context: context,
-          builder: (dctx) => AlertDialog(
-            title: const Text('地点名称'),
-            content: TextField(
-              controller: ctrl,
-              autofocus: true,
-              decoration: const InputDecoration(hintText: '家 / 公司 / 常去的咖啡馆…'),
-              onSubmitted: (s) => Navigator.pop(dctx, s),
-            ),
-            actions: [
-              TextButton(
-                  onPressed: () => Navigator.pop(dctx),
-                  child: const Text('取消')),
-              FilledButton(
-                  onPressed: () => Navigator.pop(dctx, ctrl.text),
-                  child: const Text('保存')),
-            ],
-          ),
-        );
-        if (name == null || name.trim().isEmpty) return;
-        if (place != null) {
-          await engine.renamePlace(place!.id, name);
-          if (v.status != 1) await engine.confirm(v.id);
-        } else {
-          final db = ref.read(dbProvider);
-          final id = await db.insertPlace(PlacesCompanion.insert(
-            name: name.trim(),
-            lat: v.lat,
-            lng: v.lng,
-            source: const Value(1),
-            createdAt: DateTime.now(),
-          ));
-          await engine.assignPlace(v.id, id);
-        }
-        onChanged();
-      case 'assign':
-        final candidates = places.values
-            .where((p) => p.id != v.placeId)
-            .toList()
-          ..sort((a, b) => PointFilter.haversineMeters(v.lat, v.lng, a.lat, a.lng)
-              .compareTo(PointFilter.haversineMeters(v.lat, v.lng, b.lat, b.lng)));
-        if (candidates.isEmpty) {
-          if (context.mounted) {
-            ScaffoldMessenger.of(context)
-                .showSnackBar(const SnackBar(content: Text('还没有其他地点')));
-          }
-          return;
-        }
-        final picked = await showModalBottomSheet<Place>(
-          context: context,
-          useRootNavigator: true,
-          builder: (_) => SafeArea(
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                for (final p in candidates.take(30))
-                  ListTile(
-                    leading: Icon(p.source == 1
-                        ? Icons.place_rounded
-                        : Icons.place_outlined),
-                    title: Text(p.name),
-                    subtitle: Text(
-                        '${formatKm(PointFilter.haversineMeters(v.lat, v.lng, p.lat, p.lng))} 外'
-                        '${p.city != null ? ' · ${p.city}' : ''}'),
-                    onTap: () => Navigator.pop(context, p),
-                  ),
-              ],
-            ),
-          ),
-        );
-        if (picked == null) return;
-        await engine.assignPlace(v.id, picked.id);
-        onChanged();
+            context: context,
+            builder: (_) => _NameDialog(
+                stay.name.endsWith(kUnnamedPlace) ? '' : stay.name));
+        if (name != null) await engine.namePlace(visit, name);
+      case _Act.assign:
+        final place = await _pickPlace(context, ref);
+        if (place != null) await engine.assignPlace(visit, place.id);
+      case _Act.map:
+        _showOnMap(context, ref);
+      case _Act.delete:
+        final gone = [visit, ...stay.twins];
+        final messenger = ScaffoldMessenger.of(context);
+        await engine.remove(gone);
+        messenger.showSnackBar(SnackBar(
+          content: const Text('删掉了，以后不再提'),
+          action: SnackBarAction(
+              label: '撤销', onPressed: () => engine.remove(gone, undo: true)),
+        ));
     }
   }
+
+  Future<Place?> _pickPlace(BuildContext context, WidgetRef ref) async {
+    double away(Place p) =>
+        haversineMeters(visit.lat, visit.lng, p.lat, p.lng);
+    final near = [
+      for (final p in await ref.read(dbProvider).namedPlaces())
+        if (p.id != visit.placeId) p
+    ]..sort((a, b) => away(a).compareTo(away(b)));
+    if (!context.mounted) return null;
+    if (near.isEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('还没有别的有名字的地点')));
+      return null;
+    }
+    return showAppSheet<Place>(
+      context: context,
+      title: '归到哪个地点',
+      builder: (context) => Column(children: [
+        for (final p in near.take(30))
+          ListTile(
+            leading: Icon(
+                p.source == 1 ? Icons.place_rounded : Icons.place_outlined),
+            title: Text(p.name),
+            subtitle: Text([
+              '${fmtDistance(away(p))} 外',
+              if (p.city?.isNotEmpty ?? false) p.city!,
+            ].join(' · ')),
+            onTap: () => Navigator.of(context).pop(p),
+          ),
+      ]),
+    );
+  }
+}
+
+/// 问地点叫什么，返回去掉首尾空格的名字；没填、取消都是 null。
+class _NameDialog extends StatefulWidget {
+  const _NameDialog(this.initial);
+  final String initial;
+
+  @override
+  State<_NameDialog> createState() => _NameDialogState();
+}
+
+class _NameDialogState extends State<_NameDialog> {
+  late final _name = TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  void _done() {
+    final name = _name.text.trim();
+    Navigator.of(context).pop(name.isEmpty ? null : name);
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        scrollable: true,
+        title: const Text('这个地点叫什么'),
+        content: TextField(
+          controller: _name,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: '家 / 公司 / 常去的咖啡馆…'),
+          onSubmitted: (_) => _done(),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('取消')),
+          FilledButton(onPressed: _done, child: const Text('保存')),
+        ],
+      );
 }
 
 class _LegTile extends StatelessWidget {
-  final _LegItem leg;
   const _LegTile(this.leg);
+  final _Leg leg;
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final mode = travelModeLabel(leg.kmh);
-    final icon = switch (mode) {
-      '步行' => Icons.directions_walk_rounded,
-      '骑行' => Icons.directions_bike_rounded,
-      '驾车' => Icons.directions_car_rounded,
-      _ => Icons.train_rounded,
-    };
+    final took = leg.to.difference(leg.at);
+    final mode = travelModeLabel(leg.meters / 1000 / (took.inSeconds / 3600));
     return Padding(
       padding: const EdgeInsets.fromLTRB(56, 2, 0, 2),
-      child: Row(
-        children: [
-          Container(
-            width: 12,
-            alignment: Alignment.center,
-            child: Container(width: 2, height: 28, color: cs.outlineVariant),
+      child: Row(children: [
+        Container(
+          width: 12,
+          alignment: Alignment.center,
+          child: Container(width: 2, height: 28, color: cs.outlineVariant),
+        ),
+        const SizedBox(width: 12),
+        Icon(
+            switch (mode) {
+              '步行' => Icons.directions_walk_rounded,
+              '骑行' => Icons.directions_bike_rounded,
+              '驾车' => Icons.directions_car_rounded,
+              _ => Icons.train_rounded,
+            },
+            size: 16,
+            color: cs.onSurfaceVariant),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            '$mode ${fmtDistance(leg.meters)} · ${fmtDuration(took)}',
+            style: Theme.of(context)
+                .textTheme
+                .bodySmall
+                ?.copyWith(color: cs.onSurfaceVariant),
           ),
-          const SizedBox(width: 12),
-          Icon(icon, size: 16, color: cs.onSurfaceVariant),
-          const SizedBox(width: 6),
-          Text(
-            '$mode ${formatKm(leg.meters)} · ${formatDuration(leg.duration)}',
-            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
-          ),
-        ],
-      ),
+        ),
+      ]),
     );
   }
 }
 
-class _JournalTile extends StatelessWidget {
-  final JournalEntry j;
-  const _JournalTile(this.j);
+class _NoteTile extends ConsumerWidget {
+  const _NoteTile(this.entry);
+  final JournalEntry entry;
+
   @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(56, 4, 0, 4),
-      child: Row(
-        children: [
-          Icon(Icons.auto_stories_rounded, size: 16, color: cs.tertiary),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              '${DateFormat('HH:mm').format(j.time)}  ${j.title}',
-              style: TextStyle(fontSize: 13, color: cs.onSurface),
-              overflow: TextOverflow.ellipsis,
+  Widget build(BuildContext context, WidgetRef ref) => InkWell(
+        onTap: () => openJournalDetail(context, ref, entry),
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 48),
+          padding: const EdgeInsets.only(left: 56),
+          child: Row(children: [
+            Icon(Icons.auto_stories_rounded,
+                size: 16, color: Theme.of(context).colorScheme.tertiary),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text('${_clock(entry.time)}  ${entry.title}',
+                  overflow: TextOverflow.ellipsis),
             ),
-          ),
-        ],
-      ),
-    );
-  }
+          ]),
+        ),
+      );
 }

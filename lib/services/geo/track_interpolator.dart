@@ -32,7 +32,7 @@ class TrackInterpolator {
     final before = await (db.select(db.trackPoints)
           ..where((p) =>
               p.time.isBetweenValues(lo, t) &
-              p.flags.equals(0))
+              p.flags.bitwiseAnd(const Constant(1)).equals(0))
           ..orderBy([(p) => OrderingTerm.desc(p.time)])
           ..limit(1))
         .getSingleOrNull();
@@ -40,7 +40,7 @@ class TrackInterpolator {
           ..where((p) =>
               p.time.isBiggerThanValue(t) &
               p.time.isSmallerOrEqualValue(hi) &
-              p.flags.equals(0))
+              p.flags.bitwiseAnd(const Constant(1)).equals(0))
           ..orderBy([(p) => OrderingTerm.asc(p.time)])
           ..limit(1))
         .getSingleOrNull();

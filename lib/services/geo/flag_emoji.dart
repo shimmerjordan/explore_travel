@@ -49,6 +49,16 @@ String? isoCodeFor(String countryName) {
   return best;
 }
 
+/// 同一个国家，地名服务和各份边界数据写法不一（日本、Japan）。统一成 [kContinents] 里
+/// 的名字，表里没有的原样返回。
+String countryNameFor(String anyName) =>
+    _nameByCode[isoCodeFor(anyName)] ?? anyName;
+
+final _nameByCode = {
+  for (final list in kContinents.values)
+    for (final c in list) c.code: c.name,
+};
+
 Map<String, String> _build() {
   final m = <String, String>{};
   for (final list in kContinents.values) {

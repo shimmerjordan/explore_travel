@@ -25,7 +25,6 @@ import '../../services/group/group_service.dart';
 import '../../services/group/group_sync_controller.dart';
 import '../../services/heat/heat3d_camera.dart';
 import '../../services/heat/heat_source.dart';
-import '../../services/heat/heat_tile_provider.dart';
 import '../../services/map/fog_tile_layer.dart';
 import '../../services/map/tile_providers.dart';
 import '../common/failure.dart';
@@ -223,68 +222,25 @@ class _MapScreenState extends ConsumerState<MapScreen>
     });
   }
 
-  bool _tiltBusy = false;
-
-  /// Non-null while the map is in 3D heat mode (the live-tile overlay is up).
-  HeatSnapshot? _tiltHeat;
+  /// 不为空就是在 3D 热图里。
   Heat3DCamera? _tiltCam;
 
-  /// 「热图」＝3D 地图模式（Google Maps 式实时瓦片 3D）：加载热度索引，
-  /// 用当前 2D 相机初始化 3D 相机，然后把整个地图切给 Heat3DView——
-  /// 瓦片在 3D 里按需流式加载，不再抓快照。
-  Future<void> _enterHeat3D() async {
-    if (_tiltBusy || _tiltHeat != null) return;
-    setState(() => _tiltBusy = true);
-    try {
-      final s = ref.read(settingsProvider);
-      final db = ref.read(dbProvider);
-      final layerIds = (await db.allLayers())
-          .where((l) => l.visible)
-          .map((l) => l.id)
-          .toList();
-      final win = heatTimeWindow(s);
-      final snap = await loadHeatSnapshot(
-        db: db,
-        layerIds: layerIds,
-        mapProvider: s.mapProvider,
-        style: HeatStyle(
-            palette: s.heatPalette,
-            exposure: s.heatExposure,
-            width: s.heatWidth),
-        from: win.$1,
-        to: win.$2,
-        includeFog: s.heatFogBaseline,
-      );
-      if (!mounted) return;
-      final cam = _mapCtrl.camera;
-      final c = cam.center;
-      setState(() {
-        _tiltHeat = snap;
-        _tiltCam = Heat3DCamera(
-          centerX01: HeatIndex.lngToWorldX(c.longitude),
-          centerY01: HeatIndex.latToWorldY(c.latitude),
+  /// 「热图」＝3D 地图模式：用现在的相机起步，把整个地图交给 [Heat3DView]，走过的路和
+  /// 瓦片都由它自己读。
+  void _enterHeat3D() {
+    final cam = _mapCtrl.camera;
+    setState(() => _tiltCam = Heat3DCamera(
+          centerX01: HeatIndex.lngToWorldX(cam.center.longitude),
+          centerY01: HeatIndex.latToWorldY(cam.center.latitude),
           zoom: cam.zoom,
           viewport: Size(cam.nonRotatedSize.x, cam.nonRotatedSize.y),
-        );
-      });
-    } catch (e, st) {
-      debugPrint('[HEAT] enter 3D failed: $e\n$st');
-      // TopToast 没有动作按钮（它就是为了不挤走 FAB/底栏才存在的），
-      // 所以「怎么重试」只能写进话里。
-      if (mounted) {
-        TopToast.show(context,
-            '${failureMessage('打开 3D 热图', e)}。再点一次火苗按钮可重试');
-      }
-    } finally {
-      if (mounted) setState(() => _tiltBusy = false);
-    }
+        ));
   }
 
   /// Leaving 3D: the 2D map lands exactly where the 3D camera was.
   void _exitHeat3D(double lat, double lng, double zoom) {
     if (!mounted) return;
     setState(() {
-      _tiltHeat = null;
       _tiltCam = null;
     });
     try {
@@ -793,7 +749,7 @@ class _MapScreenState extends ConsumerState<MapScreen>
       floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
       // Scaffold chrome floats ABOVE the body stack, so the 3D heat overlay
       // can't cover it — hide it outright while the 3D mode is up.
-      floatingActionButton: _tiltHeat != null
+      floatingActionButton: _tiltCam != null
           ? null
           : _CenterRecFab(
         recording: recording,
@@ -831,7 +787,7 @@ class _MapScreenState extends ConsumerState<MapScreen>
           }
         },
       ),
-      bottomNavigationBar: _tiltHeat != null
+      bottomNavigationBar: _tiltCam != null
           ? null
           : _BottomNav(
               onJournal: _showNearbyJournals,
@@ -1286,12 +1242,8 @@ class _MapScreenState extends ConsumerState<MapScreen>
                 // 热图＝3D 地图模式：一点就切入 3D 热力山脊（人生点点式），
                 // 长按打开样式面板（色板 / 曝光 / 粗细 / 时间范围）。
                 _MapChip(
-                  icon: _tiltBusy
-                      ? Icons.hourglass_top_rounded
-                      : Icons.local_fire_department_rounded,
-                  label: _tiltBusy ? '热图…' : null,
-                  semanticLabel:
-                      _tiltBusy ? '正在生成 3D 热力图' : '进入 3D 热力图',
+                  icon: Icons.local_fire_department_rounded,
+                  semanticLabel: '进入 3D 热力图',
                   longPressHint: '调整热图样式',
                   onTap: _enterHeat3D,
                   onLongPress: () => showHeatStyleSheet(context),
@@ -1542,11 +1494,10 @@ class _MapScreenState extends ConsumerState<MapScreen>
               ),
             ),
           // ── 3D 热图模式：实时瓦片 3D 地图，全屏覆盖（FAB/底栏此时隐藏）。──
-          if (_tiltCam != null && _tiltHeat != null)
+          if (_tiltCam != null)
             Positioned.fill(
               child: Heat3DView(
                 initialCamera: _tiltCam!,
-                heat: _tiltHeat!,
                 onExit: _exitHeat3D,
               ),
             ),

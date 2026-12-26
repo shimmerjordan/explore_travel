@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:explore_journal/services/heat/heat_palette.dart';
 import 'package:explore_journal/services/heat/heat_source.dart';
 import 'package:explore_journal/services/heat/heat_tile_provider.dart';
+import 'package:explore_journal/services/map/fog_raster.dart' show TrailWidth;
 
 /// Rasterises real heat tiles (needs the engine, hence `tester.runAsync`).
 void main() {
@@ -22,7 +23,6 @@ void main() {
       lut: HeatPalette.byIndex(palette).lut(),
       exposure: exposure,
       width: width,
-      generation: 1,
     );
   }
 
@@ -56,7 +56,7 @@ void main() {
         for (var i = 0; i <= 10; i++)
           (latMid, lngLeft + (lngRight - lngLeft) * i / 10, i * 20),
       ]);
-      final img = await bakeHeatTileForTest(s, tx, ty, z, dim);
+      final img = await bakeHeatTile(s, tx, ty, z, dim);
       final px = await pixels(img);
       // Middle row, middle column: painted.
       expect(alphaAt(px, dim, 128, 128), greaterThan(0));
@@ -83,9 +83,9 @@ void main() {
             for (var i = 0; i <= 10; i++)
               (latMid, lngLeft + (lngRight - lngLeft) * i / 10, t0 + i * 20),
           ];
-      final once = await pixels(await bakeHeatTileForTest(
+      final once = await pixels(await bakeHeatTile(
           snap(walk(0)), tx, ty, z, dim));
-      final twice = await pixels(await bakeHeatTileForTest(
+      final twice = await pixels(await bakeHeatTile(
           snap([...walk(0), ...walk(10000)]), tx, ty, z, dim));
       // Intensity byte drives the LUT; more passes → later LUT entry →
       // brighter (higher luminance) at the line centre.
@@ -102,17 +102,39 @@ void main() {
     await tester.runAsync(() async {
       final s = snap([(30.0, 104.0, 0)]);
       final (tx, ty) = tileOf(40.0, 116.0, 12);
-      final img = await bakeHeatTileForTest(s, tx, ty, 12, 256);
+      final img = await bakeHeatTile(s, tx, ty, 12, 256);
       final px = await pixels(img);
       expect(px.every((b) => b == 0), isTrue);
     });
   });
 
-  test('stroke width grows with zoom and is clamped', () {
-    expect(heatStrokePx(14, 1.0), 3.0);
-    expect(heatStrokePx(16, 1.0), 12.0);
-    expect(heatStrokePx(10, 1.0), 1.0); // floor
-    expect(heatStrokePx(20, 1.0), 14.0); // cap
-    expect(heatStrokePx(14, 2.0), 6.0);
+  testWidgets('a road is as wide here as the corridor it opens in the fog',
+      (tester) async {
+    await tester.runAsync(() async {
+      const dim = 256;
+      for (final z in [12, 14, 16, 17]) {
+        final (tx, ty) = tileOf(30.0, 104.0, z);
+        final n = 1 << z;
+        final lat = HeatIndex.worldYToLat((ty + 0.5) / n);
+        final lng0 = HeatIndex.worldXToLng((tx + 0.1) / n);
+        final lng1 = HeatIndex.worldXToLng((tx + 0.9) / n);
+        final steps = z < 14 ? 100 : 40; // 每一步都在能连线的距离以内
+        final px = await pixels(await bakeHeatTile(
+            snap([
+              for (var i = 0; i <= steps; i++)
+                (lat, lng0 + (lng1 - lng0) * i / steps, i * 60),
+            ]),
+            tx,
+            ty,
+            z,
+            dim));
+        var painted = 0;
+        for (var y = 0; y < dim; y++) {
+          if (alphaAt(px, dim, 128, y) > 0) painted++;
+        }
+        expect(painted, closeTo(2 * TrailWidth.radiusAt(z.toDouble()), 1.6),
+            reason: 'z$z');
+      }
+    });
   });
 }

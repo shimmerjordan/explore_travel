@@ -5,7 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../models/models.dart';
-import '../map/cached_tile_provider.dart' show mapTileCacheManager;
+import '../map/cached_tile_provider.dart' show cachedTileBytes;
 import '../map/tile_providers.dart' show rasterTileUrl;
 import 'heat_source.dart';
 import 'heat_tile_provider.dart' show bakeHeatTile;
@@ -40,13 +40,10 @@ class Tile3DEngine extends ChangeNotifier {
     this.ovitalUrl,
   }) : _heat = heat;
 
+  /// 已经画好的瓦片先留着，新的一张张烘好再换下来，换样式时不会整屏一闪。
   set heat(HeatSnapshot snap) {
     if (identical(snap, _heat)) return;
     _heat = snap;
-    for (final img in _heatTiles.values) {
-      img.dispose();
-    }
-    _heatTiles.clear();
     _heatFailed.clear();
     notifyListeners();
   }
@@ -56,7 +53,7 @@ class Tile3DEngine extends ChangeNotifier {
   static const int _cap = 240;
 
   final _baseTiles = <int, ui.Image>{};
-  final _heatTiles = <int, ui.Image>{};
+  final _heatTiles = <int, (ui.Image, HeatSnapshot)>{};
   final _pendingBase = <int>{};
   final _pendingHeat = <int>{};
   final _baseFailed = <int, DateTime>{};
@@ -74,11 +71,11 @@ class Tile3DEngine extends ChangeNotifier {
     _used
       ..clear()
       ..addAll(tiles.map((t) => _key(t.z, t.x, t.y)));
-    _evict(_baseTiles);
-    _evict(_heatTiles);
+    _evict(_baseTiles, (img) => img.dispose());
+    _evict(_heatTiles, (tile) => tile.$1.dispose());
   }
 
-  void _evict(Map<int, ui.Image> cache) {
+  void _evict<T>(Map<int, T> cache, void Function(T) dispose) {
     if (cache.length <= _cap) return;
     final victims = <int>[];
     for (final k in cache.keys) {
@@ -86,7 +83,7 @@ class Tile3DEngine extends ChangeNotifier {
       if (cache.length - victims.length <= _cap) break;
     }
     for (final k in victims) {
-      cache.remove(k)?.dispose();
+      dispose(cache.remove(k) as T);
     }
   }
 
@@ -133,32 +130,37 @@ class Tile3DEngine extends ChangeNotifier {
     return null;
   }
 
-  /// Cached heat glow tile, or null (bake kicked off). Empty snapshots bake
-  /// nothing.
+  /// Cached heat glow tile (possibly of the previous snapshot, while the
+  /// current one bakes), or null. Empty snapshots bake nothing.
   ui.Image? heatTile(int z, int x, int y) {
     if (_heat.isEmpty) return null;
     final k = _key(z, x, y);
-    final img = _heatTiles.remove(k);
-    if (img != null) {
-      _heatTiles[k] = img;
-      return img;
+    final have = _heatTiles.remove(k);
+    if (have != null) _heatTiles[k] = have; // LRU touch
+    if (!identical(have?.$2, _heat) &&
+        !_heatFailed.contains(k) &&
+        _pendingHeat.add(k)) {
+      _bake(z, x, y, k, _heat);
     }
-    if (_pendingHeat.contains(k) || _heatFailed.contains(k)) return null;
-    _pendingHeat.add(k);
-    final snap = _heat;
-    bakeHeatTile(snap, x, y, z, 256).then((image) {
-      _pendingHeat.remove(k);
+    return have?.$1;
+  }
+
+  Future<void> _bake(int z, int x, int y, int k, HeatSnapshot snap) async {
+    try {
+      final image = await bakeHeatTile(snap, x, y, z, 256);
       if (_disposed || !identical(snap, _heat)) {
         image.dispose();
-        return;
+      } else {
+        _heatTiles.remove(k)?.$1.dispose();
+        _heatTiles[k] = (image, snap);
       }
-      _heatTiles[k] = image;
-      notifyListeners();
-    }).catchError((Object e) {
-      _pendingHeat.remove(k);
+    } catch (e) {
+      debugPrint('[HEAT3D] bake $z/$x/$y failed: $e');
       _heatFailed.add(k);
-    });
-    return null;
+    }
+    _pendingHeat.remove(k);
+    // 烘的时候样式又变了的话，这一下重画会按新样式再要一次。
+    if (!_disposed) notifyListeners();
   }
 
   void _fetchBase(int z, int x, int y, int k) {
@@ -189,8 +191,7 @@ class Tile3DEngine extends ChangeNotifier {
           bytes = Uint8List.fromList(r.data ?? const []);
         } else {
           // Same persistent cache as the 2D map — shared offline coverage.
-          final f = await mapTileCacheManager.getSingleFile(url);
-          bytes = await f.readAsBytes();
+          bytes = await cachedTileBytes(url);
         }
         if (bytes.isEmpty) throw StateError('empty tile');
         final img = await decodeImageFromList(bytes);
@@ -216,7 +217,7 @@ class Tile3DEngine extends ChangeNotifier {
     for (final img in _baseTiles.values) {
       img.dispose();
     }
-    for (final img in _heatTiles.values) {
+    for (final (img, _) in _heatTiles.values) {
       img.dispose();
     }
     _baseTiles.clear();

@@ -91,6 +91,26 @@ class Heat3DCamera {
     return Offset(viewport.width / 2 + rx * s, viewport.height / 2 + camY * s);
   }
 
+  /// [project] 的整张网格版，返回 x0, y0, x1, y1…：每行 [w] 个顶点，第 (x, y) 个在
+  /// ([mx] + x·[step], [my] + y·[step])，高 [heights]×[hMax]。每帧要投十几万个顶点，三角
+  /// 函数只能算一遍，也不能一个顶点造一个对象。
+  Float32List projectGrid(double mx, double my, double step, int w,
+      Float32List heights, double hMax) {
+    final cosP = math.cos(_pitchRad), sinP = math.sin(_pitchRad);
+    final cosY = math.cos(_yawRad), sinY = math.sin(_yawRad);
+    final cx = viewport.width / 2, cy = viewport.height / 2, f = focal;
+    final out = Float32List(heights.length * 2);
+    for (var k = 0; k < heights.length; k++) {
+      final x = mx + k % w * step, y = my + k ~/ w * step;
+      final h = heights[k] * hMax;
+      final ry = x * sinY + y * cosY;
+      final s = f / (f - ry * sinP - h * cosP);
+      out[2 * k] = cx + (x * cosY - y * sinY) * s;
+      out[2 * k + 1] = cy + (ry * cosP - h * sinP) * s;
+    }
+    return out;
+  }
+
   /// Screen px → ground model px (h = 0), or null past the horizon / beyond
   /// the [farW] fog line (an anchor there would fling the camera to infinity).
   ({double mx, double my})? unproject(Offset screen) {

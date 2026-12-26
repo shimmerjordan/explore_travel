@@ -1,4 +1,3 @@
-import 'dart:typed_data';
 import 'dart:ui' show SemanticsAction, SemanticsFlag;
 
 import 'package:drift/native.dart';
@@ -6,7 +5,6 @@ import 'package:explore_journal/app/providers.dart';
 import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/main.dart';
 import 'package:explore_journal/services/heat/heat3d_camera.dart';
-import 'package:explore_journal/services/heat/heat_source.dart';
 import 'package:explore_journal/ui/common/empty_state.dart';
 import 'package:explore_journal/ui/common/app_theme.dart';
 import 'package:explore_journal/ui/common/pixel.dart';
@@ -14,6 +12,7 @@ import 'package:explore_journal/ui/heat/heat_tilt_screen.dart';
 import 'package:explore_journal/ui/home/home_screen.dart';
 import 'package:explore_journal/ui/map/map_screen.dart';
 import 'package:explore_journal/ui/playback/playback_screen.dart';
+import 'package:explore_journal/ui/playback/replay_player.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -204,35 +203,28 @@ void main() {
     await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
     await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
 
-    // 进播放器：传输栏（播放/暂停、倍率、进度条）与导出按钮。
+    // 进播放器，点进来就开始放。
     await tester.tap(find.byType(ListTile).first);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
     await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
-    expect(find.bySemanticsLabel('播放回放'), findsOneWidget);
+    for (final name in ['暂停', '跟着走', '更多']) {
+      expect(find.byTooltip(name), findsOneWidget);
+    }
     expect(find.bySemanticsLabel(RegExp('^播放速度 ')), findsOneWidget);
-    // 顶栏那几颗按钮走 IconButton 的 tooltip（读屏也读 tooltip），不是 label。
-    expect(find.byTooltip('导出视频'), findsOneWidget);
-    expect(find.byTooltip('停止跟随'), findsOneWidget); // 进来默认就在跟随
     handle.dispose();
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
   });
 
   // ══════════════════════════════════════════════════════════════════════
   // 3D 热力图：标签 + 系统「移除动画」
   // ══════════════════════════════════════════════════════════════════════
 
-  /// 一份空快照就够撑起这一屏（瓦片在测试里本来也拉不到）。
-  Heat3DView heatView(Heat3DCamera cam) => Heat3DView(
+  Heat3DView heatView(Heat3DCamera cam, {VoidCallback? onExit}) => Heat3DView(
         initialCamera: cam,
-        heat: HeatSnapshot(
-          index: HeatIndex.empty,
-          lut: Uint32List(256),
-          exposure: 1,
-          width: 1,
-          generation: 0,
-        ),
-        onExit: (_, __, ___) {},
+        onExit: (_, __, ___) => onExit?.call(),
       );
 
   Heat3DCamera heatCam() => Heat3DCamera(
@@ -241,8 +233,13 @@ void main() {
       zoom: 14,
       viewport: const Size(400, 800));
 
+  late AppDb heatDb;
+  setUp(() => heatDb = AppDb.forTesting(NativeDatabase.memory()));
+  tearDown(() => heatDb.close());
+
   Widget heatHost(Widget child, {bool disableAnimations = false}) =>
       ProviderScope(
+        overrides: [dbProvider.overrideWithValue(heatDb)],
         child: MaterialApp(
           home: MediaQuery(
             data: MediaQueryData(disableAnimations: disableAnimations),
@@ -274,6 +271,17 @@ void main() {
             .hasAction(SemanticsAction.tap),
         isTrue);
     handle.dispose();
+  });
+
+  testWidgets('3D 热力图：返回键退回平面地图，页面本身不退', (tester) async {
+    var exits = 0;
+    await tester.pumpWidget(
+        heatHost(heatView(heatCam(), onExit: () => exits++)));
+    await tester.pump();
+    await tester.binding.handlePopRoute();
+    await tester.pump(const Duration(seconds: 1));
+    expect(exits, 1);
+    expect(find.byType(Heat3DView), findsOneWidget);
   });
 
   testWidgets('3D 热力图：系统「移除动画」时直接落到最终俯仰角', (tester) async {
