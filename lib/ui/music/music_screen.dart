@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../app/providers.dart';
 import '../../data/db/database.dart';
+import '../../services/group/group_session.dart' show GroupPhase;
 import '../../services/music/music_service.dart';
 import '../common/empty_state.dart';
 import '../common/failure.dart';
@@ -344,7 +345,9 @@ class _ShareButton extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final on = ref.watch(settingsProvider.select((s) => s.groupBroadcastMusic));
-    final inGroup = ref.watch(groupRunningProvider);
+    final phase = ref.watch(groupStatusProvider.select((s) => s.phase));
+    final inGroup =
+        phase == GroupPhase.online || phase == GroupPhase.connecting;
     return IconButton(
       icon: Icon(on && inGroup ? Icons.cast_connected : Icons.cast,
           color: on && inGroup ? Theme.of(context).status.success : null),

@@ -22,8 +22,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
-const { makeKeyPair, makeEntry, wsConnect } = require('./helpers');
-const { contentHash } = require('../server/lib/canonical');
+const { ALL, GroupClient, makeKeyPair, makeEntry } = require('./helpers');
+const { verifyEntry } = require('../server/lib/canonical');
 
 const BASE = process.env.E2E_BASE_URL;
 const CONTAINER = process.env.E2E_CONTAINER || '';
@@ -81,7 +81,7 @@ if (AUTH_MODE) {
         const r = await post(makeEntry(makeKeyPair(), { peerId: 'auth-ok' }), {
           authorization: `Bearer ${LB_TOKEN}`,
         });
-        assert.deepStrictEqual(await r.json(), { accepted: true, reason: '' });
+        assert.strictEqual((await r.json()).accepted, true);
       });
       await t.test('reads stay public', async () => {
         const r = await fetch(`${BASE}/entries`);
@@ -91,16 +91,12 @@ if (AUTH_MODE) {
 
     if (GROUP_TOKEN) {
       await t.test('WS without token refused, with token accepted', async () => {
-        await assert.rejects(
-          wsConnect(PORT, '/group/v1/ws?group=trip&peer=x1'),
-          /401/,
-        );
-        const ok = await wsConnect(
-          PORT,
-          `/group/v1/ws?group=trip&peer=x1&token=${encodeURIComponent(GROUP_TOKEN)}`,
-        );
+        await assert.rejects(GroupClient.join(PORT, 'trip', 'x1'), /401/);
+        const ok = await GroupClient.join(PORT, 'trip', 'x1', {
+          token: encodeURIComponent(GROUP_TOKEN),
+        });
         ok.close();
-        const info = await (await fetch(`${BASE}/group/v1/info`)).json();
+        const info = await (await fetch(`${BASE}/group/v2/info`)).json();
         assert.strictEqual(info.auth, true);
       });
     }
@@ -141,20 +137,15 @@ if (AUTH_MODE) {
     const kp = makeKeyPair();
 
     await t.test('Dart-signed vector accepted; JS-signed accepted', async () => {
-      assert.deepStrictEqual(await (await post(vec.entry)).json(), {
-        accepted: true,
-        reason: '',
-      });
+      assert.strictEqual((await (await post(vec.old.entry)).json()).accepted, true);
+      assert.strictEqual((await (await post(vec.now.entry)).json()).accepted, true);
       const mine = makeEntry(kp, {
         peerId: 'e2e-peer',
         displayName: 'E2E 测试员 ✓',
         globalKm2: 12345.6789012345,
         monthKm2: { '2026-06': 100.25, '2026-07': 0.0186378065 },
       });
-      assert.deepStrictEqual(await (await post(mine)).json(), {
-        accepted: true,
-        reason: '',
-      });
+      assert.strictEqual((await (await post(mine)).json()).accepted, true);
     });
 
     await t.test('GET /entries/{id} roundtrip is byte-exact', async () => {
@@ -166,18 +157,13 @@ if (AUTH_MODE) {
         '2026-06': 100.25,
         '2026-07': 0.0186378065,
       });
-      // And the canonical hash matches what a client would compute.
-      const idx = await (await fetch(`${BASE}/index`)).json();
-      const row = idx.entries.find((e) => e.peerId === 'e2e-peer');
-      assert.strictEqual(row.hash, contentHash(got));
-      const dartRow = idx.entries.find((e) => e.peerId === vec.entry.peerId);
-      assert.strictEqual(dartRow.hash, vec.contentHash);
+      assert.ok(verifyEntry(got));
     });
 
     await t.test('validation: malformed → 400, forged → 422, unknown → 404', async () => {
       assert.strictEqual((await post('not json')).status, 400);
       assert.strictEqual((await post({ peerId: 'x' })).status, 400);
-      assert.strictEqual((await post(vec.tampered)).status, 422);
+      assert.strictEqual((await post(vec.old.tampered)).status, 422);
       assert.strictEqual(
         (await fetch(`${BASE}/entries/nobody-here`)).status,
         404,
@@ -208,16 +194,17 @@ if (AUTH_MODE) {
       assert.match(fut.reason, /future/);
     });
 
-    await t.test('/monthly ordering + values', async () => {
-      const m = await (await fetch(`${BASE}/monthly/2026-07`)).json();
-      assert.ok(Array.isArray(m));
-      for (let i = 1; i < m.length; i++) assert.ok(m[i - 1].km2 >= m[i].km2);
-      const mine = m.find((r) => r.peerId === 'e2e-peer');
-      assert.strictEqual(mine.km2, 0.0186378065);
-      assert.strictEqual(
-        (await fetch(`${BASE}/monthly/not-a-month`)).status,
-        400,
-      );
+    await t.test('top list carries avatar ids; the avatar completes the entry', async () => {
+      const r = await fetch(`${BASE}/entries?top=1&me=${vec.now.entry.peerId}`);
+      const list = await r.json();
+      assert.strictEqual(r.headers.get('x-total-count'), '3');
+      assert.deepStrictEqual(list.map((e) => e.rank), [1, 3]);
+      const mine = list[1];
+      assert.ok(!('avatarBase64' in mine));
+      const pic = await fetch(`${BASE}/avatars/${mine.avatar}.jpg`);
+      assert.match(pic.headers.get('cache-control'), /immutable/);
+      const avatarBase64 = Buffer.from(await pic.arrayBuffer()).toString('base64');
+      assert.ok(verifyEntry({ ...mine, avatarBase64 }));
     });
 
     await t.test('ETag: second poll costs a 304', async () => {
@@ -233,46 +220,53 @@ if (AUTH_MODE) {
   });
 
   test('group relay through the container', async (t) => {
-    const a = await wsConnect(PORT, '/group/v1/ws?group=e2etrip&peer=aa');
-    const b = await wsConnect(PORT, '/group/v1/ws?group=e2etrip&peer=bb');
-    const c = await wsConnect(PORT, '/group/v1/ws?group=e2etrip&peer=cc');
-    const outsider = await wsConnect(PORT, '/group/v1/ws?group=elsewhere&peer=zz');
+    const a = await GroupClient.join(PORT, 'e2etrip', 'aa');
+    const b = await GroupClient.join(PORT, 'e2etrip', 'bb');
+    const c = await GroupClient.join(PORT, 'e2etrip', 'cc');
+    const outsider = await GroupClient.join(PORT, 'elsewhere', 'zz');
     t.after(() => [a, b, c, outsider].forEach((x) => x.close()));
 
-    await t.test('broadcast + targeted + isolation', async () => {
-      a.send('{"t":"hello","fid":"aa"}');
-      assert.strictEqual(await b.next(), '{"t":"hello","fid":"aa"}');
-      assert.strictEqual(await c.next(), '{"t":"hello","fid":"aa"}');
-      await assert.rejects(outsider.next(500), /timeout/);
-
-      a.send('@bb|{"t":"chat","d":{"text":"私聊"}}');
-      assert.strictEqual(await b.next(), '{"t":"chat","d":{"text":"私聊"}}');
-      await assert.rejects(c.next(500), /timeout/);
+    await t.test('broadcast + private + isolation, unicode byte-clean', async () => {
+      a.msg(ALL, 1, '你好🌍 émoji ✓');
+      assert.strictEqual((await a.next('ack')).cid, 1);
+      assert.strictEqual((await b.next('msg')).data, '你好🌍 émoji ✓');
+      assert.strictEqual((await c.next('msg')).data, '你好🌍 émoji ✓');
+      a.msg(b.welcome.me, 2, '私聊');
+      assert.strictEqual((await b.next('msg')).data, '私聊');
+      await c.none('msg', 500);
+      await outsider.none('msg', 100);
     });
 
-    await t.test('opaque 100 KB voice-sized frame relays intact', async () => {
-      const blob = 'v1|' + 'V'.repeat(100 * 1024);
-      b.send(blob);
-      const gotA = await a.next(5000);
-      const gotC = await c.next(5000);
-      assert.strictEqual(gotA.length, blob.length);
-      assert.strictEqual(gotA, blob);
-      assert.strictEqual(gotC, blob);
+    await t.test('latest state is kept for whoever comes later', async () => {
+      a.state(0, '旧名字');
+      a.state(0, '新名字');
+      await b.next('states');
+      const late = await GroupClient.join(PORT, 'e2etrip', 'late');
+      const { states } = await late.next('states');
+      assert.deepStrictEqual(states.map((s) => s.data), ['新名字']);
+      late.close();
     });
 
-    await t.test('unicode payload passes byte-clean', async () => {
-      const line = '{"t":"chat","d":{"text":"你好🌍 émoji ✓"}}';
-      c.send(line);
-      assert.strictEqual(await a.next(), line);
-      assert.strictEqual(await b.next(), line);
+    await t.test('a voice clip in 8 KB pieces arrives whole and in order', async () => {
+      const N = 24; // 60 s 语音约 180 KB
+      for (let i = 0; i < N; i++) b.msg(ALL, 100 + i, `${i}|${'V'.repeat(8000)}`);
+      for (let i = 0; i < N; i++) {
+        const m = await a.next('msg', 5000);
+        assert.strictEqual(parseInt(m.data, 10), i);
+        assert.strictEqual(m.data.length, 8000 + `${i}|`.length);
+      }
     });
 
     await t.test('/api/status reflects live relay counters', async () => {
       const s = await (await fetch(`${BASE}/api/status`)).json();
       assert.ok(s.modules.group.rooms >= 2);
       assert.ok(s.modules.group.clients >= 4);
-      assert.ok(s.modules.group.relayed >= 6);
-      assert.ok(s.modules.group.bytes >= 200 * 1024);
+      assert.ok(s.modules.group.messages >= 26);
+      assert.ok(s.modules.group.bytesOut >= 2 * 24 * 8000);
+    });
+
+    await t.test('old app gets 426', async () => {
+      assert.strictEqual((await fetch(`${BASE}/group/v1/info`)).status, 426);
     });
   });
 

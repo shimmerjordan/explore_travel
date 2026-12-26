@@ -14,6 +14,7 @@ import '../../app/providers.dart';
 import '../../core/prefs.dart';
 import '../../data/db/database.dart';
 import '../../services/geo/coord_converter.dart';
+import '../../services/group/group_session.dart' show groupColorOf;
 import '../../services/map/tile_providers.dart';
 import '../../services/playback/keep_awake.dart';
 import '../../services/playback/quick_video_encoder_sink.dart';
@@ -309,9 +310,7 @@ class _ReplayPlayerState extends ConsumerState<ReplayPlayer>
 
   Color _colorOf(ReplayTrack t, AppSettings s) => t.peerId == null
       ? layerColor(widget.layers[t.layerId])
-      : Color(s.peerColor(t.peerId!) ??
-          Colors.primaries[t.peerId!.hashCode % Colors.primaries.length]
-              .toARGB32());
+      : Color(s.peerColor(t.peerId!) ?? groupColorOf(t.peerId!));
 
   bool _shown(ReplayTrack t) => _showPeers || t.peerId == null;
 

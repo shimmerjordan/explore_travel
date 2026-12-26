@@ -1,20 +1,27 @@
-import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../app/providers.dart';
-import '../../services/leaderboard/leaderboard_contributors.dart';
 import '../../services/leaderboard/leaderboard_model.dart';
-import '../../services/leaderboard/leaderboard_service.dart';
+import '../../services/leaderboard/leaderboard_server.dart';
+import '../../services/stats/explored_area.dart';
 import '../about/about_screen.dart' show openServerGuide;
+import '../common/adaptive.dart';
 import '../common/empty_state.dart';
 import '../common/failure.dart';
+import '../common/format.dart';
 import '../common/pixel.dart';
+import '../common/setting_field.dart';
+import '../common/user_avatar.dart';
 
-/// Decentralised leaderboard screen — two tabs:
-///   * 全球榜  — sorted by `globalKm2` desc
-///   * 本月榜  — sorted by `monthKm2[current yyyy-MM]` desc
-///   * 关于    — explain the trust model + signing + community-PR flow
+/// 排行榜，按点亮的面积排。
+///
+/// 进来自己更新一次：算一遍自己的，填了服务器就和它来回同步一次。队友的成绩在组队时已经
+/// 合进来了。网页版只看云同步带来的，不算也不连：它手上的迷雾可能还没下完，算出来的小数
+/// 会把手机交的换掉。
 class LeaderboardScreen extends ConsumerStatefulWidget {
   const LeaderboardScreen({super.key});
   @override
@@ -22,600 +29,262 @@ class LeaderboardScreen extends ConsumerStatefulWidget {
 }
 
 class _LeaderboardScreenState extends ConsumerState<LeaderboardScreen> {
-  String _selectedMonth = _ymOf(DateTime.now());
-  bool _autoRefreshed = false;
-  bool _syncing = false;
+  /// 正在进行的是第几次。换了服务器地址会马上再来一次，先前那次的结果就不看了。
+  int _run = 0;
+  bool _busy = false;
+  Object? _trouble;
 
   @override
   void initState() {
     super.initState();
-    // Snapshot the user's current stats when the screen opens so the
-    // self row is live — BUT delay it past the route transition. The
-    // refresh walks every track point + every fog tile, easily 50–200 ms
-    // on a real device; running it inside the first frame blocks the
-    // 'press the tile → page slides in' animation and the user reads
-    // that as "卡一下". 500 ms is well past the standard 300 ms route
-    // animation, and the user can't see leaderboard data in that window
-    // anyway.
-    //
-    // Skip entirely if a fresh-enough self snapshot already exists
-    // (within 60 s) — repeated entries to the screen during one
-    // session should be instant.
-    Future.delayed(const Duration(milliseconds: 500), () async {
-      if (!mounted || _autoRefreshed) return;
-      _autoRefreshed = true;
-      final s = ref.read(settingsProvider);
-      if (s.leaderboardPrivateKey.isEmpty) return;
-      final svc = ref.read(leaderboardServiceProvider);
-      final mine =
-          svc.current.where((e) => e.peerId == s.selfPeerId).firstOrNull;
-      if (mine != null &&
-          DateTime.now().toUtc().difference(mine.statsAt) <
-              const Duration(seconds: 60)) {
-        return;
-      }
-      await _refreshSelf(silent: true);
+    if (kIsWeb) return;
+    // 等页面滑进来再动：算面积要先从库里读几万块迷雾，会卡住动画。
+    Future.delayed(const Duration(milliseconds: 400), () {
+      if (mounted) _refresh();
     });
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final entriesAsync = ref.watch(leaderboardEntriesProvider);
-    final settings = ref.watch(settingsProvider);
-    final entries = entriesAsync.maybeWhen(
-      data: (l) => l,
-      orElse: () => ref.read(leaderboardServiceProvider).current,
-    );
-
-    return DefaultTabController(
-      length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: Text('排行榜',
-              style: PixelText.headline
-                  .copyWith(color: Theme.of(context).colorScheme.onSurface)),
-          bottom: const TabBar(tabs: [
-            Tab(text: '全球'),
-            Tab(text: '本月'),
-          ]),
-          actions: [
-            IconButton(
-              tooltip: '刷新自己的数据',
-              icon: const Icon(Icons.refresh),
-              onPressed: () => _refreshSelf(),
-            ),
-            PopupMenuButton<String>(
-              onSelected: (v) async {
-                switch (v) {
-                  case 'pr':
-                    await _contributeToCommunity();
-                    break;
-                  case 'pull':
-                    await _syncWithServer();
-                    break;
-                  case 'cfg_repo':
-                    await _editRepo();
-                    break;
-                  case 'cfg_server':
-                    await _editServer();
-                    break;
-                  case 'share_id':
-                    await _shareSelfId();
-                    break;
-                  case 'guide':
-                    if (mounted) await openServerGuide(context);
-                    break;
-                }
-              },
-              itemBuilder: (_) => const [
-                PopupMenuItem(
-                    value: 'share_id',
-                    child: ListTile(
-                        leading: Icon(Icons.copy_outlined),
-                        title: Text('复制我的 peerId'),
-                        contentPadding: EdgeInsets.zero,
-                        dense: true)),
-                PopupMenuDivider(),
-                PopupMenuItem(
-                    value: 'pr',
-                    child: ListTile(
-                        leading: Icon(Icons.upload_outlined),
-                        title: Text('贡献到社区榜单 (GitHub PR)'),
-                        contentPadding: EdgeInsets.zero,
-                        dense: true)),
-                PopupMenuItem(
-                    value: 'pull',
-                    child: ListTile(
-                        leading: Icon(Icons.cloud_sync_outlined),
-                        title: Text('同步社区服务器'),
-                        contentPadding: EdgeInsets.zero,
-                        dense: true)),
-                PopupMenuDivider(),
-                PopupMenuItem(
-                    value: 'cfg_repo',
-                    child: ListTile(
-                        leading: Icon(Icons.merge_type),
-                        title: Text('配置社区仓库'),
-                        contentPadding: EdgeInsets.zero,
-                        dense: true)),
-                PopupMenuItem(
-                    value: 'cfg_server',
-                    child: ListTile(
-                        leading: Icon(Icons.cloud_outlined),
-                        title: Text('配置社区服务器'),
-                        contentPadding: EdgeInsets.zero,
-                        dense: true)),
-                PopupMenuDivider(),
-                PopupMenuItem(
-                    value: 'guide',
-                    child: ListTile(
-                        leading: Icon(Icons.menu_book_outlined),
-                        title: Text('自建服务器指南'),
-                        contentPadding: EdgeInsets.zero,
-                        dense: true)),
-              ],
-            ),
-          ],
-        ),
-        // 拉榜单要走网络，慢的时候整屏空白十几秒；不说清在等什么，空状态的
-        // 「还没有数据」就会把「正在拉」误报成「没有」。
-        body: entries.isEmpty && (_syncing || entriesAsync.isLoading)
-            ? LoadingState(
-                label: _syncing ? '正在同步社区服务器…' : '正在读取榜单…')
-            : TabBarView(children: [
-                _GlobalTab(
-                  entries: entries,
-                  selfId: settings.selfPeerId,
-                  onPublish: () => _refreshSelf(),
-                ),
-                _MonthlyTab(
-                  entries: entries,
-                  selfId: settings.selfPeerId,
-                  selectedMonth: _selectedMonth,
-                  onMonthChange: (m) => setState(() => _selectedMonth = m),
-                  onPublish: () => _refreshSelf(),
-                ),
-              ]),
-      ),
-    );
+  Future<void> _refresh() async {
+    final run = ++_run;
+    setState(() {
+      _busy = true;
+      _trouble = null;
+    });
+    // 页面关了也让它做完，所以不能用 ref。
+    final app = ProviderScope.containerOf(context, listen: false);
+    Object? trouble;
+    try {
+      await app.read(settingsProvider.notifier).ready;
+      final s = app.read(settingsProvider);
+      final (:url, :token) = s.leaderboardServer;
+      if (url.isEmpty) {
+        await _publish(app);
+      } else {
+        await app.read(leaderboardServerProvider).sync(url,
+            token: token,
+            me: s.selfPeerId ?? '',
+            publish: () => _publish(app));
+      }
+    } catch (e, st) {
+      debugPrint('[Leaderboard] 更新失败: $e\n$st');
+      trouble = e;
+    }
+    if (!mounted || run != _run) return;
+    setState(() {
+      _busy = false;
+      _trouble = trouble;
+    });
   }
 
-  Future<void> _refreshSelf({bool silent = false}) async {
-    final s = ref.read(settingsProvider);
-    final svc = ref.read(leaderboardServiceProvider);
-    final fog = ref.read(fogEngineProvider);
-    final db = ref.read(dbProvider);
-    final layers = await db.allLayers();
-    final layerIds =
-        layers.where((l) => l.visible).map((l) => l.id).toList();
-    if (layerIds.isEmpty) return;
-
-    // Global km² ≈ percent × Earth surface.
-    final pct = await fog.globalExplorationPercent(layerIds);
-    const earth = 510072000.0;
-    final globalKm2 = pct * earth;
-
-    // Per-month weights — use track-point counts as a proxy.
-    final pts = await (db.select(db.trackPoints)
-          ..where((p) => p.layerId.isIn(layerIds)))
-        .get();
-    final weights = <String, int>{};
-    for (final p in pts) {
-      final k = _ymOf(p.time);
-      weights[k] = (weights[k] ?? 0) + 1;
-    }
-    final monthly = LeaderboardService.distributeMonthly(weights, globalKm2);
-
-    if (s.leaderboardPrivateKey.isEmpty) return;
-    await svc.publishSelf(
-      peerId: s.selfPeerId ?? 'unknown',
+  /// 算出自己点亮了多大一片，放上榜。只算看得见的图层，和地图上亮着的是同一片。
+  static Future<void> _publish(ProviderContainer app) async {
+    final db = app.read(dbProvider);
+    final layers = await visibleLayers(db);
+    if (layers.isEmpty) return;
+    final km2 = (await litArea(db, layers)).total;
+    final board = app.read(leaderboardServiceProvider);
+    await board.load();
+    final s = app.read(settingsProvider);
+    final me = s.selfPeerId ?? '';
+    if (me.isEmpty || s.leaderboardPrivateKey.isEmpty) return;
+    // 哪儿都还没去过，就先不上榜。
+    if (km2 == 0 && board[me] == null) return;
+    await board.publishSelf(
+      peerId: me,
       publicKeyB64: s.leaderboardPublicKey,
       privateKeyB64: s.leaderboardPrivateKey,
       displayName: s.displayName,
       avatarBase64: s.avatarBase64,
-      globalKm2: globalKm2,
-      globalPercent: pct,
-      monthKm2: monthly,
+      km2: km2,
     );
-    if (!mounted || silent) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已发布最新成绩')),
-    );
-  }
-
-  Future<void> _shareSelfId() async {
-    final id = ref.read(settingsProvider).selfPeerId ?? '';
-    if (id.isEmpty) {
-      _toast('peerId 还未生成');
-      return;
-    }
-    await Clipboard.setData(ClipboardData(text: id));
-    _toast('peerId 已复制：${id.substring(0, id.length.clamp(0, 8))}…');
-  }
-
-  Future<void> _editRepo() async {
-    final s = ref.read(settingsProvider);
-    final ownerCtrl =
-        TextEditingController(text: s.leaderboardRepoOwner ?? '');
-    final repoCtrl =
-        TextEditingController(text: s.leaderboardRepoName ?? '');
-    final branchCtrl =
-        TextEditingController(text: s.leaderboardRepoBranch);
-    final patCtrl =
-        TextEditingController(text: s.leaderboardRepoPat ?? '');
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('社区榜单 GitHub 仓库'),
-        content: SingleChildScrollView(
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            TextField(
-                controller: ownerCtrl,
-                decoration: const InputDecoration(labelText: 'Owner')),
-            TextField(
-                controller: repoCtrl,
-                decoration: const InputDecoration(labelText: 'Repo')),
-            TextField(
-                controller: branchCtrl,
-                decoration: const InputDecoration(labelText: 'Branch')),
-            TextField(
-                controller: patCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                    labelText: 'PAT (contents:write + pull_requests:write)')),
-          ]),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('保存')),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    await ref.read(settingsProvider.notifier).update((p) => p.copyWith(
-          leaderboardRepoOwner: ownerCtrl.text.trim(),
-          leaderboardRepoName: repoCtrl.text.trim(),
-          leaderboardRepoBranch: branchCtrl.text.trim().isEmpty
-              ? 'main'
-              : branchCtrl.text.trim(),
-          leaderboardRepoPat: patCtrl.text.trim(),
-        ));
   }
 
   Future<void> _editServer() async {
-    final s = ref.read(settingsProvider);
-    final urlCtrl =
-        TextEditingController(text: s.leaderboardServerUrl ?? '');
-    final tokenCtrl =
-        TextEditingController(text: s.leaderboardServerToken ?? '');
-    final ok = await showDialog<bool>(
+    (String?, String?) filled() {
+      final s = ref.read(settingsProvider);
+      return (s.leaderboardServerUrl, s.leaderboardServerToken);
+    }
+
+    final before = filled();
+    await showAppSheet<void>(
       context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('社区榜单服务器'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          TextField(
-              controller: urlCtrl,
-              decoration: const InputDecoration(
-                  labelText: 'Base URL', hintText: 'https://...')),
-          TextField(
-              controller: tokenCtrl,
-              obscureText: true,
-              decoration:
-                  const InputDecoration(labelText: 'Token (可选)')),
-          const SizedBox(height: 8),
-          const Text('接口规范见 docs/leaderboard-server-api.md',
-              style: TextStyle(fontSize: 11)),
-        ]),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('保存')),
+      title: '排行榜服务器',
+      builder: (context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SettingField(
+            '服务器地址',
+            before.$1,
+            (s, v) => s.copyWith(leaderboardServerUrl: v),
+            hint: 'https://ej.example.com',
+            helper: '空着就用组队填的那台，它们是同一种服务器',
+            keyboardType: TextInputType.url,
+          ),
+          SettingField(
+            '访问口令（选填）',
+            before.$2,
+            (s, v) => s.copyWith(leaderboardServerToken: v),
+            helper: '架服务器的人设了才要填',
+            secret: true,
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 0, 8, 12),
+            child: TextButton(
+              onPressed: () => openServerGuide(context),
+              child: const Text('怎么架服务器'),
+            ),
+          ),
         ],
       ),
     );
-    if (ok != true) return;
-    await ref.read(settingsProvider.notifier).update((p) => p.copyWith(
-          leaderboardServerUrl: urlCtrl.text.trim(),
-          leaderboardServerToken: tokenCtrl.text.trim(),
-        ));
+    SettingField.commit();
+    if (mounted && filled() != before) await _refresh();
   }
-
-  Future<void> _contributeToCommunity() async {
-    final s = ref.read(settingsProvider);
-    if (s.leaderboardRepoOwner == null ||
-        s.leaderboardRepoName == null ||
-        (s.leaderboardRepoPat ?? '').isEmpty) {
-      _toast('请先在设置里配置社区榜单仓库 + PAT');
-      return;
-    }
-    final svc = ref.read(leaderboardServiceProvider);
-    // 原先这里是 `orElse: () => throw StateError('请先刷新自己的成绩')`，而它在
-    // try 之外——抛出后没人捕获，那句提示从来没到过屏幕上，用户只看到操作
-    // 无声无息地什么都没发生。改成先查再提示。
-    final self = svc.current
-        .where((e) => e.peerId == s.selfPeerId)
-        .firstOrNull;
-    if (self == null) {
-      _toast('请先刷新自己的成绩，再贡献到社区榜单');
-      return;
-    }
-    try {
-      final pr = GithubLeaderboardPR(
-        owner: s.leaderboardRepoOwner!,
-        repo: s.leaderboardRepoName!,
-        branch: s.leaderboardRepoBranch,
-        pat: s.leaderboardRepoPat!,
-      );
-      await pr.fetchAndMerge(svc.current, svc);
-      final url = await pr.contribute(self);
-      if (!mounted) return;
-      showDialog(
-        context: context,
-        builder: (_) => AlertDialog(
-          title: const Text('PR 已创建'),
-          content: SelectableText(url),
-        ),
-      );
-    } catch (e, st) {
-      // 不给「重试」：开 PR 不是幂等操作，第一次可能已经推上分支了，
-      // 再来一遍容易多出一个 PR。
-      if (mounted) {
-        showFailure(context, action: '贡献到社区榜单', error: e, stack: st);
-      }
-    }
-  }
-
-  Future<void> _syncWithServer() async {
-    final s = ref.read(settingsProvider);
-    if ((s.leaderboardServerUrl ?? '').isEmpty) {
-      _toast('请先在设置里配置 leaderboardServerUrl');
-      return;
-    }
-    final svc = ref.read(leaderboardServiceProvider);
-    setState(() => _syncing = true);
-    try {
-      final client = HttpLeaderboardClient(
-        baseUrl: s.leaderboardServerUrl!,
-        token: s.leaderboardServerToken,
-      );
-      final remote = await client.fetchAll();
-      final n = await svc.mergeBatch(remote);
-      final self = svc.current
-          .where((e) => e.peerId == s.selfPeerId)
-          .firstOrNull;
-      if (self != null) await client.push(self);
-      _toast('合并 $n 条远端数据');
-    } catch (e, st) {
-      // 合并是行级 LWW、push 是 upsert，重跑一次没有副作用。
-      if (mounted) {
-        showFailure(context,
-            action: '同步社区服务器',
-            error: e,
-            stack: st,
-            onRetry: _syncWithServer);
-      }
-    } finally {
-      if (mounted) setState(() => _syncing = false);
-    }
-  }
-
-  void _toast(String s) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(s)));
-  }
-}
-
-extension<T> on Iterable<T> {
-  T? get firstOrNull => isEmpty ? null : first;
-}
-
-String _ymOf(DateTime t) =>
-    '${t.year}-${t.month.toString().padLeft(2, '0')}';
-
-class _GlobalTab extends StatelessWidget {
-  final List<LeaderboardEntry> entries;
-  final String? selfId;
-  final VoidCallback onPublish;
-  const _GlobalTab(
-      {required this.entries, required this.selfId, required this.onPublish});
 
   @override
   Widget build(BuildContext context) {
-    final sorted = [...entries]
-      ..sort((a, b) => b.globalKm2.compareTo(a.globalKm2));
-    if (sorted.isEmpty) return _EmptyHint(onPublish: onPublish);
-    final selfIdx = sorted.indexWhere((e) => e.peerId == selfId);
-    return CustomScrollView(
-      slivers: [
-        // Sticky "you are here" summary at top — always visible so the
-        // user knows their rank without scrolling past 100 strangers.
-        if (selfIdx >= 0)
-          SliverPersistentHeader(
-            pinned: true,
-            delegate: _SelfHeader(
-              entry: sorted[selfIdx],
-              rank: selfIdx + 1,
-              total: sorted.length,
-              kind: _LbKind.global,
-              monthKey: null,
+    final cs = Theme.of(context).colorScheme;
+    final me = ref.watch(settingsProvider.select((s) => s.selfPeerId));
+    final hasServer = ref.watch(settingsProvider
+        .select((s) => s.leaderboardServer.url.isNotEmpty));
+    final entries = [
+      ...ref.watch(leaderboardEntriesProvider).valueOrNull ??
+          ref.read(leaderboardServiceProvider).current
+    ]..sort((a, b) => b.globalKm2.compareTo(a.globalKm2));
+    final mine = entries.indexWhere((e) => e.peerId == me);
+    final server = ref.read(leaderboardServerProvider);
+    // 前一百名以外的没取回来，自己真正排第几、一共多少人，听服务器的。
+    int rankOf(int i) =>
+        (hasServer && i == mine && i >= LeaderboardServer.top
+            ? server.rank
+            : null) ??
+        i + 1;
+    final total = math.max(entries.length, hasServer ? server.total ?? 0 : 0);
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('排行榜',
+            style: PixelText.headline.copyWith(color: cs.onSurface)),
+        actions: [
+          if (!kIsWeb) ...[
+            IconButton(
+              tooltip: '刷新',
+              icon: const Icon(Icons.refresh_rounded),
+              onPressed: _busy ? null : _refresh,
             ),
-          ),
-        SliverList.builder(
-          itemCount: sorted.length,
-          itemBuilder: (_, i) => _Row(
-            rank: i + 1,
-            entry: sorted[i],
-            isSelf: sorted[i].peerId == selfId,
-            valueText:
-                '${sorted[i].globalKm2.toStringAsFixed(2)} km²  ·  ${(sorted[i].globalPercent * 100).toStringAsFixed(6)}%',
-          ),
+            IconButton(
+              tooltip: '排行榜服务器',
+              icon: const Icon(Icons.dns_outlined),
+              onPressed: _editServer,
+            ),
+          ],
+        ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(2),
+          child: _busy
+              ? const LinearProgressIndicator(minHeight: 2)
+              : const SizedBox(height: 2),
         ),
-      ],
+      ),
+      body: Column(
+        children: [
+          if (_trouble != null)
+            ColoredBox(
+              color: cs.errorContainer,
+              child: Padding(
+                padding: const EdgeInsets.only(left: 16, right: 8),
+                child: Row(children: [
+                  Expanded(
+                    child: Text(failureMessage('更新', _trouble),
+                        style: TextStyle(color: cs.onErrorContainer)),
+                  ),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                        foregroundColor: cs.onErrorContainer,
+                        minimumSize: const Size(64, 48)),
+                    onPressed: _refresh,
+                    child: const Text('重试'),
+                  ),
+                ]),
+              ),
+            ),
+          if (mine >= 0)
+            _Me(entry: entries[mine], rank: rankOf(mine), total: total),
+          Expanded(
+            child: entries.isEmpty
+                ? _busy
+                    ? const LoadingState(label: '正在取榜单…')
+                    : _Empty(onFill: kIsWeb || hasServer ? null : _editServer)
+                : ListView.builder(
+                    padding: _sides(context),
+                    itemCount: entries.length + 1,
+                    itemBuilder: (context, i) => i < entries.length
+                        ? _Row(
+                            rank: rankOf(i),
+                            entry: entries[i],
+                            isMe: i == mine)
+                        : kIsWeb || hasServer
+                            ? const SizedBox(height: 24)
+                            : ListTile(
+                                leading: const Icon(Icons.dns_outlined),
+                                title: const Text('填一个排行榜服务器，和更多人比'),
+                                onTap: _editServer,
+                              ),
+                  ),
+          ),
+        ],
+      ),
     );
   }
 }
 
-enum _LbKind { global, monthly }
+/// 宽屏上内容收在中间：名字和面积离得太远，眼睛对不上是哪一行。
+EdgeInsets _sides(BuildContext context) => EdgeInsets.symmetric(
+    horizontal: math.max(0, (MediaQuery.sizeOf(context).width - 720) / 2));
 
-/// Pinned "我 · 第 X 名" card. Pinned via SliverPersistentHeader so the
-/// row stays in view when scrolling through long leaderboards.
-class _SelfHeader extends SliverPersistentHeaderDelegate {
+/// 自己那一行，一直停在最上面，不用在榜单里翻。
+class _Me extends StatelessWidget {
+  const _Me({required this.entry, required this.rank, required this.total});
+
   final LeaderboardEntry entry;
   final int rank;
   final int total;
-  final _LbKind kind;
-  final String? monthKey;
-  _SelfHeader({
-    required this.entry,
-    required this.rank,
-    required this.total,
-    required this.kind,
-    required this.monthKey,
-  });
 
   @override
-  double get minExtent => 62;
-  @override
-  double get maxExtent => 62;
-
-  @override
-  Widget build(BuildContext context, double shrinkOffset, bool overlapsContent) {
-    final c = Theme.of(context).colorScheme;
-    final value = switch (kind) {
-      _LbKind.global =>
-        '${entry.globalKm2.toStringAsFixed(2)} km² · ${(entry.globalPercent * 100).toStringAsFixed(6)}%',
-      _LbKind.monthly =>
-        '${(entry.monthKm2[monthKey] ?? 0).toStringAsFixed(2)} km²',
-    };
-    return Material(
-      elevation: 1,
-      color: c.primaryContainer,
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return ColoredBox(
+      color: cs.primaryContainer,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        child: Row(
-          children: [
-            _Avatar(b64: entry.avatarBase64, peerId: entry.peerId),
+        padding: _sides(context) +
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: MergeSemantics(
+          child: Row(children: [
+            UserAvatar(
+                radius: 18,
+                b64: entry.avatarBase64,
+                name: entry.displayName,
+                id: entry.peerId),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('我 · 第 $rank 名 / $total',
+                  Text('我排第 $rank 名，共 $total 人',
                       style: TextStyle(
-                          color: c.onPrimaryContainer,
+                          color: cs.onPrimaryContainer,
                           fontWeight: FontWeight.w700)),
-                  Text(value,
+                  Text(
+                      '点亮了 ${fmtArea(entry.globalKm2)}，'
+                      '占地球的 ${fmtPercent(entry.globalPercent)}',
                       style: TextStyle(
-                          color: c.onPrimaryContainer.withValues(alpha: 0.85),
-                          fontSize: 12)),
+                          color: cs.onPrimaryContainer, fontSize: 12)),
                 ],
               ),
             ),
-          ],
+          ]),
         ),
       ),
-    );
-  }
-
-  @override
-  bool shouldRebuild(covariant _SelfHeader old) =>
-      old.entry.statsAt != entry.statsAt ||
-      old.rank != rank ||
-      old.total != total ||
-      old.monthKey != monthKey;
-}
-
-class _MonthlyTab extends StatelessWidget {
-  final List<LeaderboardEntry> entries;
-  final String? selfId;
-  final String selectedMonth;
-  final ValueChanged<String> onMonthChange;
-  final VoidCallback onPublish;
-  const _MonthlyTab({
-    required this.entries,
-    required this.selfId,
-    required this.selectedMonth,
-    required this.onMonthChange,
-    required this.onPublish,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    // Collect every month that shows up across all entries — that's the
-    // dropdown menu.
-    final months = <String>{};
-    for (final e in entries) {
-      months.addAll(e.monthKm2.keys);
-    }
-    months.add(selectedMonth); // always offer the picked month
-    final sortedMonths = months.toList()..sort((a, b) => b.compareTo(a));
-
-    final ranked = [...entries]
-      ..sort((a, b) => (b.monthKm2[selectedMonth] ?? 0)
-          .compareTo(a.monthKm2[selectedMonth] ?? 0));
-    final selfIdx = ranked.indexWhere((e) => e.peerId == selfId);
-
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              const Text('月份：'),
-              const SizedBox(width: 8),
-              DropdownButton<String>(
-                value: selectedMonth,
-                items: [
-                  for (final m in sortedMonths)
-                    DropdownMenuItem(value: m, child: Text(m)),
-                ],
-                onChanged: (v) {
-                  if (v != null) onMonthChange(v);
-                },
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: ranked.isEmpty
-              ? _EmptyHint(onPublish: onPublish)
-              : CustomScrollView(slivers: [
-                  if (selfIdx >= 0)
-                    SliverPersistentHeader(
-                      pinned: true,
-                      delegate: _SelfHeader(
-                        entry: ranked[selfIdx],
-                        rank: selfIdx + 1,
-                        total: ranked.length,
-                        kind: _LbKind.monthly,
-                        monthKey: selectedMonth,
-                      ),
-                    ),
-                  SliverList.builder(
-                    itemCount: ranked.length,
-                    itemBuilder: (_, i) {
-                      final e = ranked[i];
-                      final km2 = e.monthKm2[selectedMonth] ?? 0;
-                      return _Row(
-                        rank: i + 1,
-                        entry: e,
-                        isSelf: e.peerId == selfId,
-                        valueText: '${km2.toStringAsFixed(2)} km²',
-                        dimmed: km2 == 0,
-                      );
-                    },
-                  ),
-                ]),
-        ),
-      ],
     );
   }
 }
@@ -638,132 +307,67 @@ Color medalColor(int rank, ColorScheme cs) {
 }
 
 class _Row extends StatelessWidget {
+  const _Row({required this.rank, required this.entry, required this.isMe});
+
   final int rank;
   final LeaderboardEntry entry;
-  final String valueText;
-  final bool isSelf;
-  final bool dimmed;
-  const _Row({
-    required this.rank,
-    required this.entry,
-    required this.valueText,
-    required this.isSelf,
-    this.dimmed = false,
-  });
+  final bool isMe;
 
   @override
   Widget build(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
-    return Container(
-      color: isSelf ? c.primaryContainer.withValues(alpha: 0.45) : null,
-      child: ListTile(
-        leading: SizedBox(
-          width: 56,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
+    final cs = Theme.of(context).colorScheme;
+    return ListTile(
+      tileColor: isMe ? cs.primaryContainer.withValues(alpha: 0.45) : null,
+      leading: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 32,
+            // 名次可能有三四位，字又可能放大过。
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
               // 名次是收集时刻：前三名用像素展示字 + 奖牌色。
-              SizedBox(
-                width: 24,
-                child: Text(
-                  '$rank',
+              child: Text('$rank',
                   style: rank <= 3
-                      ? PixelText.label.copyWith(
-                          fontSize: 14,
-                          color: medalColor(rank, c),
-                        )
-                      : const TextStyle(),
-                ),
-              ),
-              _Avatar(b64: entry.avatarBase64, peerId: entry.peerId),
-            ],
+                      ? PixelText.label
+                          .copyWith(fontSize: 14, color: medalColor(rank, cs))
+                      : null),
+            ),
+          ),
+          UserAvatar(
+              radius: 16,
+              b64: entry.avatarBase64,
+              name: entry.displayName,
+              id: entry.peerId),
+        ],
+      ),
+      title: Text(isMe ? '我 · ${entry.displayName}' : entry.displayName,
+          maxLines: 1, overflow: TextOverflow.ellipsis),
+      trailing: Text(fmtArea(entry.globalKm2),
+          style: Theme.of(context).textTheme.bodyMedium),
+    );
+  }
+}
+
+class _Empty extends StatelessWidget {
+  const _Empty({required this.onFill});
+
+  final VoidCallback? onFill;
+
+  @override
+  Widget build(BuildContext context) => Center(
+        // 横屏只剩三百来 dp 高，放不下时能滚。
+        child: SingleChildScrollView(
+          child: EmptyState(
+            expand: false,
+            title: '榜单上还没有人',
+            hint: '出门走走，点亮的面积会自动上榜。和队友组队，或者填一个排行榜服务器，'
+                '就能看到别人的成绩。',
+            sprite: PixelSprites.compass,
+            actionLabel: onFill == null ? null : '填服务器地址',
+            onAction: onFill,
           ),
         ),
-        title: Row(
-          children: [
-            Flexible(child: Text(entry.displayName)),
-            if (isSelf) ...const [
-              SizedBox(width: 6),
-              _Chip(label: '我'),
-            ],
-            if (entry.signature.isEmpty) ...const [
-              SizedBox(width: 6),
-              _Chip(label: '未签名', warn: true),
-            ],
-          ],
-        ),
-        subtitle: Text(
-          valueText,
-          style: dimmed
-              ? TextStyle(color: c.onSurface.withValues(alpha: 0.35))
-              : null,
-        ),
-      ),
-    );
-  }
-}
-
-class _Avatar extends StatelessWidget {
-  final String b64;
-  final String peerId;
-  const _Avatar({required this.b64, required this.peerId});
-
-  @override
-  Widget build(BuildContext context) {
-    if (b64.isNotEmpty) {
-      try {
-        return CircleAvatar(
-          radius: 16,
-          backgroundImage: MemoryImage(base64Decode(b64)),
-        );
-      } catch (_) {}
-    }
-    // Hue-from-peerId fallback.
-    final hue = (peerId.hashCode % 360).abs().toDouble();
-    final color = HSLColor.fromAHSL(1, hue, 0.6, 0.55).toColor();
-    final initial = peerId.isEmpty ? '?' : peerId[0].toUpperCase();
-    return CircleAvatar(
-      radius: 16,
-      backgroundColor: color,
-      child: Text(initial, style: const TextStyle(color: Colors.white)),
-    );
-  }
-}
-
-class _Chip extends StatelessWidget {
-  final String label;
-  final bool warn;
-  const _Chip({required this.label, this.warn = false});
-
-  @override
-  Widget build(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-      decoration: BoxDecoration(
-        color: warn ? c.errorContainer : c.secondaryContainer,
-        borderRadius: BorderRadius.circular(3),
-      ),
-      child: Text(label,
-          style: TextStyle(
-            fontSize: 10,
-            color: warn ? c.onErrorContainer : c.onSecondaryContainer,
-          )),
-    );
-  }
-}
-
-class _EmptyHint extends StatelessWidget {
-  final VoidCallback onPublish;
-  const _EmptyHint({required this.onPublish});
-  @override
-  Widget build(BuildContext context) => EmptyState(
-        title: '榜单上还没有人',
-        hint: '点下面的按钮把自己的成绩算出来发上去，或者和队友组个队，'
-            '他们的成绩会自动合并过来。',
-        sprite: PixelSprites.compass,
-        actionLabel: '发布我的成绩',
-        onAction: onPublish,
       );
 }
-

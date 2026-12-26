@@ -1,50 +1,36 @@
 import 'dart:convert';
-import 'package:crypto/crypto.dart' as h;
 
-/// One leaderboard entry per peer. The whole leaderboard is just a list of
-/// these — LWW (Last-Writer-Wins) by [statsAt] per [peerId] when merging.
+import 'package:crypto/crypto.dart';
+
+/// 排行榜上的一行：一个人最新的成绩，用他自己的钥匙签过名。
 ///
-/// Why this shape (and not a chain / Merkle tree / actual blockchain): the
-/// only adversary we care about is a peer trying to inflate their own
-/// score. Signing the canonical JSON with Ed25519 catches that without
-/// the cost of consensus — when two peers merge, each one independently
-/// verifies signatures and discards forgeries. The history is preserved
-/// implicitly by appending entries to `leaderboard.jsonl` rather than
-/// replacing the in-memory map; the file is the audit log.
+/// 防的只有一件事——有人把自己（或别人）的数字改大。签名盖住 [canonicalBytes] 里的每一个
+/// 字段，谁转手都改不了，所以成绩可以从服务器来，也可以从队友、从备份来。
 class LeaderboardEntry {
-  /// Stable per-device id. Same as `selfPeerId` in prefs.
+  /// 这个人的编号，就是设置里的 `selfPeerId`。
   final String peerId;
-  /// Base64-encoded raw Ed25519 public key for [peerId]. Used to verify
-  /// [signature]. Once a peerId has shown up with a public key, peers
-  /// should refuse later entries for the same peerId signed under a
-  /// different key (key rotation requires a new peerId).
+
+  /// Ed25519 公钥，base64。同一个 [peerId] 只认第一次见到的那把。
   final String publicKey;
-  /// User-visible name at the time the snapshot was taken. Not load-bearing;
-  /// purely cosmetic in the UI.
   final String displayName;
-  /// Optional avatar — same base64 JPEG as [AppSettings.avatarBase64].
-  /// Kept inline so merges over P2P don't need a separate transfer.
-  /// Capped at ~24 KB by the producer to keep entries gossipable.
+
+  /// 头像 JPEG，base64，和 `AppSettings.avatarBase64` 是同一份。放在签名里，换不掉。
   final String avatarBase64;
-  /// Cumulative km² of fog revealed across all owned layers, globally.
-  /// 10 decimal places preserved (matches global progress on the explore
-  /// screen).
+
+  /// 点亮的面积。
   final double globalKm2;
-  /// Same value as a percentage of Earth's surface (510 072 000 km²).
-  /// Redundant with [globalKm2] but cheaper to display.
+
+  /// [globalKm2] 占地球表面的几分之几，0 到 1。
   final double globalPercent;
-  /// Per-month deltas, keyed `yyyy-MM`. Only the last 24 months are kept
-  /// (older months silently drop on the next snapshot). Drives the
-  /// "本月" tab on the leaderboard.
+
+  /// 每个月点亮了多少，只有旧版 App 还在算。它盖在签名里，别人的要原样留着才验得过；
+  /// 自己的一律交空的。
   final Map<String, double> monthKm2;
-  /// When the snapshot was taken (ISO8601). Used as the LWW timestamp.
-  /// Entries with a future [statsAt] are accepted as long as the clock
-  /// skew is < 24h; beyond that they're treated as the receiver's "now"
-  /// to defang a peer fast-forwarding their clock to overwrite history.
+
+  /// 什么时候签的。同一个人有几份时留最晚的，不比大小。
   final DateTime statsAt;
-  /// Base64 Ed25519 signature over [canonicalBytes]. Empty if the producer
-  /// declined to sign (legacy entries from older clients); receivers must
-  /// reject unsigned entries when the leaderboard's strict mode is on.
+
+  /// 对 [canonicalBytes] 的 Ed25519 签名，base64。
   final String signature;
 
   const LeaderboardEntry({
@@ -59,8 +45,8 @@ class LeaderboardEntry {
     required this.signature,
   });
 
-  /// What gets signed. Sorted keys, no whitespace — both sides recompute
-  /// this on verify so flutter version / locale doesn't matter.
+  /// What gets signed. Sorted keys, no whitespace. `backends/server/lib/
+  /// canonical.js` builds the very same bytes; change both or neither.
   Map<String, dynamic> _canonical() => {
         'peerId': peerId,
         'publicKey': publicKey,
@@ -75,12 +61,19 @@ class LeaderboardEntry {
 
   List<int> canonicalBytes() => utf8.encode(_sortedJson(_canonical()));
 
-  /// Short content hash for "do I already have this exact entry?" gossip.
-  /// Truncated to 16 hex chars — collisions don't lose data (they just
-  /// trigger an extra entry exchange), and short hashes keep the location
-  /// piggyback small.
-  String contentHash() =>
-      h.sha256.convert(canonicalBytes()).toString().substring(0, 16);
+  /// 头像在服务器上的编号：图片的 SHA-256，取前 32 位十六进制。没有头像、或者 base64 写得
+  /// 不规范（拆开再拼对不上原来那串）时是空的，那样的头像只能整份传。
+  String get avatarId {
+    if (avatarBase64.isEmpty) return '';
+    try {
+      final bytes = base64.decode(avatarBase64);
+      return base64.encode(bytes) == avatarBase64
+          ? sha256.convert(bytes).toString().substring(0, 32)
+          : '';
+    } on FormatException {
+      return '';
+    }
+  }
 
   Map<String, dynamic> toJson() => {
         ..._canonical(),
@@ -102,7 +95,8 @@ class LeaderboardEntry {
         signature: j['signature']?.toString() ?? '',
       );
 
-  LeaderboardEntry copyWith({String? signature}) => LeaderboardEntry(
+  LeaderboardEntry copyWith({DateTime? statsAt, String? signature}) =>
+      LeaderboardEntry(
         peerId: peerId,
         publicKey: publicKey,
         displayName: displayName,
@@ -110,7 +104,7 @@ class LeaderboardEntry {
         globalKm2: globalKm2,
         globalPercent: globalPercent,
         monthKm2: monthKm2,
-        statsAt: statsAt,
+        statsAt: statsAt ?? this.statsAt,
         signature: signature ?? this.signature,
       );
 }

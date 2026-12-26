@@ -15,6 +15,8 @@ const { sortedJson, canonicalOf } = require('../server/lib/canonical');
 
 async function startServer(env = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ejbe-test-'));
+  // 有的用例停掉以后还要拿同一份数据再开一次，所以等整个文件跑完才删。
+  process.on('exit', () => fs.rmSync(dataDir, { recursive: true, force: true }));
   const port = env.PORT ? Number(env.PORT) : 20000 + Math.floor(Math.random() * 20000);
   const child = spawn(
     process.execPath,
@@ -48,6 +50,7 @@ async function startServer(env = {}) {
     dataDir,
     stop: () =>
       new Promise((resolve) => {
+        if (child.exitCode !== null) return resolve();
         child.on('exit', resolve);
         child.kill('SIGTERM');
         setTimeout(() => child.kill('SIGKILL'), 2000).unref();
@@ -82,17 +85,18 @@ function makeEntry(kp, overrides = {}) {
 
 // ── minimal WebSocket client ──────────────────────────────────────────
 
+/** 只收发二进制消息的最小客户端，另外记下服务端给的关闭码。 */
 class WsTestClient {
-  constructor(socket) {
+  constructor(socket, head = Buffer.alloc(0)) {
     this.socket = socket;
     this.messages = [];
     this.waiters = [];
-    this.closedPromise = new Promise((r) => socket.on('close', r));
-    let buf = Buffer.alloc(0);
-    socket.on('data', (d) => {
-      buf = Buffer.concat([buf, d]);
-      while (true) {
-        if (buf.length < 2) return;
+    this.closeCode = null;
+    this.closed = new Promise((r) => socket.on('close', () => r(this.closeCode)));
+    socket.on('error', () => {});
+    let buf = head;
+    const parse = () => {
+      while (buf.length >= 2) {
         const op = buf[0] & 0x0f;
         let len = buf[1] & 0x7f;
         let off = 2;
@@ -106,61 +110,63 @@ class WsTestClient {
           off = 10;
         }
         if (buf.length < off + len) return;
-        const payload = buf.subarray(off, off + len);
+        const payload = Buffer.from(buf.subarray(off, off + len));
         buf = buf.subarray(off + len);
-        if (op === 0x1) {
-          const text = payload.toString('utf8');
-          const w = this.waiters.shift();
-          if (w) w(text);
-          else this.messages.push(text);
-        } else if (op === 0x9) {
-          this._frame(0xa, payload); // pong
+        if (op === 0x2) {
+          this.messages.push(payload);
+          for (const w of this.waiters.splice(0)) w();
+        } else if (op === 0x8) {
+          this.closeCode = payload.readUInt16BE(0);
         }
       }
+    };
+    socket.on('data', (d) => {
+      buf = Buffer.concat([buf, d]);
+      parse();
     });
+    parse();
   }
 
-  _frame(op, payload) {
+  frame(op, payload, { fin = true } = {}) {
     const mask = crypto.randomBytes(4);
     const masked = Buffer.from(payload);
     for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i & 3];
     let header;
     if (payload.length < 126) {
-      header = Buffer.from([0x80 | op, 0x80 | payload.length]);
+      header = Buffer.from([0, 0x80 | payload.length]);
     } else if (payload.length < 65536) {
       header = Buffer.alloc(4);
-      header[0] = 0x80 | op;
       header[1] = 0x80 | 126;
       header.writeUInt16BE(payload.length, 2);
     } else {
       header = Buffer.alloc(10);
-      header[0] = 0x80 | op;
       header[1] = 0x80 | 127;
       header.writeBigUInt64BE(BigInt(payload.length), 2);
     }
-    this.socket.write(Buffer.concat([header, mask, masked]));
+    header[0] = (fin ? 0x80 : 0) | op;
+    return Buffer.concat([header, mask, masked]);
   }
 
-  send(text) {
-    this._frame(0x1, Buffer.from(text, 'utf8'));
+  send(payload) {
+    this.socket.write(this.frame(0x2, payload));
   }
 
-  /** Next text message (already-buffered or future), with timeout. */
-  next(timeoutMs = 3000) {
-    if (this.messages.length) return Promise.resolve(this.messages.shift());
-    return new Promise((resolve, reject) => {
-      const waiter = (m) => {
-        clearTimeout(t);
-        resolve(m);
-      };
-      const t = setTimeout(() => {
-        // Remove the dead waiter so it can't swallow a later message.
-        const i = this.waiters.indexOf(waiter);
-        if (i >= 0) this.waiters.splice(i, 1);
-        reject(new Error('ws message timeout'));
-      }, timeoutMs);
-      this.waiters.push(waiter);
-    });
+  /** 取出第一条满足 [want] 的消息；还没到就等。 */
+  async next(want = () => true, timeoutMs = 3000) {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const i = this.messages.findIndex(want);
+      if (i >= 0) return this.messages.splice(i, 1)[0];
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error('ws message timeout');
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, left);
+        this.waiters.push(() => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+    }
   }
 
   close() {
@@ -168,9 +174,8 @@ class WsTestClient {
   }
 }
 
-function wsConnect(port, path_) {
+function wsConnect(port, path_, headers = {}) {
   return new Promise((resolve, reject) => {
-    const key = crypto.randomBytes(16).toString('base64');
     const req = http.request({
       host: '127.0.0.1',
       port,
@@ -178,15 +183,136 @@ function wsConnect(port, path_) {
       headers: {
         Connection: 'Upgrade',
         Upgrade: 'websocket',
-        'Sec-WebSocket-Key': key,
+        'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
         'Sec-WebSocket-Version': '13',
+        ...headers,
       },
     });
-    req.on('upgrade', (res, socket) => resolve(new WsTestClient(socket)));
-    req.on('response', (res) => reject(new Error(`upgrade refused: HTTP ${res.statusCode}`)));
+    req.on('upgrade', (res, socket, head) => resolve(new WsTestClient(socket, head)));
+    req.on('response', (res) => {
+      let body = '';
+      res.on('data', (d) => (body += d));
+      res.on('end', () => reject(new Error(`upgrade refused: HTTP ${res.statusCode} ${body}`)));
+    });
     req.on('error', reject);
     req.end();
   });
 }
 
-module.exports = { startServer, makeKeyPair, makeEntry, wsConnect };
+// ── group protocol v2 client ──────────────────────────────────────────
+
+const ALL = 0xff;
+
+function readPeers(buf, off) {
+  const out = [];
+  while (off < buf.length) {
+    const len = buf[off + 2];
+    out.push({
+      slot: buf[off],
+      online: buf[off + 1] === 1,
+      id: buf.toString('utf8', off + 3, off + 3 + len),
+    });
+    off += 3 + len;
+  }
+  return out;
+}
+
+function decodeGroupFrame(b) {
+  switch (b[0]) {
+    case 0x10:
+      return {
+        type: 'welcome',
+        boot: b.readUInt32BE(1),
+        stateSeq: b.readUInt32BE(5),
+        msgSeq: b.readUInt32BE(9),
+        me: b[13],
+        peers: readPeers(b, 14),
+      };
+    case 0x11:
+      return { type: 'peer', ...readPeers(b, 1)[0] };
+    case 0x12: {
+      const states = [];
+      let off = 5;
+      while (off < b.length) {
+        const len = b.readUInt16BE(off + 2);
+        states.push({
+          slot: b[off],
+          key: b[off + 1],
+          data: b.toString('utf8', off + 4, off + 4 + len),
+        });
+        off += 4 + len;
+      }
+      return { type: 'states', seq: b.readUInt32BE(1), states };
+    }
+    case 0x13:
+      return {
+        type: 'msg',
+        seq: b.readUInt32BE(1),
+        from: b[5],
+        cid: b.readUInt32BE(6),
+        data: b.toString('utf8', 10),
+      };
+    case 0x14:
+      return { type: 'ack', cid: b.readUInt32BE(1) };
+    default:
+      throw new Error(`unknown frame 0x${b[0].toString(16)}`);
+  }
+}
+
+/** 一个说协议 v2 的成员。载荷在测试里都用普通字符串。 */
+class GroupClient {
+  constructor(ws, welcome) {
+    this.ws = ws;
+    this.welcome = welcome;
+  }
+
+  static async join(port, group, peer, { since, token } = {}) {
+    const ws = await wsConnect(
+      port,
+      `/group/v2/ws?group=${group}&peer=${peer}${since ? `&since=${since}` : ''}`,
+      token ? { authorization: `Bearer ${token}` } : {},
+    );
+    const c = new GroupClient(ws, null);
+    c.welcome = await c.next('welcome');
+    return c;
+  }
+
+  state(key, data) {
+    this.ws.send(Buffer.concat([Buffer.from([0x01, key]), Buffer.from(data)]));
+  }
+
+  msg(to, cid, data) {
+    const head = Buffer.alloc(6);
+    head[0] = 0x02;
+    head[1] = to;
+    head.writeUInt32BE(cid, 2);
+    this.ws.send(Buffer.concat([head, Buffer.from(data)]));
+  }
+
+  rate(seconds) {
+    this.ws.send(Buffer.from([0x03, seconds]));
+  }
+
+  /** 下一个指定类型的帧（跳过其它类型的，留给别的断言）。 */
+  async next(type, timeoutMs) {
+    const code = { welcome: 0x10, peer: 0x11, states: 0x12, msg: 0x13, ack: 0x14 }[type];
+    return decodeGroupFrame(await this.ws.next((b) => b[0] === code, timeoutMs));
+  }
+
+  /** 断言 [ms] 内没有这种帧。 */
+  async none(type, ms = 150) {
+    let got;
+    try {
+      got = await this.next(type, ms);
+    } catch {
+      return;
+    }
+    throw new Error(`unexpected ${type}: ${JSON.stringify(got)}`);
+  }
+
+  close() {
+    this.ws.close();
+  }
+}
+
+module.exports = { ALL, GroupClient, startServer, makeKeyPair, makeEntry, wsConnect };

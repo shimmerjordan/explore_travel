@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
 import '../services/backup/backup_service.dart' show kVaultSecretKeys;
+import '../services/group/group_wire.dart' show relayUri;
 import '../services/security/secure_credentials.dart';
 import 'settings_file.dart';
 
@@ -103,60 +104,46 @@ class AppSettings {
   final bool groupBroadcastMusic;
   final bool groupFollowMusic;
   final GroupTransport groupTransport;
-  /// When true, the group service auto-starts on app launch (and persists
-  /// across navigation — the chat screen does not own its lifecycle). Map
-  /// screen keeps showing peer trails as long as this is on.
+  /// 组队开着没有。开着就跟着应用启动，和停在哪个页面无关。
   final bool groupAutoConnect;
-  /// Which local IP to base the active LAN scan on. Empty = all private
-  /// interfaces (and we'll only walk a /24 around each). Pin this to your
-  /// ZeroTier interface IP so the scan doesn't poke your Wi-Fi neighbours.
-  final String? lanScanIp;
   /// Per-peer display overrides keyed by peer id.
   /// Each value: { 'color': ARGB int?, 'visible': bool?, 'name': String? }
   /// Used by the members list + map trails to let the user rename / recolor
   /// / hide individual peers.
   final Map<String, Map<String, dynamic>> peerOverrides;
-  /// CIDR prefix bits for the active scan. 24 (default, 254 hosts, ~5s),
-  /// 22 (~1k, ~30s), 20 (~4k, ~2min), 16 (~65k, ~20min). Anything below 24
-  /// is treated as a "big scan" — runs only when manually triggered.
-  final int lanScanCidrBits;
-  /// WebDAV subpath used as a "mailbox" for WebRTC signaling. Reuses the
-  /// regular [webdavUrl] + credentials. Each peer drops SDP/ICE files under
-  /// `<signalingPath>/<groupId>/<toPeerId>/` and polls its own subdir.
-  final String webrtcSignalingPath;
-  /// How often (seconds) to poll the WebDAV mailbox for new signaling
-  /// messages. Lower = snappier connect, higher = friendlier to providers
-  /// with strict rate limits (坚果云 etc).
-  final int webrtcSignalingPollSec;
-  /// Comma-separated STUN/TURN URLs. Public Google STUN is fine for casual
-  /// use, but cross-NAT may need TURN.
-  final String webrtcIceServers;
-
-  // ── frp XTCP transport (GroupTransport.frp) ───────────────────────────
-  /// frp server (frps) host/IP. The embedded frpc connects here to coordinate
-  /// XTCP hole punching with other members. Empty disables the transport.
-  final String? frpServerAddr;
-  /// frps bind port (frpc `serverPort`). frp default is 7000.
-  final int frpServerPort;
-  /// frps auth token (frpc `auth.token`). Empty = no token.
-  final String? frpToken;
-  /// XTCP punch protocol once connected: 'quic' (default, robust) or 'kcp'.
-  final String frpProtocol;
-  /// frps dashboard API base URL (e.g. http://host:7500). Used purely to
-  /// auto-discover the group roster: we list xtcp proxies whose name starts
-  /// with the group prefix and open a visitor to each. Empty = no auto
-  /// discovery (members must be added manually).
-  final String? frpDashboardUrl;
-  final String? frpDashboardUser;
-  final String? frpDashboardPass;
-
   // ── 云中继 transport (GroupTransport.relay) ────────────────────────────
   /// Self-hosted backend base URL (backends/ in this repo), e.g.
   /// `https://ej.example.com` or `http://1.2.3.4:48081`. The client derives
-  /// the WebSocket endpoint (`/group/v1/ws`) from it. Empty disables.
+  /// the WebSocket endpoint (`/group/v2/ws`) from it. Empty disables.
   final String? relayServerUrl;
   /// Optional access token — must equal the server's `GROUP_TOKEN`.
   final String? relayToken;
+
+  /// 组队中继和排行榜是同一个服务，只填了一处的，另一处也用它。地址和令牌成对用：一台
+  /// 服务器的令牌不能发给另一台。
+  ({String url, String token}) get relayServer =>
+      _server(relayServerUrl, relayToken) ??
+      _server(leaderboardServerUrl, leaderboardServerToken) ??
+      (url: '', token: '');
+
+  /// 同 [relayServer]。中继的地址可以写成 `wss://…`，也可以不写开头，这里换成网址。
+  ({String url, String token}) get leaderboardServer {
+    final own = _server(leaderboardServerUrl, leaderboardServerToken);
+    if (own != null) return own;
+    final (:url, :token) = relayServer;
+    final uri = relayUri(url, '');
+    return uri == null
+        ? (url: '', token: '')
+        : (
+            url: '${uri.replace(scheme: uri.scheme == 'ws' ? 'http' : 'https')}',
+            token: token
+          );
+  }
+
+  static ({String url, String token})? _server(String? url, String? token) =>
+      (url ?? '').trim().isEmpty
+          ? null
+          : (url: url!.trim(), token: (token ?? '').trim());
 
   // ── Image host (for journal photos) ───────────────────────────────────
   /// 'none' | 'github' | 'custom'
@@ -235,12 +222,6 @@ class AppSettings {
   /// with [leaderboardPublicKey]. Both base64 (raw bytes).
   final String leaderboardPrivateKey;
   final String leaderboardPublicKey;
-  /// Optional: target repo for "贡献到社区榜单" PR flow. Owner/repo, branch,
-  /// PAT with `pull_requests:write` + `contents:write` on a fork.
-  final String? leaderboardRepoOwner;
-  final String? leaderboardRepoName;
-  final String leaderboardRepoBranch;
-  final String? leaderboardRepoPat;
   /// Optional: centralised leaderboard server (REST). See
   /// docs/leaderboard-server-api.md for the contract. Empty = disabled.
   final String? leaderboardServerUrl;
@@ -318,19 +299,7 @@ class AppSettings {
     this.groupFollowMusic = true,
     this.groupTransport = GroupTransport.lan,
     this.groupAutoConnect = true,
-    this.lanScanIp,
-    this.lanScanCidrBits = 24,
     this.peerOverrides = const {},
-    this.webrtcSignalingPath = '/explore_journal/signaling',
-    this.webrtcSignalingPollSec = 5,
-    this.webrtcIceServers = 'stun:stun.l.google.com:19302',
-    this.frpServerAddr,
-    this.frpServerPort = 7000,
-    this.frpToken,
-    this.frpProtocol = 'quic',
-    this.frpDashboardUrl,
-    this.frpDashboardUser,
-    this.frpDashboardPass,
     this.relayServerUrl,
     this.relayToken,
     this.imgHostKind = 'none',
@@ -361,10 +330,6 @@ class AppSettings {
     this.avatarBase64 = '',
     this.leaderboardPrivateKey = '',
     this.leaderboardPublicKey = '',
-    this.leaderboardRepoOwner,
-    this.leaderboardRepoName,
-    this.leaderboardRepoBranch = 'main',
-    this.leaderboardRepoPat,
     this.leaderboardServerUrl,
     this.leaderboardServerToken,
     this.aiPersona = '',
@@ -428,19 +393,7 @@ class AppSettings {
     bool? groupFollowMusic,
     GroupTransport? groupTransport,
     bool? groupAutoConnect,
-    String? lanScanIp,
-    int? lanScanCidrBits,
     Map<String, Map<String, dynamic>>? peerOverrides,
-    String? webrtcSignalingPath,
-    int? webrtcSignalingPollSec,
-    String? webrtcIceServers,
-    String? frpServerAddr,
-    int? frpServerPort,
-    String? frpToken,
-    String? frpProtocol,
-    String? frpDashboardUrl,
-    String? frpDashboardUser,
-    String? frpDashboardPass,
     String? relayServerUrl,
     String? relayToken,
     String? imgHostKind,
@@ -470,10 +423,6 @@ class AppSettings {
     String? avatarBase64,
     String? leaderboardPrivateKey,
     String? leaderboardPublicKey,
-    String? leaderboardRepoOwner,
-    String? leaderboardRepoName,
-    String? leaderboardRepoBranch,
-    String? leaderboardRepoPat,
     String? leaderboardServerUrl,
     String? leaderboardServerToken,
     String? aiPersona,
@@ -537,20 +486,7 @@ class AppSettings {
         groupFollowMusic: groupFollowMusic ?? this.groupFollowMusic,
         groupTransport: groupTransport ?? this.groupTransport,
         groupAutoConnect: groupAutoConnect ?? this.groupAutoConnect,
-        lanScanIp: lanScanIp ?? this.lanScanIp,
-        lanScanCidrBits: lanScanCidrBits ?? this.lanScanCidrBits,
         peerOverrides: peerOverrides ?? this.peerOverrides,
-        webrtcSignalingPath: webrtcSignalingPath ?? this.webrtcSignalingPath,
-        webrtcSignalingPollSec:
-            webrtcSignalingPollSec ?? this.webrtcSignalingPollSec,
-        webrtcIceServers: webrtcIceServers ?? this.webrtcIceServers,
-        frpServerAddr: frpServerAddr ?? this.frpServerAddr,
-        frpServerPort: frpServerPort ?? this.frpServerPort,
-        frpToken: frpToken ?? this.frpToken,
-        frpProtocol: frpProtocol ?? this.frpProtocol,
-        frpDashboardUrl: frpDashboardUrl ?? this.frpDashboardUrl,
-        frpDashboardUser: frpDashboardUser ?? this.frpDashboardUser,
-        frpDashboardPass: frpDashboardPass ?? this.frpDashboardPass,
         relayServerUrl: relayServerUrl ?? this.relayServerUrl,
         relayToken: relayToken ?? this.relayToken,
         imgHostKind: imgHostKind ?? this.imgHostKind,
@@ -588,12 +524,6 @@ class AppSettings {
             leaderboardPrivateKey ?? this.leaderboardPrivateKey,
         leaderboardPublicKey:
             leaderboardPublicKey ?? this.leaderboardPublicKey,
-        leaderboardRepoOwner:
-            leaderboardRepoOwner ?? this.leaderboardRepoOwner,
-        leaderboardRepoName: leaderboardRepoName ?? this.leaderboardRepoName,
-        leaderboardRepoBranch:
-            leaderboardRepoBranch ?? this.leaderboardRepoBranch,
-        leaderboardRepoPat: leaderboardRepoPat ?? this.leaderboardRepoPat,
         leaderboardServerUrl:
             leaderboardServerUrl ?? this.leaderboardServerUrl,
         leaderboardServerToken:
@@ -656,21 +586,9 @@ class AppSettings {
         'selfPeerId': selfPeerId,
         'groupBroadcastMusic': groupBroadcastMusic,
         'groupFollowMusic': groupFollowMusic,
-        'groupTransport': groupTransport.index,
+        'groupTransport': groupTransport.id,
         'groupAutoConnect': groupAutoConnect,
-        'lanScanIp': lanScanIp,
-        'lanScanCidrBits': lanScanCidrBits,
         'peerOverrides': peerOverrides,
-        'webrtcSignalingPath': webrtcSignalingPath,
-        'webrtcSignalingPollSec': webrtcSignalingPollSec,
-        'webrtcIceServers': webrtcIceServers,
-        'frpServerAddr': frpServerAddr,
-        'frpServerPort': frpServerPort,
-        'frpToken': frpToken,
-        'frpProtocol': frpProtocol,
-        'frpDashboardUrl': frpDashboardUrl,
-        'frpDashboardUser': frpDashboardUser,
-        'frpDashboardPass': frpDashboardPass,
         'relayServerUrl': relayServerUrl,
         'relayToken': relayToken,
         'imgHostKind': imgHostKind,
@@ -700,10 +618,6 @@ class AppSettings {
         'avatarBase64': avatarBase64,
         'leaderboardPrivateKey': leaderboardPrivateKey,
         'leaderboardPublicKey': leaderboardPublicKey,
-        'leaderboardRepoOwner': leaderboardRepoOwner,
-        'leaderboardRepoName': leaderboardRepoName,
-        'leaderboardRepoBranch': leaderboardRepoBranch,
-        'leaderboardRepoPat': leaderboardRepoPat,
         'leaderboardServerUrl': leaderboardServerUrl,
         'leaderboardServerToken': leaderboardServerToken,
         'aiPersona': aiPersona,
@@ -785,23 +699,6 @@ class AppSettings {
         heatWidth: _dblIn(j['heatWidth'], 0.5, 3.0, 1.0),
         heatHeight: _dblIn(j['heatHeight'], 0.3, 2.0, 1.0),
         heatRange: _intIn(j['heatRange'], 0, 3, 0),
-        groupTransport: _enumAt(
-            GroupTransport.values, j['groupTransport'], GroupTransport.lan),
-        lanScanIp: _str(j['lanScanIp']),
-        lanScanCidrBits: _intIn(j['lanScanCidrBits'], 8, 30, 24),
-        webrtcSignalingPath:
-            _str(j['webrtcSignalingPath']) ?? '/explore_journal/signaling',
-        webrtcSignalingPollSec:
-            _intIn(j['webrtcSignalingPollSec'], 1, 3600, 5),
-        webrtcIceServers:
-            _str(j['webrtcIceServers']) ?? 'stun:stun.l.google.com:19302',
-        frpServerAddr: _str(j['frpServerAddr']),
-        frpServerPort: _intIn(j['frpServerPort'], 1, 65535, 7000),
-        frpToken: _str(j['frpToken']),
-        frpProtocol: _str(j['frpProtocol']) ?? 'quic',
-        frpDashboardUrl: _str(j['frpDashboardUrl']),
-        frpDashboardUser: _str(j['frpDashboardUser']),
-        frpDashboardPass: _str(j['frpDashboardPass']),
         heatRangeFromMs: _intIn(j['heatRangeFromMs'], 0, _kMaxMs, 0),
         heatRangeToMs: _intIn(j['heatRangeToMs'], 0, _kMaxMs, 0),
         heatFogBaseline: _flag(j['heatFogBaseline'], true),
@@ -823,6 +720,8 @@ class AppSettings {
         selfPeerId: _str(j['selfPeerId']),
         groupBroadcastMusic: _flag(j['groupBroadcastMusic'], false),
         groupFollowMusic: _flag(j['groupFollowMusic'], true),
+        groupTransport: GroupTransport.fromId(j['groupTransport'],
+            hasRelay: (j['relayServerUrl'] ?? '') != ''),
         groupAutoConnect: _flag(j['groupAutoConnect'], true),
         peerOverrides: {
           if (j['peerOverrides'] case final Map all)
@@ -864,11 +763,6 @@ class AppSettings {
             _str(j['leaderboardPrivateKey']) ?? '',
         leaderboardPublicKey:
             _str(j['leaderboardPublicKey']) ?? '',
-        leaderboardRepoOwner: j['leaderboardRepoOwner']?.toString(),
-        leaderboardRepoName: j['leaderboardRepoName']?.toString(),
-        leaderboardRepoBranch:
-            j['leaderboardRepoBranch']?.toString() ?? 'main',
-        leaderboardRepoPat: j['leaderboardRepoPat']?.toString(),
         leaderboardServerUrl: _str(j['leaderboardServerUrl']),
         leaderboardServerToken: _str(j['leaderboardServerToken']),
         aiPersona: _str(j['aiPersona']) ?? '',
@@ -900,24 +794,29 @@ class AppSettings {
       );
 }
 
+/// 组队里的编号是「谁~哪台设备」，这里取前半段。同一个人的手机和车机颜色、头像、备注和
+/// 排行榜都算在这个人头上。旧版 App 的编号没有后半段。
+String personOf(String peerId) => peerId.split('~').first;
+
+/// 给队友单独设置的显示方式，按人记。
 extension PeerOverrideX on AppSettings {
   /// True unless the user has explicitly hidden this peer.
   bool peerVisible(String peerId) {
-    final v = peerOverrides[peerId]?['visible'];
+    final v = peerOverrides[personOf(peerId)]?['visible'];
     return v is bool ? v : true;
   }
 
   /// Override color (ARGB) or null to fall back to the auto-assigned palette
   /// color reported by the peer itself.
   int? peerColor(String peerId) {
-    final c = peerOverrides[peerId]?['color'];
+    final c = peerOverrides[personOf(peerId)]?['color'];
     return c is int ? c : null;
   }
 
   /// Override display name (e.g. "老王") or null to use what the peer
   /// reported.
   String? peerName(String peerId) {
-    final n = peerOverrides[peerId]?['name'];
+    final n = peerOverrides[personOf(peerId)]?['name'];
     return n is String && n.isNotEmpty ? n : null;
   }
 }
@@ -935,6 +834,9 @@ class PrefsStore {
   /// 整份丢了时，也靠它把密码找回来。
   static const _kHeld = 'secure_credential_keys';
 
+  /// 存着的组队连接方式已经取消、换成了还在的那种。true=还没告诉用户，
+  /// false=说过了；组队页负责说和改。
+  static const kGroupTransportMoved = 'group_transport_moved';
 
   /// 上次读到或存下的样子，存的时候只写和它不一样的。
   Map<String, dynamic> _last = factorySettings;
@@ -944,6 +846,10 @@ class PrefsStore {
     if (kIsWeb) return const AppSettings();
     final p = await SharedPreferences.getInstance();
     final file = SettingsFile(p), j = file.read();
+    if (GroupTransport.retired(j['groupTransport']) &&
+        !p.containsKey(kGroupTransportMoved)) {
+      await p.setBool(kGroupTransportMoved, true);
+    }
     final plain = <String, String>{}, marked = <String>{};
     for (final k in kVaultSecretKeys) {
       if (j[k] case final String v when v != '') {

@@ -89,9 +89,6 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        // Embedded frp client (frpc) channel — no-ops gracefully when the
-        // gomobile AAR isn't bundled (reflection-based, see FrpBridge).
-        FrpBridge.register(flutterEngine)
         DeviceChannel.attach(flutterEngine, this) { route ->
             nextRoute = route
             recreate()
@@ -121,7 +118,6 @@ class MainActivity : FlutterActivity() {
                     if (lock?.isHeld == true) lock?.release()
                     result.success(true)
                 }
-                "status" -> result.success(lock?.isHeld == true)
                 else -> result.notImplemented()
             }
         }

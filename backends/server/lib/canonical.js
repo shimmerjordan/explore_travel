@@ -54,15 +54,6 @@ function canonicalBytes(entry) {
   return Buffer.from(sortedJson(canonicalOf(entry)), 'utf8');
 }
 
-/** 16-hex-char content hash — must match `LeaderboardEntry.contentHash()`. */
-function contentHash(entry) {
-  return crypto
-    .createHash('sha256')
-    .update(canonicalBytes(entry))
-    .digest('hex')
-    .slice(0, 16);
-}
-
 // Raw 32-byte Ed25519 public key → SPKI DER wrapper node:crypto accepts.
 const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
@@ -83,4 +74,4 @@ function verifyEntry(entry) {
   }
 }
 
-module.exports = { sortedJson, canonicalOf, canonicalBytes, contentHash, verifyEntry };
+module.exports = { sortedJson, canonicalOf, canonicalBytes, verifyEntry };

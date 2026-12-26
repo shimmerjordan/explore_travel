@@ -66,57 +66,24 @@ enum FogStyle {
   }
 }
 
-/// How peers reach each other.
-/// - lan:    Anything IP-routable between members — home Wi-Fi, ZeroTier,
-///           Tailscale, hotspot. The app uses UDP multicast + TCP. ZT users
-///           start their ZT client *outside* the app; once their devices
-///           can ping each other, this transport just works.
-/// - webrtc: No LAN required. Members share a WebDAV account; the app uses
-///           it to exchange SDP/ICE, then connects P2P directly. Use this
-///           when members are on totally separate networks.
-///
-/// - frp:    No LAN required, minimal server bandwidth. Members run an
-///           embedded frp client (frpc) against a shared frp server (frps)
-///           and hole-punch direct P2P connections via XTCP. The frps only
-///           coordinates the punch; once the tunnel is up, location/chat data
-///           flows peer-to-peer. Interoperates with standard frpc/frps.
-///
-/// `zerotier` is kept as a legacy enum value so older saved settings still
-/// load, but it's now treated identically to `lan` and not exposed in UI.
-///
-/// IMPORTANT: enum order is the on-disk index (see prefs.dart toJson/fromJson)
-/// and the transport int passed to GroupService.create — only ever APPEND.
-enum GroupTransport { lan, zerotier, webrtc, frp, relay }
+/// 队友之间怎么连。
+enum GroupTransport {
+  /// 同一个 Wi-Fi、热点，或者 ZeroTier / Tailscale 这类虚拟局域网。
+  lan(0),
 
-extension GroupTransportX on GroupTransport {
-  /// Maps the legacy `zerotier` value to `lan` so the rest of the code only
-  /// sees the live cases.
-  GroupTransport get canonical =>
-      this == GroupTransport.zerotier ? GroupTransport.lan : this;
+  /// 自己架的中继服务器，各自在哪儿上网都行。
+  relay(4);
 
-  String get label => switch (canonical) {
-        GroupTransport.lan => '局域网 / 虚拟局域网',
-        GroupTransport.webrtc => 'WebRTC + WebDAV 信令',
-        GroupTransport.frp => 'frp XTCP 打洞（内置 frpc）',
-        GroupTransport.relay => '云中继服务器（自建后端）',
-        _ => '局域网 / 虚拟局域网',
-      };
+  const GroupTransport(this.id);
 
-  String get description => switch (canonical) {
-        GroupTransport.lan =>
-          '同一个 Wi-Fi / 热点 / ZeroTier / Tailscale 都可以。'
-              '用 UDP 多播自动发现，最简单稳定。',
-        GroupTransport.webrtc =>
-          '成员不在同一个网络时用这个。配同一个 WebDAV 账户做信令，之后 P2P 直连。',
-        GroupTransport.frp =>
-          '配一台远端 frp 服务端（frps），内置的 frpc 通过 XTCP 打洞直连其他成员。'
-              '服务器只协助打洞、几乎不占带宽，可组大型虚拟局域网。',
-        GroupTransport.relay =>
-          '最省心的跨网方案：所有成员连到同一台自建后端（backends/ 一键 Docker '
-              '部署），WebSocket 中继转发。配合共享口令实现端到端加密，'
-              '服务器只见密文。',
-        _ => '',
-      };
+  /// 存进设置里的编号。1～3 曾经是别的连接方式，不能拿来表示新的意思。
+  final int id;
+
+  /// 早先的 ZeroTier 就是局域网；WebRTC 和 frp 已经取消，填过中继地址的改用中继。
+  static GroupTransport fromId(Object? id, {required bool hasRelay}) =>
+      id == relay.id || (hasRelay && retired(id)) ? relay : lan;
+
+  static bool retired(Object? id) => id == 2 || id == 3;
 }
 
 class TrackPoint {

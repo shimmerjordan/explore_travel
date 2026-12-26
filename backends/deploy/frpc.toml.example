@@ -12,6 +12,11 @@ auth.token = "your-frps-token"
 # 排行榜条目自带签名，但 HTTP 头等元数据仍值得保护）。
 transport.tls.enable = true
 
+# 服务器到 frps 这一段丢包高（跨境、家宽晚高峰）时，默认的 tcp 会越走越慢。丢一点换
+# quic，丢得多换 kcp（快得多，流量多三成）。frps 那头要同时写上 quicBindPort = 7000 或
+# kcpBindPort = 7000，并放行同号的 UDP。实测数字见 docs/self-host.md「弱网与省流量」。
+# transport.protocol = "quic"
+
 # remotePort / vhostHTTPPort 也要避开 80 / 443 / 8080：frps 若架在家宽上，
 # 这三个端口的入方向被运营商封了，隧道能连上但公网访问不到。
 #

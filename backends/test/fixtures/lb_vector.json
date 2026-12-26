@@ -1,34 +1,60 @@
 {
-  "entry": {
-    "peerId": "test-peer-0001",
-    "publicKey": "dVxMuSVsp83ErP3Gz+7ahJAX5bn5UU6ZGRvWfgsNQnY=",
-    "displayName": "测试者 Tester ✓",
-    "avatarBase64": "",
-    "globalKm2": 12345.6789012345,
-    "globalPercent": 0.0024204821,
-    "monthKm2": {
-      "2026-04": 12.3,
-      "2026-05": 4.5,
-      "2026-07": 0.0186378065
+  "old": {
+    "entry": {
+      "peerId": "test-peer-0001",
+      "publicKey": "dVxMuSVsp83ErP3Gz+7ahJAX5bn5UU6ZGRvWfgsNQnY=",
+      "displayName": "测试者 Tester ✓",
+      "avatarBase64": "",
+      "globalKm2": 12345.6789012345,
+      "globalPercent": 0.0024204821,
+      "monthKm2": {
+        "2026-04": 12.3,
+        "2026-05": 4.5,
+        "2026-07": 0.0186378065
+      },
+      "statsAt": "2026-07-10T08:30:12.345Z",
+      "signature": "4+7t/j75AUCxFnHZ12pJhmwnepoZX3oua1V6HUmW8Gggwwvc7yMQuhGLcTzBBYCQ7hUkwG6FtCnOsUryBCYSDg=="
     },
-    "statsAt": "2026-07-10T08:30:12.345Z",
-    "signature": "4+7t/j75AUCxFnHZ12pJhmwnepoZX3oua1V6HUmW8Gggwwvc7yMQuhGLcTzBBYCQ7hUkwG6FtCnOsUryBCYSDg=="
+    "canonical": "{\"avatarBase64\":\"\",\"displayName\":\"测试者 Tester ✓\",\"globalKm2\":12345.6789012345,\"globalPercent\":0.0024204821,\"monthKm2\":{\"2026-04\":12.3,\"2026-05\":4.5,\"2026-07\":0.0186378065},\"peerId\":\"test-peer-0001\",\"publicKey\":\"dVxMuSVsp83ErP3Gz+7ahJAX5bn5UU6ZGRvWfgsNQnY=\",\"statsAt\":\"2026-07-10T08:30:12.345Z\"}",
+    "tampered": {
+      "peerId": "test-peer-0001",
+      "publicKey": "dVxMuSVsp83ErP3Gz+7ahJAX5bn5UU6ZGRvWfgsNQnY=",
+      "displayName": "测试者 Tester ✓",
+      "avatarBase64": "",
+      "globalKm2": 999999.0,
+      "globalPercent": 0.0024204821,
+      "monthKm2": {
+        "2026-04": 12.3,
+        "2026-05": 4.5,
+        "2026-07": 0.0186378065
+      },
+      "statsAt": "2026-07-10T08:30:12.345Z",
+      "signature": "4+7t/j75AUCxFnHZ12pJhmwnepoZX3oua1V6HUmW8Gggwwvc7yMQuhGLcTzBBYCQ7hUkwG6FtCnOsUryBCYSDg=="
+    }
   },
-  "canonical": "{\"avatarBase64\":\"\",\"displayName\":\"测试者 Tester ✓\",\"globalKm2\":12345.6789012345,\"globalPercent\":0.0024204821,\"monthKm2\":{\"2026-04\":12.3,\"2026-05\":4.5,\"2026-07\":0.0186378065},\"peerId\":\"test-peer-0001\",\"publicKey\":\"dVxMuSVsp83ErP3Gz+7ahJAX5bn5UU6ZGRvWfgsNQnY=\",\"statsAt\":\"2026-07-10T08:30:12.345Z\"}",
-  "contentHash": "8746cba16b241d48",
-  "tampered": {
-    "peerId": "test-peer-0001",
-    "publicKey": "dVxMuSVsp83ErP3Gz+7ahJAX5bn5UU6ZGRvWfgsNQnY=",
-    "displayName": "测试者 Tester ✓",
-    "avatarBase64": "",
-    "globalKm2": 999999.0,
-    "globalPercent": 0.0024204821,
-    "monthKm2": {
-      "2026-04": 12.3,
-      "2026-05": 4.5,
-      "2026-07": 0.0186378065
+  "now": {
+    "entry": {
+      "peerId": "test-peer-0002",
+      "publicKey": "dVxMuSVsp83ErP3Gz+7ahJAX5bn5UU6ZGRvWfgsNQnY=",
+      "displayName": "阿\"甲\"\\\n🌍 \u0007",
+      "avatarBase64": "ACVKb5S53gMoTXKXvOEGK1B1mr/kCS5TeJ3C5wwxVnugxeoPNFl+o8jtEjdcgabL8BU6X4SpzvMYPWKHrNH2G0Bliq/U+R5DaI2y1/whRmuQtdr/JEluk7jdAidMcZa74AUqTw==",
+      "globalKm2": 42.0,
+      "globalPercent": 8.23413165200207e-8,
+      "monthKm2": {},
+      "statsAt": "2026-12-25T09:00:00.000Z",
+      "signature": "YODXSehxdoyPumjEodu8xMCb9EQOMsLQVt/JJPTScnF3YodnBcGg3Y7s4Bahis78lBTq7vq8Fmy1ilkKcVr8Cw=="
     },
-    "statsAt": "2026-07-10T08:30:12.345Z",
-    "signature": "4+7t/j75AUCxFnHZ12pJhmwnepoZX3oua1V6HUmW8Gggwwvc7yMQuhGLcTzBBYCQ7hUkwG6FtCnOsUryBCYSDg=="
+    "canonical": "{\"avatarBase64\":\"ACVKb5S53gMoTXKXvOEGK1B1mr/kCS5TeJ3C5wwxVnugxeoPNFl+o8jtEjdcgabL8BU6X4SpzvMYPWKHrNH2G0Bliq/U+R5DaI2y1/whRmuQtdr/JEluk7jdAidMcZa74AUqTw==\",\"displayName\":\"阿\\\"甲\\\"\\\\\\n🌍 \\u0007\",\"globalKm2\":42,\"globalPercent\":8.23413165200207e-8,\"monthKm2\":{},\"peerId\":\"test-peer-0002\",\"publicKey\":\"dVxMuSVsp83ErP3Gz+7ahJAX5bn5UU6ZGRvWfgsNQnY=\",\"statsAt\":\"2026-12-25T09:00:00.000Z\"}",
+    "tampered": {
+      "peerId": "test-peer-0002",
+      "publicKey": "dVxMuSVsp83ErP3Gz+7ahJAX5bn5UU6ZGRvWfgsNQnY=",
+      "displayName": "阿\"甲\"\\\n🌍 \u0007",
+      "avatarBase64": "ACVKb5S53gMoTXKXvOEGK1B1mr/kCS5TeJ3C5wwxVnugxeoPNFl+o8jtEjdcgabL8BU6X4SpzvMYPWKHrNH2G0Bliq/U+R5DaI2y1/whRmuQtdr/JEluk7jdAidMcZa74AUqTw==",
+      "globalKm2": 999999.0,
+      "globalPercent": 8.23413165200207e-8,
+      "monthKm2": {},
+      "statsAt": "2026-12-25T09:00:00.000Z",
+      "signature": "YODXSehxdoyPumjEodu8xMCb9EQOMsLQVt/JJPTScnF3YodnBcGg3Y7s4Bahis78lBTq7vq8Fmy1ilkKcVr8Cw=="
+    }
   }
 }

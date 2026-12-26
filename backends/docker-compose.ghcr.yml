@@ -47,11 +47,12 @@ services:
       # 命令导出（见文件末尾），而且 `docker compose down -v` 会连数据一起删掉。
       - "/share/Web/ej_data/backend:/data"
     environment:
-      # 经 frp / Cloudflare / 任何反代暴露时必须为 "1"，否则所有用户共享一个
-      # 限流桶（看到的 IP 永远是反代自己）。直接暴露端口时设 "0"。
+      # 限流按来源 IP 分桶。"1" 是不管谁带来的转发头都信，反代在公网另一台机器上时
+      # 才非它不可（cloudflared、frpc 从内网连过来，设 "0" 也认得）。直接暴露端口时
+      # 设 "0"，不然谁都能自己编一个来源。
       TRUST_PROXY: "1"
       # 留空 = 排行榜公开可写 / 组队中继公开可连。填上后要把同样的值填进 App：
-      # 排行榜页「配置社区服务器」填 LB_WRITE_TOKEN，组队设置「中继令牌」填
+      # 排行榜页右上角「排行榜服务器」填 LB_WRITE_TOKEN，组队页「服务器的访问口令」填
       # GROUP_TOKEN。生成：openssl rand -hex 24
       LB_WRITE_TOKEN: ""
       GROUP_TOKEN: ""

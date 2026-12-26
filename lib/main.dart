@@ -19,12 +19,10 @@ import 'ui/playback/playback_screen.dart';
 import 'ui/explore/explore_screen.dart';
 import 'ui/timeline/timeline_screen.dart';
 import 'ui/ai_planner/ai_planner_screen.dart';
-import 'ui/chat/chat_screen.dart';
+import 'ui/group/group_screen.dart';
 import 'ui/music/music_screen.dart';
 import 'ui/backup/backup_screen.dart';
 import 'ui/imghost/imghost_settings_screen.dart';
-import 'ui/group_setup/group_setup_screen.dart';
-import 'ui/group_setup/group_diagnostics_screen.dart';
 import 'ui/leaderboard/leaderboard_screen.dart';
 import 'ui/about/about_screen.dart';
 import 'ui/permissions/permissions_screen.dart';
@@ -210,7 +208,7 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
       GoRoute(path: '/explore', builder: (_, __) => const ExploreScreen()),
       GoRoute(path: '/timeline', builder: (_, __) => const TimelineScreen()),
       GoRoute(path: '/ai', builder: (_, __) => const AiPlannerScreen()),
-      GoRoute(path: '/group', builder: (_, __) => const ChatScreen()),
+      GoRoute(path: '/group', builder: (_, __) => const GroupScreen()),
       GoRoute(path: '/music', builder: (_, __) => const MusicScreen()),
       GoRoute(path: '/backup', builder: (_, __) => const BackupScreen()),
       GoRoute(
@@ -219,10 +217,7 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
       GoRoute(path: '/debug', builder: (_, __) => const DebugScreen()),
       GoRoute(
           path: '/group/setup',
-          builder: (_, __) => const GroupSetupScreen()),
-      GoRoute(
-          path: '/group/diag',
-          builder: (_, __) => const GroupDiagnosticsScreen()),
+          builder: (_, __) => const GroupScreen()),
       GoRoute(
           path: '/leaderboard',
           builder: (_, __) => const LeaderboardScreen()),

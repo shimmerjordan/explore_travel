@@ -1,49 +1,21 @@
 import 'dart:io';
+
 import 'package:flutter/services.dart';
-import 'group_diagnostics.dart';
 
-/// Thin wrapper around [WifiManager.MulticastLock] via a platform channel.
-/// No-op on non-Android (other platforms don't need this — Wi-Fi multicast
-/// just works on iOS/macOS/Linux/Windows).
-///
-/// The native side keeps ONE process-wide lock with `setReferenceCounted(false)`,
-/// so [release] drops it for everyone regardless of who called [acquire]. Any
-/// caller that isn't the owner of the group session — the connectivity probe,
-/// notably — must consult [isHeld] first and leave the lock alone when someone
-/// else is already holding it.
+/// 安卓为了省电默认把组播包挡在 Wi-Fi 芯片外，要收到别人的广播得先拿这把锁。
+/// 别的平台没有这回事，什么也不做。拿着它很费电，只在前台拿。
 class MulticastLock {
-  static const _ch =
-      MethodChannel('explorejournal/multicast_lock');
+  static const _channel = MethodChannel('explorejournal/multicast_lock');
+  static final _users = <Object>{};
 
-  /// Whether the process-wide lock is held right now. Always false off Android
-  /// (where there is no lock to hold).
-  static Future<bool> isHeld() async {
-    if (!Platform.isAndroid) return false;
-    try {
-      return await _ch.invokeMethod<bool>('status') == true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  static Future<void> acquire() async {
+  /// [user] 要用时、用完时各说一声。组队和搬设置可能同时在用，都用完了才放手。
+  static Future<void> hold(Object user, bool on) async {
     if (!Platform.isAndroid) return;
+    on ? _users.add(user) : _users.remove(user);
     try {
-      final held = await _ch.invokeMethod<bool>('acquire');
-      groupDiagnostics.info('mcast',
-          held == true
-              ? 'MulticastLock acquired'
-              : 'MulticastLock.acquire returned false');
-    } catch (e) {
-      groupDiagnostics.error('mcast', 'MulticastLock acquire failed: $e');
-    }
-  }
-
-  static Future<void> release() async {
-    if (!Platform.isAndroid) return;
-    try {
-      await _ch.invokeMethod('release');
-      groupDiagnostics.info('mcast', 'MulticastLock released');
-    } catch (_) {}
+      await _channel.invokeMethod<Object?>(_users.isEmpty ? 'release' : 'acquire');
+    } on PlatformException catch (_) {
+      // 拿不到只是发现队友慢一点，还有扫描和手动填地址。
+    } on MissingPluginException catch (_) {}
   }
 }

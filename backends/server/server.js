@@ -11,8 +11,8 @@
 // Extending: drop a file in `modules/` exporting
 //   (cfg) => ({ name, routes?, onUpgrade?, status?, shutdown? })
 // and add it to MODULES below. Routes and upgrade paths are namespaced by
-// convention (`/<module>/v1/…`); the leaderboard keeps its doc-mandated
-// root paths (`/entries`, `/monthly`, `/index`).
+// convention (`/<module>/v<N>/…`); the leaderboard keeps its doc-mandated
+// root paths (`/entries`, `/avatars`).
 //
 // Everything is configured via environment variables — see README.md.
 
@@ -30,13 +30,15 @@ const cfg = {
   lbWriteToken: process.env.LB_WRITE_TOKEN || '',
   lbReadsPerMin: Number(process.env.LB_READS_PER_MIN || 60),
   lbWritesPerMin: Number(process.env.LB_WRITES_PER_MIN || 10),
+  lbAvatarsPerMin: Number(process.env.LB_AVATARS_PER_MIN || 600),
   lbMaxEntryBytes: Number(process.env.LB_MAX_ENTRY_BYTES || 96 * 1024),
+  lbMaxMb: Number(process.env.LB_MAX_MB || 16),
   // group relay
   groupToken: process.env.GROUP_TOKEN || '',
   groupMaxRoomSize: Number(process.env.GROUP_MAX_ROOM_SIZE || 32),
-  groupMaxMessage: Number(process.env.GROUP_MAX_MESSAGE || 4 * 1024 * 1024),
-  groupMsgsPerSec: Number(process.env.GROUP_MSGS_PER_SEC || 50),
-  groupBytesPerSec: Number(process.env.GROUP_BYTES_PER_SEC || 512 * 1024),
+  groupMaxClients: Number(process.env.GROUP_MAX_CLIENTS || 200),
+  groupMaxMemoryMb: Number(process.env.GROUP_MAX_MEMORY_MB || 64),
+  groupBytesPerSec: Number(process.env.GROUP_BYTES_PER_SEC || 128 * 1024),
   groupConnectsPerMin: Number(process.env.GROUP_CONNECTS_PER_MIN || 30),
 };
 
@@ -87,7 +89,7 @@ if (MODULES.length === 0) {
 const router = new Router();
 for (const m of MODULES) {
   for (const r of m.routes || []) {
-    router.add(r.method, r.pattern, r.handler, { maxBody: r.maxBody });
+    router.add(r.method, r.pattern, r.handler, { maxBody: r.maxBody, before: r.before });
   }
 }
 
@@ -108,6 +110,7 @@ router.add('GET', '/api/status', (req, res) => {
 });
 
 const server = http.createServer(async (req, res) => {
+  if (plain.delete(req.socket)) plain.add(req.socket);
   try {
     const handled = await router.dispatch(req, res);
     if (!handled) sendJson(res, 404, { error: 'not found' });
@@ -118,13 +121,31 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// Short timeouts keep half-open connections from pinning sockets on a
-// small instance. WebSocket upgrades detach from these automatically.
-server.requestTimeout = 30000;
-server.headersTimeout = 15000;
-server.keepAliveTimeout = 20000;
+// 半死不活的连接不能一直占着，但也要给丢包厉害的手机留够重传的时间：一份带头像的成绩
+// 有二十几 KB，每秒只走几百字节也得传完。组队的长连接升级之后不受这些限制。
+server.headersTimeout = 30000;
+server.requestTimeout = 120000;
+server.timeout = 120000; // 响应发了一半，对方不收了
+// 要比前面的反代留得久（cloudflared 90 秒，Caddy 2 分钟）：由这边先关的话，正好赶上反代
+// 拿这条连接发下一个请求，那个请求就丢了。
+server.keepAliveTimeout = 125000;
+
+// 普通连接按最近一次来请求的先后排着，太多了就请走最久没动静的那条。光有总数上限的话，
+// 谁开上一千条不说话的连接，别人就都进不来了。组队的长连接另有自己的上限，不在这里排。
+const MAX_PLAIN = 800;
+const plain = new Set();
+server.on('connection', (socket) => {
+  plain.add(socket);
+  socket.on('close', () => plain.delete(socket));
+  if (plain.size > MAX_PLAIN) plain.values().next().value.destroy();
+});
+server.maxConnections = MAX_PLAIN + cfg.groupMaxClients + 100;
 
 server.on('upgrade', (req, socket) => {
+  plain.delete(socket);
+  // Node hands the socket over without its own error listener; an RST while we
+  // are still writing a refusal would otherwise take the whole process down.
+  socket.on('error', () => socket.destroy());
   try {
     socket.setTimeout(0);
     const u = parseUrl(req.url, true);
@@ -154,16 +175,17 @@ function shutdown(sig) {
   shuttingDown = true;
   log.info('main', `${sig} — shutting down`);
   server.close();
-  for (const m of MODULES) {
+  const bye = MODULES.map(async (m) => {
     try {
-      m.shutdown?.();
+      await m.shutdown?.();
     } catch (e) {
       log.error('main', `${m.name} shutdown: ${e}`);
     }
-  }
-  // Give close frames/flushes a moment, then exit hard.
-  setTimeout(() => process.exit(0), 500).unref?.();
-  process.exitCode = 0;
+  });
+  // 给组队的告别消息一点时间发出去，榜单要等它写完。盘卡住了也不能一直不退。
+  const moment = new Promise((done) => setTimeout(done, 500));
+  Promise.all([...bye, moment]).then(() => process.exit(0));
+  setTimeout(() => process.exit(0), 5000).unref();
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));

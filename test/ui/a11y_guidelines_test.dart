@@ -341,20 +341,18 @@ void main() {
       expect(gpsSignalBars(accuracyMeters: 8, reportedAt: null), 0);
     });
 
-    test('队友标记：带上是谁 + 多久没联系', () {
-      expect(peerMarkerSemanticLabel(name: '小明', age: Duration.zero),
-          '队友 小明，位置实时');
+    test('队友标记：是谁、在不在线、位置是什么时候的', () {
+      final now = DateTime.now();
       expect(
-          peerMarkerSemanticLabel(
-              name: '小明', age: const Duration(seconds: 45)),
-          '队友 小明，45 秒未联系');
+          peerMarkerLabel(
+              name: '小明',
+              online: true,
+              at: DateTime(now.year, now.month, now.day, 8, 5)),
+          '小明，在线，8:05 在这里');
       expect(
-          peerMarkerSemanticLabel(
-              name: '小明', age: const Duration(minutes: 7)),
-          '队友 小明，7 分钟未联系');
-      expect(
-          peerMarkerSemanticLabel(name: '', age: const Duration(hours: 2)),
-          '队友，2 小时未联系');
+          peerMarkerLabel(
+              name: '小明', online: false, at: DateTime(2020, 1, 2, 20)),
+          '小明，已离线，2020年1月2日 20:00 在这里');
     });
 
     test('回放进度条：读的是时刻，不是百分比', () {

@@ -2364,7 +2364,6 @@ const kVaultSecretKeys = <String>{
   'githubPat',
   'githubPrivatePat',
   'customAuthHeader',
-  'leaderboardRepoPat',
   'leaderboardServerToken',
   // OneDrive refresh token — a long-lived bearer-equivalent for the user's
   // whole drive (app folder); must never ride along in an exported backup.
@@ -2376,8 +2375,6 @@ const kVaultSecretKeys = <String>{
   // Group / P2P networking credentials. These reach a server the user controls
   // and can be replayed by anyone holding them, so they belong here for the
   // same reason `webdavPass` does.
-  'frpToken',
-  'frpDashboardPass',
   'relayToken',
   // Map provider API keys. Metered against the owner's account: a leaked key is
   // someone else's quota (and bill) being spent. Not "secret" in the sense of

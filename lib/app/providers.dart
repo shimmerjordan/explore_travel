@@ -1,15 +1,9 @@
 import 'dart:async';
-import 'dart:convert';
-import 'package:crypto/crypto.dart' as crypto_hash;
-import 'package:drift/drift.dart' show Value;
-import 'package:flutter/widgets.dart'
-    show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:uuid/uuid.dart';
 import '../core/prefs.dart';
-import '../models/models.dart' show GroupTransportX;
 import '../data/db/database.dart';
 import '../services/ai/ai_service.dart';
 import '../services/ai/chat_session.dart';
@@ -18,13 +12,9 @@ import '../services/ai/stt_service.dart';
 import '../services/ai/trip_plan.dart';
 import '../services/ai/tts_service.dart';
 import '../services/fog/fog_engine.dart';
-import '../services/group/group_service.dart';
-import '../services/group/group_sync_controller.dart';
-import '../services/group/ptt_controller.dart';
 import '../services/location/location_service.dart';
 import '../services/map/tile_providers.dart' show normalizeTileTemplate;
 import '../services/music/music_service.dart';
-import '../services/group/p2p_crypto.dart';
 import '../services/webdav/webdav_service.dart';
 import '../services/sync/sync_storage.dart';
 import '../services/sync/onedrive_service.dart';
@@ -35,13 +25,16 @@ import '../services/backup/backup_service.dart';
 import '../services/geo/coord_converter.dart';
 import '../services/geo/geocoding_service.dart';
 import '../services/geo/learned_regions.dart';
+import '../services/leaderboard/leaderboard_server.dart';
 import '../services/leaderboard/leaderboard_service.dart';
 import '../services/leaderboard/leaderboard_sync.dart';
 import '../services/visits/visit_engine.dart';
 import 'device_controller.dart' show deviceProvider;
 import 'package:shared_preferences/shared_preferences.dart';
 
+export '../services/group/group_lifecycle.dart';
 export 'device_controller.dart' show deviceProvider;
+
 final prefsStoreProvider = Provider((_) => PrefsStore());
 
 /// Read-only "memory / 回忆" mode. ON for web (the web build is a viewer, not a
@@ -258,332 +251,6 @@ final configSyncControllerProvider = Provider<ConfigSyncController>((ref) {
   return c;
 });
 
-/// Live state shared with map screen for rendering peer trails.
-final groupPeersProvider =
-    StateProvider<List<GroupPeer>>((ref) => const []);
-
-/// History of points per peer id, for trail rendering. Pruned to last 200.
-final groupTrailsProvider =
-    StateProvider<Map<String, List<List<double>>>>((ref) => {});
-
-/// Owns the group service lifecycle, *creates* the service, fans messages
-/// into the global streams. Lives at app scope — independent of any screen.
-/// Auto-starts when settings have a groupId and [AppSettings.groupAutoConnect]
-/// is on.
-///
-/// Service ownership is here on purpose: an earlier design had a separate
-/// `groupServiceProvider` that watched the whole [settingsProvider], which
-/// rebuilt the service on every unrelated setting change (e.g. fog color),
-/// disposing the running one while the UI still believed it was online.
-final groupLifecycleProvider = Provider<GroupLifecycle>((ref) {
-  final ctrl = GroupLifecycle(ref);
-  ref.onDispose(ctrl.dispose);
-  return ctrl;
-});
-
-/// Read-side accessor for the current service. Returns whatever the
-/// lifecycle is holding right now — a no-op if nothing is running. Always
-/// safe to call.
-///
-/// Watches [groupRunningProvider] so it rebuilds every time the lifecycle
-/// flips state (start / stop / restart on identity change). Without this
-/// the Provider would memoize and callers would keep seeing the stale
-/// `_noop` instance from app launch even after `start()` produced a real
-/// service.
-final groupServiceProvider = Provider<GroupService>((ref) {
-  ref.watch(groupRunningProvider);
-  return ref.read(groupLifecycleProvider).service;
-});
-
-/// Public chat log (broadcast messages). Per-peer private chat lives in its
-/// own provider below.
-final groupChatLogProvider =
-    StateProvider<List<GroupMessage>>((ref) => const []);
-
-/// Private chat logs keyed by the *other* peer id. So if two peers talk
-/// privately, both sides look it up under each other's peerId.
-final privateChatLogProvider =
-    StateProvider<Map<String, List<GroupMessage>>>((ref) => const {});
-
-/// Whether the group service is currently running (drives the chat-page
-/// connect/disconnect indicator and the setup-screen banner).
-final groupRunningProvider = StateProvider<bool>((ref) => false);
-
-/// 同时是 [WidgetsBindingObserver]：应用退后台就叫 transport 放慢
-/// 发现/保活节奏（见 [GroupService.setBackground]），回前台恢复。对讲进行中
-/// 不动——对方正在听，链路上不要有任何变数。
-class GroupLifecycle with WidgetsBindingObserver {
-  final Ref ref;
-  GroupService? _svc;
-  bool _started = false;
-  bool _observing = false;
-  /// 应用当前是否在后台（paused / hidden / detached）。服务重建时据此让
-  /// 新实例直接以正确的节奏起步，不必等下一次生命周期事件。
-  bool _appBackgrounded = false;
-  /// 退后台时正赶上对讲：先不降频，用它每隔几秒回头看一眼，对讲结束再补。
-  Timer? _deferredBackground;
-
-  /// Fallback returned by [service] when nothing is running. Re-used so the
-  /// reference stays stable across calls.
-  static final GroupService _noop = GroupService.create(
-    transport: 0,
-    selfId: 'noop',
-    selfName: '',
-    groupId: '',
-    selfColor: 0,
-  );
-
-  /// The active service, or a no-op if not running. Always non-null; callers
-  /// never have to null-check. Methods on the no-op are safe to call (they
-  /// just do nothing and return empty streams).
-  GroupService get service => _svc ?? _noop;
-
-  GroupLifecycle(this.ref) {
-    ref.listen<AppSettings>(settingsProvider, (prev, next) {
-      _react(prev, next);
-    });
-    Future.microtask(() => _react(null, ref.read(settingsProvider)));
-    _startObserving();
-  }
-
-  void _startObserving() {
-    if (_observing) return;
-    _observing = true;
-    WidgetsBinding.instance.addObserver(this);
-  }
-
-  void _stopObserving() {
-    if (!_observing) return;
-    _observing = false;
-    WidgetsBinding.instance.removeObserver(this);
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    switch (state) {
-      case AppLifecycleState.resumed:
-        _appBackgrounded = false;
-        _deferredBackground?.cancel();
-        _deferredBackground = null;
-        _svc?.setBackground(false);
-      case AppLifecycleState.paused:
-      case AppLifecycleState.hidden:
-      case AppLifecycleState.detached:
-        _appBackgrounded = true;
-        _applyBackground();
-      case AppLifecycleState.inactive:
-        // 来电 / 通知栏下拉这类短暂失焦，不值得来回切节奏。
-        break;
-    }
-  }
-
-  /// 正在按住对讲（发送端）。接收端播放走的是已建立的连接，不受节奏影响，
-  /// 所以只看发送端。
-  bool get _pttActive => ref.read(pttControllerProvider).active;
-
-  /// 真正下发"进后台"。对讲中先跳过，改为每 5 s 复查一次——PTT 是按住说话，
-  /// 通常几秒内结束，这点轮询代价可以忽略；回前台或 dispose 时取消。
-  void _applyBackground() {
-    final svc = _svc;
-    if (svc == null || !_appBackgrounded) return;
-    if (_pttActive) {
-      _deferredBackground ??= Timer.periodic(
-          const Duration(seconds: 5), (_) => _applyBackground());
-      return;
-    }
-    _deferredBackground?.cancel();
-    _deferredBackground = null;
-    svc.setBackground(true);
-  }
-
-  Future<void> _react(AppSettings? prev, AppSettings next) async {
-    final wantRun =
-        next.groupAutoConnect && (next.groupId ?? '').isNotEmpty;
-    // Any of these fields means the wire identity changes, so we need a
-    // fresh service instance.
-    final identityChanged = prev != null &&
-        (prev.groupTransport != next.groupTransport ||
-            prev.groupId != next.groupId ||
-            prev.p2pPassphrase != next.p2pPassphrase ||
-            prev.selfPeerId != next.selfPeerId ||
-            prev.displayName != next.displayName ||
-            prev.webdavUrl != next.webdavUrl ||
-            prev.webdavUser != next.webdavUser ||
-            prev.webdavPass != next.webdavPass ||
-            prev.webrtcSignalingPath != next.webrtcSignalingPath ||
-            prev.webrtcSignalingPollSec != next.webrtcSignalingPollSec ||
-            prev.webrtcIceServers != next.webrtcIceServers ||
-            prev.lanScanIp != next.lanScanIp ||
-            prev.lanScanCidrBits != next.lanScanCidrBits ||
-            prev.relayServerUrl != next.relayServerUrl ||
-            prev.relayToken != next.relayToken);
-    if (identityChanged && _started) {
-      await stop();
-    }
-    if (wantRun && !_started) {
-      await start();
-    } else if (!wantRun && _started) {
-      await stop();
-    }
-  }
-
-  /// Build a fresh service from the current settings snapshot.
-  GroupService _build() {
-    final s = ref.read(settingsProvider);
-    final crypto = (s.p2pPassphrase == null || s.p2pPassphrase!.isEmpty)
-        ? null
-        : P2PCrypto.fromPassphrase(s.p2pPassphrase!);
-    return GroupService.create(
-      transport: s.groupTransport.canonical.index,
-      selfId: s.selfPeerId ?? 'pending',
-      selfName: s.displayName,
-      groupId: s.groupId ?? '',
-      selfColor: groupPalette[0],
-      crypto: crypto,
-      lanScanIp: s.lanScanIp,
-      lanScanCidrBits: s.lanScanCidrBits,
-      webdavUrl: s.webdavUrl,
-      webdavUser: s.webdavUser,
-      webdavPass: s.webdavPass,
-      signalingPath: s.webrtcSignalingPath,
-      pollSec: s.webrtcSignalingPollSec,
-      iceServers: s.webrtcIceServers,
-      frpServerAddr: s.frpServerAddr ?? '',
-      frpServerPort: s.frpServerPort,
-      frpToken: s.frpToken,
-      frpProtocol: s.frpProtocol,
-      // XTCP `sk` gates who may hole-punch into a member's proxy. Derive it
-      // from the shared passphrase + group id so only members can punch in;
-      // both sides compute the same value with no extra config.
-      frpSecretKey: _frpSecretKey(s.p2pPassphrase, s.groupId ?? ''),
-      frpDashboardUrl: s.frpDashboardUrl,
-      frpDashboardUser: s.frpDashboardUser,
-      frpDashboardPass: s.frpDashboardPass,
-      relayServerUrl: s.relayServerUrl ?? '',
-      relayToken: s.relayToken,
-    );
-  }
-
-  static String _frpSecretKey(String? passphrase, String groupId) {
-    final seed = '${passphrase ?? ''}|$groupId|ej-xtcp';
-    return crypto_hash.sha256
-        .convert(utf8.encode(seed))
-        .toString()
-        .substring(0, 32);
-  }
-
-  Future<void> start() async {
-    if (_started) return;
-    _started = true;
-    final svc = _build();
-    _svc = svc;
-    // 在 start() 之前就把前后台状态交给新实例：前台明确 setBackground(false)；
-    // 若此刻应用其实在后台（后台里改设置触发了重建），timer 直接按后台周期
-    // 建、MulticastLock 也不拿；对讲中则由复查 timer 稍后补上。
-    if (_appBackgrounded) {
-      _applyBackground();
-    } else {
-      svc.setBackground(false);
-    }
-    try {
-      await svc.start();
-    } catch (e) {
-      _started = false;
-      _svc = null;
-      ref.read(groupRunningProvider.notifier).state = false;
-      return;
-    }
-    ref.read(groupRunningProvider.notifier).state = true;
-    svc.peers.listen((peers) {
-      ref.read(groupPeersProvider.notifier).state = peers;
-    });
-    svc.messages.listen(_onMessage);
-    try {
-      ref.read(groupSyncControllerProvider).attach(svc.messages);
-    } catch (_) {}
-    // Wire leaderboard auto-merge over the same transport. Ed25519 keys
-    // and the local entry are bootstrapped on settings load via
-    // [leaderboardServiceProvider] — by the time the group is up, the
-    // service is already populated.
-    try {
-      ref.read(leaderboardSyncProvider).attach(svc);
-    } catch (_) {}
-  }
-
-  Future<void> stop() async {
-    if (!_started) return;
-    _started = false;
-    ref.read(groupRunningProvider.notifier).state = false;
-    try {
-      ref.read(leaderboardSyncProvider).detach();
-    } catch (_) {}
-    try {
-      await _svc?.stop();
-    } catch (_) {}
-    _svc = null;
-    ref.read(groupPeersProvider.notifier).state = const [];
-  }
-
-  void _onMessage(GroupMessage m) {
-    // Trail history for location pings.
-    if (m.type == 'location') {
-      final lat = (m.data['lat'] as num?)?.toDouble();
-      final lng = (m.data['lng'] as num?)?.toDouble();
-      if (lat != null && lng != null) {
-        // 1) live in-memory trail (rendered on the map immediately)
-        final trails = {...ref.read(groupTrailsProvider)};
-        final list = <List<double>>[...(trails[m.fromId] ?? const [])];
-        list.add(<double>[lat, lng]);
-        if (list.length > 200) list.removeRange(0, list.length - 200);
-        trails[m.fromId] = list;
-        ref.read(groupTrailsProvider.notifier).state = trails;
-        // 2) persisted history (used by playback to rewind peer trails
-        //    long after the session ended). Best-effort — failure here
-        //    must not break the live render path.
-        final db = ref.read(dbProvider);
-        final peerName = (m.data['name'] as String?) ?? '';
-        unawaited(db.into(db.peerLocations).insert(
-              PeerLocationsCompanion.insert(
-                peerId: m.fromId,
-                peerName: Value(peerName),
-                lat: lat,
-                lng: lng,
-                time: DateTime.now(),
-              ),
-            ));
-      }
-      return;
-    }
-    // Only true user messages get logged. hello/voice/voice_end/music_*
-    // are wire-level signalling; they have no place in the chat history.
-    if (m.type != 'chat') return;
-    // Chat. Private messages go into [privateChatLogProvider] under the
-    // other peer's id; public ones into [groupChatLogProvider].
-    final to = m.data['to'];
-    final isPrivate = to is String && to.isNotEmpty;
-    if (isPrivate) {
-      final logs = {...ref.read(privateChatLogProvider)};
-      final list = <GroupMessage>[...(logs[m.fromId] ?? const [])];
-      list.add(m);
-      if (list.length > 500) list.removeRange(0, list.length - 500);
-      logs[m.fromId] = list;
-      ref.read(privateChatLogProvider.notifier).state = logs;
-    } else {
-      final log = <GroupMessage>[...ref.read(groupChatLogProvider)];
-      log.add(m);
-      if (log.length > 500) log.removeRange(0, log.length - 500);
-      ref.read(groupChatLogProvider.notifier).state = log;
-    }
-  }
-
-  void dispose() {
-    _deferredBackground?.cancel();
-    _deferredBackground = null;
-    _stopObserving();
-    stop();
-  }
-}
-
 final layersProvider = StreamProvider((ref) => ref.watch(dbProvider).watchLayers());
 
 /// 选中的图层（uuid），没选过是 null。要知道往哪层写，读 [effectiveActiveLayerIdProvider]。
@@ -677,13 +344,17 @@ final leaderboardServiceProvider = Provider<LeaderboardService>((ref) {
   return svc;
 });
 
-/// Bridges the LeaderboardService onto the active GroupService.
+/// 组队时和队友交换排行榜成绩。
 final leaderboardSyncProvider = Provider<LeaderboardSync>((ref) {
   final svc = ref.watch(leaderboardServiceProvider);
   final sync = LeaderboardSync(svc);
   ref.onDispose(sync.detach);
   return sync;
 });
+
+/// 排行榜服务器，填了地址才用得上。
+final leaderboardServerProvider = Provider<LeaderboardServer>(
+    (ref) => LeaderboardServer(ref.watch(leaderboardServiceProvider)));
 
 /// Watchable stream of the merged leaderboard, for UI.
 final leaderboardEntriesProvider = StreamProvider((ref) {

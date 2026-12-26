@@ -8,6 +8,7 @@ import '../data/db/database.dart';
 import '../services/device/device_bridge.dart';
 import '../services/fog/fog_cells.dart';
 import '../services/fog/fog_engine.dart';
+import '../services/group/group_wire.dart' show GroupFix;
 import '../services/location/background_task.dart'
     if (dart.library.js_interop) '../services/location/background_task_stub.dart';
 import '../services/location/point_filter.dart';
@@ -429,19 +430,6 @@ class RecordingController with WidgetsBindingObserver {
     });
   }
 
-  /// 组队还是旧的，一个点一个点地发。不等它：网络一慢，记录不能跟着停。
-  Future<void> _tellGroup(PointSample at, Map<String, dynamic> s) async {
-    if ((ref.read(settingsProvider).groupId ?? '').isEmpty) return;
-    try {
-      await ref.read(groupServiceProvider).broadcastLocation(
-          lat: at.lat,
-          lng: at.lng,
-          heading: (s['heading'] as num?)?.toDouble());
-    } catch (e) {
-      debugPrint('[Recording] group broadcast failed: $e');
-    }
-  }
-
   Future<void> _handleSample(Map<String, dynamic> s) async {
     final at = _sampleOf(s);
     // 排队的时候已经随缓冲入过库了。服务先写文件再发过来，所以轮到一个没收过的，后面的也都
@@ -461,7 +449,13 @@ class RecordingController with WidgetsBindingObserver {
     final anomaly = step.flags & PointFlags.anomaly != 0;
     // 队友要看的是我现在在哪儿：跳点不给。
     if (!anomaly) {
-      unawaited(_tellGroup(at, s));
+      ref.read(groupLifecycleProvider).addFix(GroupFix(
+            time: DateTime.fromMillisecondsSinceEpoch(at.timeMs),
+            lat: at.lat,
+            lng: at.lng,
+            speed: (s['speed'] as num?)?.toDouble() ?? 0,
+            heading: (s['heading'] as num?)?.toDouble() ?? 0,
+          ));
     }
     // 点和它点亮的格子一起提交：断电要么都在要么都不在，也只落一次盘。
     await db.transaction(() async {

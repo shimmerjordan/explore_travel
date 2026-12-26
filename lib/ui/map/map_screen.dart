@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -9,27 +8,25 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:go_router/go_router.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../app/providers.dart';
 import '../../core/geo_math.dart' show haversineMeters;
 import '../../core/journal_content.dart' show quillToPreview;
-import '../../core/prefs.dart' show AppSettings, PeerOverrideX;
+import '../../core/prefs.dart' show AppSettings, PeerOverrideX, personOf;
 import '../../app/recording_controller.dart';
 import '../../data/db/database.dart' as db_t show JournalEntry, TrackLayer;
 import '../../models/models.dart';
 import '../../services/geo/coord_converter.dart';
-import '../../services/fog/fog_engine.dart';
-import '../../services/group/group_service.dart';
-import '../../services/group/group_sync_controller.dart';
 import '../../services/heat/heat3d_camera.dart';
 import '../../services/heat/heat_source.dart';
 import '../../services/map/fog_tile_layer.dart';
+import '../../services/location/track_link.dart';
 import '../../services/map/tile_providers.dart';
-import '../common/failure.dart';
-import '../common/format.dart' show fmtRelativeTime;
+import '../common/format.dart' show fmtClock, fmtRelativeTime;
 import '../common/pixel.dart';
+import '../common/trail_lines.dart';
+import '../common/user_avatar.dart';
 import '../heat/heat_style_sheet.dart';
 import '../heat/heat_tilt_screen.dart';
 import '../companion/companion_card.dart';
@@ -38,6 +35,7 @@ import '../import/track_import_flow.dart';
 import '../widgets/top_toast.dart';
 import '../common/journal_image.dart';
 import '../common/map_chrome.dart';
+import 'profile_sheet.dart';
 
 part 'map_sim_panel.dart';
 part 'map_markers.dart';
@@ -158,7 +156,6 @@ class _MapScreenState extends ConsumerState<MapScreen>
   Timer? _simTimer;
   static const _simStepMeters = 9.5; // ~1 FOW pixel per tick
 
-  StreamSubscription<GroupMessage>? _groupMsgSub;
 
   // ─── "Zoom out 3× past min → 3D globe" gesture ───
   static const double _kMinZoom = 3.0;
@@ -280,8 +277,6 @@ class _MapScreenState extends ConsumerState<MapScreen>
     _journalPinsRev++;
   }
 
-  StreamSubscription<List<GroupPeer>>? _groupPeerSub;
-  Timer? _peerRefreshTimer;
 
   @override
   void initState() {
@@ -309,43 +304,6 @@ class _MapScreenState extends ConsumerState<MapScreen>
       // service was auto-restarted after a reboot), re-attach the pipeline
       // and fold in whatever the background service buffered while away.
       ref.read(recordingControllerProvider).resumeIfRecording();
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      // Auto-join group if user has set a groupId. This makes the map see
-      // peers' colored trails the moment you open the app.
-      final s = ref.read(settingsProvider);
-      if ((s.groupId ?? '').isNotEmpty) {
-        final g = ref.read(groupServiceProvider);
-        try {
-          await g.start();
-          _groupPeerSub = g.peers.listen((peers) {
-            ref.read(groupPeersProvider.notifier).state = peers;
-          });
-          // Re-render peer markers so "stale > 30s" visuals update even when
-          // no new peer message arrives. Only when there IS someone to
-          // redraw: the old unconditional 10 s tick rebuilt the whole
-          // MapScreen forever, peers or not.
-          _peerRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-            final cur = ref.read(groupPeersProvider);
-            if (cur.isEmpty || !mounted) return;
-            ref.read(groupPeersProvider.notifier).state = [...cur];
-          });
-          // Hook group sync controller (music + voice).
-          ref.read(groupSyncControllerProvider).attach(g.messages);
-          _groupMsgSub = g.messages.listen((m) {
-            if (m.type != 'location') return;
-            final trails = {...ref.read(groupTrailsProvider)};
-            final lat = (m.data['lat'] as num?)?.toDouble();
-            final lng = (m.data['lng'] as num?)?.toDouble();
-            if (lat == null || lng == null) return;
-            final list = <List<double>>[...(trails[m.fromId] ?? const [])];
-            list.add(<double>[lat, lng]);
-            if (list.length > 200) list.removeRange(0, list.length - 200);
-            trails[m.fromId] = list;
-            ref.read(groupTrailsProvider.notifier).state = trails;
-          });
-        } catch (_) {}
-      }
     });
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       try {
@@ -597,9 +555,6 @@ class _MapScreenState extends ConsumerState<MapScreen>
     _locWatchdog?.cancel();
     _locRestart?.cancel();
     _simTimer?.cancel();
-    _groupMsgSub?.cancel();
-    _groupPeerSub?.cancel();
-    _peerRefreshTimer?.cancel();
     _zoomTriesReset?.cancel();
     super.dispose();
   }
@@ -1333,7 +1288,8 @@ class _MapScreenState extends ConsumerState<MapScreen>
             top: MediaQuery.of(context).padding.top + 8,
             right: 12,
             child: _ProfileCard(
-              onTap: () => _showStatsSheet(context),
+              compact: false,
+              onTap: () => showProfileSheet(context),
             ),
           ),
           // ── Pin visibility toggle (sits just below the profile chip). ──
@@ -1733,367 +1689,6 @@ class _MapScreenState extends ConsumerState<MapScreen>
         ),
       ),
     );
-  }
-
-  /// Last computed profile stats — the sheet opens INSTANTLY with these and
-  /// refreshes in place. Static so it survives map-screen rebuilds; the
-  /// aggregate itself is additionally cached inside FogEngine.
-  static ({double pct, double km2, int blocks, int journals, int layerCount})?
-      _profileStatsCache;
-
-  Future<({double pct, double km2, int blocks, int journals, int layerCount})>
-      _loadProfileStats() async {
-    final db = ref.read(dbProvider);
-    final fog = ref.read(fogEngineProvider);
-    final layers = await db.allLayers();
-    final layerIds = layers.where((l) => l.visible).map((l) => l.id).toList();
-    // ONE cached background-isolate aggregate powers both the global % and
-    // the level XP (same number, different scale). The old code walked the
-    // full fog table three times on the main isolate — seconds of frozen UI
-    // after a big FOW import.
-    const earthSurfaceKm2 = 510072000.0;
-    final agg = await fog.computeAggregates(layerIds);
-    // Block count for the stat tile via COUNT(*) — not a 45k-row fetch.
-    final tileCountRow = layerIds.isEmpty
-        ? null
-        : await db.customSelect(
-            'SELECT COUNT(*) AS c FROM fog_tiles '
-            'WHERE zoom = ${FogEngine.tileZoom} '
-            'AND layer_id IN (${layerIds.join(",")})',
-          ).getSingle();
-    final stats = (
-      pct: (agg.globalKm2 / earthSurfaceKm2).clamp(0.0, 1.0),
-      km2: agg.globalKm2,
-      blocks: tileCountRow?.read<int>('c') ?? 0,
-      journals: (await db.recentJournal(limit: 1000)).length,
-      layerCount: layers.length,
-    );
-    _profileStatsCache = stats;
-    return stats;
-  }
-
-  Future<void> _showStatsSheet(BuildContext context) async {
-    // Kick the (possibly slow, first-run) aggregation off and open the sheet
-    // IMMEDIATELY — the numbers stream in via the FutureBuilder below. The
-    // old code awaited everything up front: first tap after a cold start sat
-    // ~2-3 s on a frozen map ("首次点击旅人很卡").
-    final statsFuture = _loadProfileStats();
-    if (!context.mounted) return;
-    showModalBottomSheet<void>(
-      useRootNavigator: true,
-      context: context,
-      backgroundColor: const Color(0xFF1A2733),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(10)),
-      ),
-      builder: (_) => SafeArea(
-        // Wrap in Consumer so the avatar + name update live when the
-        // user taps "更换" inside this very sheet — without a rebuild
-        // it would only flip after the user closes & reopens.
-        child: Consumer(builder: (sheetCtx, sheetRef, _) {
-          final settings = sheetRef.watch(settingsProvider);
-          return FutureBuilder<
-              ({
-                double pct,
-                double km2,
-                int blocks,
-                int journals,
-                int layerCount
-              })>(
-              future: statsFuture,
-              initialData: _profileStatsCache,
-              builder: (statsCtx, statsSnap) {
-                final st = statsSnap.data;
-                final lvl = _levelForArea(st?.km2 ?? 0);
-                return _statsSheetBody(sheetCtx, sheetRef, settings, st, lvl);
-              });
-        }),
-      ),
-    );
-  }
-
-  Widget _statsSheetBody(
-      BuildContext sheetCtx,
-      WidgetRef sheetRef,
-      AppSettings settings,
-      ({double pct, double km2, int blocks, int journals, int layerCount})? st,
-      dynamic lvl) {
-    return Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Center(
-                  child: Container(
-                    width: 40,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: Colors.white24,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Semantics(
-                      button: true,
-                      // 一张头像 + 一枚相机小徽章，没有任何文字。
-                      label: '更换头像',
-                      child: GestureDetector(
-                        onTap: () => _pickAvatarOnMap(sheetCtx, sheetRef),
-                        // ExcludeSemantics 只包画面：包住 GestureDetector 会把
-                        // tap 动作也排除，读屏就点不动了。
-                        child: ExcludeSemantics(
-                          child: Stack(
-                            alignment: Alignment.bottomRight,
-                            children: [
-                              _SelfAvatar(
-                                radius: 28,
-                                b64: settings.avatarBase64,
-                                seed: settings.selfPeerId ?? settings.displayName,
-                              ),
-                              // Tiny camera badge — same affordance pattern
-                              // as common chat apps. Tapping anywhere on the
-                              // avatar triggers the picker.
-                              Container(
-                                width: 20,
-                                height: 20,
-                                decoration: const BoxDecoration(
-                                  color: Color(0xFF26A69A),
-                                  shape: BoxShape.circle,
-                                ),
-                                child: const Icon(
-                                  Icons.photo_camera_outlined,
-                                  size: 12,
-                                  color: Colors.white,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Semantics(
-                            button: true,
-                            // 只有一支铅笔图标暗示可改，读屏听不见图标。
-                            label: '昵称 ${settings.displayName}，点按修改',
-                            child: GestureDetector(
-                              onTap: () => _editDisplayName(sheetCtx, sheetRef),
-                              // 只包画面，别包住 GestureDetector（见上）。
-                              child: ExcludeSemantics(
-                                child: Row(
-                                  children: [
-                                    Flexible(
-                                      child: Text(settings.displayName,
-                                          style: const TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 18,
-                                              fontWeight: FontWeight.w600)),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    const Icon(Icons.edit_outlined,
-                                        color: Colors.white54, size: 14),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                          Text(
-                            st == null ? '探索者 Lv …' : '探索者 Lv ${lvl.level}',
-                            style: const TextStyle(
-                                color: Color(0xFFFFD54F),
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (settings.avatarBase64.isNotEmpty)
-                      IconButton(
-                        tooltip: '移除头像',
-                        icon: const Icon(Icons.delete_outline,
-                            color: Colors.white60),
-                        onPressed: () => sheetRef
-                            .read(settingsProvider.notifier)
-                            .update((p) => p.copyWith(avatarBase64: '')),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 18),
-                // ── Level + progress to next level ──
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      colors: [Color(0xFF26A69A), Color(0xFF00897B)],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 10, vertical: 4),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.22),
-                              borderRadius: BorderRadius.circular(3),
-                            ),
-                            child: Text(st == null ? 'Lv …' : 'Lv ${lvl.level}',
-                                style: PixelText.label.copyWith(
-                                    fontSize: 14, color: Colors.white)),
-                          ),
-                          const Spacer(),
-                          Text(
-                            st == null
-                                ? '计算中…'
-                                : (lvl.remaining > 0
-                                    ? '再探索 ${_fmtArea(lvl.remaining)} 升到 Lv ${lvl.level + 1}'
-                                    : '已满级'),
-                            style: const TextStyle(
-                                color: Colors.white70, fontSize: 11),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      PixelBlockBar(
-                        value: st == null ? 0.0 : lvl.progress,
-                        cells: 20,
-                        cellHeight: 8,
-                        color: const Color(0xFFFFD54F),
-                        emptyColor: Colors.white24,
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        st == null
-                            ? '正在统计探索面积…'
-                            : 'Lv ${lvl.level}  ·  ${(lvl.progress * 100).toStringAsFixed(0)}%  ·  已探索 ${_fmtArea(st.km2)}',
-                        style: const TextStyle(
-                            color: Colors.white70, fontSize: 11),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 20),
-                const Text('已探索',
-                    style: TextStyle(color: Colors.white60, fontSize: 12)),
-                Text(
-                  st == null ? '…' : '${(st.pct * 100).toStringAsFixed(10)} %',
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 28,
-                      fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Expanded(
-                        child: _StatTile(
-                            st == null ? '…' : '${st.blocks}', '迷雾区块')),
-                    Expanded(
-                        child: _StatTile(
-                            st == null ? '…' : '${st.journals}', '手账数')),
-                    Expanded(
-                        child: _StatTile(
-                            st == null ? '…' : '${st.layerCount}', '图层数')),
-                  ],
-                ),
-                const SizedBox(height: 20),
-                FilledButton.icon(
-                  icon: const Icon(Icons.public),
-                  label: const Text('查看国家/行政区详情'),
-                  onPressed: () {
-                    Navigator.of(sheetCtx).pop();
-                    if (mounted) context.push('/explore');
-                  },
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size.fromHeight(44),
-                    backgroundColor: const Color(0xFF26A69A),
-                  ),
-                ),
-              ],
-            ),
-          );
-  }
-
-  /// Pick an avatar from gallery, downscaled to 256×256 JPEG. Stored as
-  /// base64 in [AppSettings.avatarBase64] so it travels with the settings
-  /// backup module and inlines into leaderboard entries.
-  Future<void> _pickAvatarOnMap(BuildContext ctx, WidgetRef ref) async {
-    try {
-      final picked = await ImagePicker().pickImage(
-        source: ImageSource.gallery,
-        maxWidth: 256,
-        maxHeight: 256,
-        imageQuality: 70,
-      );
-      if (picked == null) return;
-      final bytes = await picked.readAsBytes();
-      final b64 = base64.encode(bytes);
-      // ~30 KB cap — anything bigger is going to bloat every leaderboard
-      // gossip frame, so refuse rather than chain-degrade everyone.
-      if (b64.length > 40000) {
-        if (ctx.mounted) {
-          ScaffoldMessenger.of(ctx).showSnackBar(
-              const SnackBar(content: Text('图片过大，请选择更小或更低质量的照片')));
-        }
-        return;
-      }
-      await ref
-          .read(settingsProvider.notifier)
-          .update((p) => p.copyWith(avatarBase64: b64));
-    } catch (e, st) {
-      // 这里是设置面板里的头像选择，不是地图本体：SnackBar 不会挤到
-      // FAB/底栏，所以保持 SnackBar，还能带「重试」。
-      if (ctx.mounted) {
-        showFailure(ctx,
-            action: '选择图片',
-            error: e,
-            stack: st,
-            onRetry: () => _pickAvatarOnMap(ctx, ref));
-      }
-    }
-  }
-
-  Future<void> _editDisplayName(BuildContext ctx, WidgetRef ref) async {
-    final ctrl =
-        TextEditingController(text: ref.read(settingsProvider).displayName);
-    final ok = await showDialog<bool>(
-      context: ctx,
-      builder: (dctx) => AlertDialog(
-        title: const Text('修改昵称'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(border: OutlineInputBorder()),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(dctx, false),
-              child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(dctx, true),
-              child: const Text('保存')),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    final name = ctrl.text.trim();
-    if (name.isEmpty) return;
-    await ref
-        .read(settingsProvider.notifier)
-        .update((p) => p.copyWith(displayName: name));
   }
 
   void _showPinHideMenu(db_t.JournalEntry j) {

@@ -69,8 +69,6 @@ class ConfigPayload {
     // Group / P2P networking. `group_service_stub.dart` is what the web build
     // gets — there is no relay, no frp tunnel and no P2P on that platform, so
     // these could only ever sit unused in the browser's memory.
-    'frpToken',
-    'frpDashboardPass',
     'relayToken',
     // The sync-blob encryption key. Roaming it would be circular (the payload it
     // protects is what would carry it), and the web console has no use for it.

@@ -592,37 +592,8 @@ jobs:
           distribution: zulu
           java-version: '17'
 
-      # composite 顺带做了 flutter pub get。提前是安全的：中间的 gomobile 只写
-      # android/app/libs/*.aar、签名步只写 android/key.properties，都与 pub get
-      # 互不读写。
+      # composite 顺带做了 flutter pub get。
       - uses: ./.github/actions/flutter-setup
-
-      # 内嵌 frpc（组队的 frp 通道）。best-effort：gomobile 编不出来 APK 照样能编，
-      # 只是不带 frp（gradle 只在 libs/frpmobile.aar 存在时链接它，桥退化为
-      # 「unsupported」）。所以 frp 工具链打嗝从不阻塞发版。
-      - name: Set up Go (embedded frpc)
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-      - name: Build embedded frpc (Android AAR)
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          export PATH="$PATH:$(go env GOPATH)/bin"
-          NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1 || true)
-          if [ -n "$NDK_DIR" ]; then export ANDROID_NDK_HOME="$NDK_DIR"; fi
-          echo "Using NDK: ${ANDROID_NDK_HOME:-<none>}"
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          gomobile init
-          cd native/frpmobile
-          go mod tidy
-          # `gomobile bind` 需要 golang.org/x/mobile 在模块图里，但 frp.go 不 import
-          # 它，`go mod tidy` 会把它剥掉。显式加回来（用模块形式，避免 `.../bind`
-          # 的宿主构建约束报错）。必须在 tidy 之后，否则又被剥掉。
-          go get golang.org/x/mobile@latest
-          mkdir -p ../../android/app/libs
-          gomobile bind -target=android -androidapi 23 -o ../../android/app/libs/frpmobile.aar .
-          ls -lah ../../android/app/libs/ || true
 
       # 不能把 `secrets.X != ''` 直接写进 step 级 `if:` —— GitHub 的表达式解析器
       # 拒绝在那个位置解析 secrets 上下文。所以检查放进脚本里：env 为空就早退。
@@ -687,34 +658,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # composite 顺带做了 flutter pub get。提前是安全的：gomobile 只写
-      # ios/frpmobile/，与 pub get 互不读写；pod install 仍留在原位 —— 它必须
-      # 同时晚于 pub get 与 gomobile，见下。
+      # composite 顺带做了 flutter pub get，下面的 pod install 要用它生成的文件。
       - uses: ./.github/actions/flutter-setup
 
-      # 内嵌 frpc。best-effort，同 Android：Podfile 只在 xcframework 存在时 vendor
-      # 它，AppDelegate 的桥有 `#if canImport` 守卫。必须早于 pod install，
-      # CocoaPods 才能把它捡起来。
-      - name: Set up Go (embedded frpc)
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-      - name: Build embedded frpc (iOS XCFramework)
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          export PATH="$PATH:$(go env GOPATH)/bin"
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          gomobile init
-          cd native/frpmobile
-          go mod tidy
-          go get golang.org/x/mobile@latest
-          gomobile bind -target=ios -o ../../ios/frpmobile/Frpmobile.xcframework .
-          ls -lah ../../ios/frpmobile/ || true
-
       # Podfile 读 ios/Flutter/Generated.xcconfig 与 .flutter-plugins-dependencies，
-      # 两者都由 pub get 生成（上面的 composite 已做）；xcframework 是否 vendor 也在
-      # 这时判定，所以这一步必须晚于 gomobile 那步 —— 别把它往上挪。
+      # 两者都由 pub get 生成（上面的 composite 已做），别把这一步往上挪。
       - name: iOS pod install
         run: cd ios && pod install --repo-update
 

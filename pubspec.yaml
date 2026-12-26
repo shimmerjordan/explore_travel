@@ -60,12 +60,6 @@ dependencies:
   # Markdown rendering for AI trip recommendations (images + headings)
   flutter_markdown: ^0.7.4
 
-  # P2P
-  multicast_dns: ^0.3.2+6
-  # WebRTC transport. Mobile-only in practice — on Linux/Web we expose a
-  # stub that refuses to start. flutter_webrtc 0.11 supports iOS, Android,
-  # macOS, Windows; Linux support is experimental.
-  flutter_webrtc: ^1.4.1
   url_launcher: ^6.3.0
   android_intent_plus: ^5.1.0
   # OneDrive (Microsoft Graph) OAuth: opens the Microsoft login page in an

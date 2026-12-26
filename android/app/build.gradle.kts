@@ -35,8 +35,9 @@ val hasStableKey = stableKeystoreFile.exists()
 
 android {
     namespace = "com.explorejournal.explore_journal"
-    // flutter_webrtc needs compileSdk >= 36. Take the max so IDE migrators
-    // that reset this to flutter.compileSdkVersion still produce ≥36.
+    // flutter_tts and flutter_secure_storage need compileSdk >= 36. Take the max
+    // so IDE migrators that reset this to flutter.compileSdkVersion still
+    // produce ≥36.
     compileSdk = maxOf(36, flutter.compileSdkVersion)
     ndkVersion = "27.0.12077973"
 
@@ -141,15 +142,4 @@ android {
 
 flutter {
     source = "../.."
-}
-
-dependencies {
-    // Embedded frpc, built by `gomobile bind` into app/libs/frpmobile.aar
-    // (see docs/frp_embed.md / CI). Included only when present so a bare
-    // checkout without the gomobile build still compiles — FrpBridge reaches
-    // it via reflection and degrades to "unsupported" when it's missing.
-    val frpAar = file("libs/frpmobile.aar")
-    if (frpAar.exists()) {
-        implementation(files(frpAar))
-    }
 }

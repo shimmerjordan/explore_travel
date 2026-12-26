@@ -1,9 +1,8 @@
 'use strict';
 
-// Minimal server-side RFC 6455 WebSocket — enough for the group relay:
-// text frames, fragmentation, ping/pong, clean close. No permessage-deflate
-// (voice payloads are already compressed; JSON lines are small), no
-// extensions, no client mode. ~200 lines instead of a dependency.
+// 极简服务端 WebSocket（RFC 6455），刚好够组队中继用：二进制消息、分片、
+// ping/pong、关闭。不做 permessage-deflate（载荷是密文，压不动）、不做客户端
+// 模式，省掉一个依赖。
 
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
@@ -11,33 +10,38 @@ const { EventEmitter } = require('node:events');
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 const OP_CONT = 0x0;
-const OP_TEXT = 0x1;
 const OP_BIN = 0x2;
 const OP_CLOSE = 0x8;
 const OP_PING = 0x9;
 const OP_PONG = 0xa;
 
-/**
- * Complete the HTTP upgrade handshake and wrap the socket.
- * Returns null (and closes the socket) when the request is not a valid
- * WebSocket upgrade.
- */
+// 每帧按「载荷 + 这么多」计费：只数载荷的话，一秒几万个空帧几乎不占额度，
+// 却能把 CPU 占满。
+const FRAME_COST = 64;
+
+// 一条消息最多分成几片。只看总字节的话，空的续帧可以一直发下去，每片占的那点内存
+// 却越积越多。
+const MAX_FRAGMENTS = 256;
+
+// 保险丝。正常发送由上层看着 writableLength 走，够不到这里；只有对端猛发
+// ping 或消息、又从不读我们的回应时才会触发。
+const MAX_BUFFERED = 256 * 1024;
+
+/** 是不是一个合法的 WebSocket 升级请求。 */
+function isUpgrade({ headers }) {
+  return Boolean(
+    headers['sec-websocket-key'] &&
+      headers['sec-websocket-version'] === '13' &&
+      /upgrade/i.test(String(headers.connection || '')) &&
+      String(headers.upgrade || '').toLowerCase() === 'websocket',
+  );
+}
+
+/** 完成握手并包好 socket。先用 [isUpgrade] 确认过再调。 */
 function acceptUpgrade(req, socket, opts = {}) {
-  const key = req.headers['sec-websocket-key'];
-  const version = req.headers['sec-websocket-version'];
-  if (
-    !key ||
-    version !== '13' ||
-    !/upgrade/i.test(String(req.headers.connection || '')) ||
-    String(req.headers.upgrade || '').toLowerCase() !== 'websocket'
-  ) {
-    socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-    socket.destroy();
-    return null;
-  }
   const accept = crypto
     .createHash('sha1')
-    .update(key + GUID)
+    .update(req.headers['sec-websocket-key'] + GUID)
     .digest('base64');
   socket.write(
     'HTTP/1.1 101 Switching Protocols\r\n' +
@@ -48,81 +52,166 @@ function acceptUpgrade(req, socket, opts = {}) {
   return new WsConn(socket, opts);
 }
 
+/**
+ * 把若干段拼成一帧（服务端发出的帧不掩码）。拼好的帧可以原样发给很多人，
+ * 所以单独占一块内存：从公共池里切的小块会把整个 8 KB 池页一起留住。
+ */
+function encodeFrame(op, ...parts) {
+  let len = 0;
+  for (const p of parts) len += p.length;
+  const head = len < 126 ? 2 : len < 65536 ? 4 : 10;
+  const out = Buffer.allocUnsafeSlow(head + len);
+  out[0] = 0x80 | op;
+  if (head === 2) {
+    out[1] = len;
+  } else if (head === 4) {
+    out[1] = 126;
+    out.writeUInt16BE(len, 2);
+  } else {
+    out[1] = 127;
+    out.writeBigUInt64BE(BigInt(len), 2);
+  }
+  let off = head;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+/** 一条二进制消息对应的完整帧。 */
+const binaryFrame = (...parts) => encodeFrame(OP_BIN, ...parts);
+
 class WsConn extends EventEmitter {
   /**
+   * 事件：'message'(Buffer)、'close'()，都只在连接还活着时发，'close' 只发一次。
+   *
    * @param {import('node:net').Socket} socket
-   * @param {{maxMessage?: number, maxBuffered?: number}} opts
+   * @param {{maxMessage?: number, bytesPerSec?: number}} opts
    */
   constructor(socket, opts = {}) {
     super();
     this.socket = socket;
-    this.maxMessage = opts.maxMessage ?? 4 * 1024 * 1024;
-    // A consumer that can't drain its send buffer gets dropped instead of
-    // ballooning server memory; mobile clients reconnect automatically.
-    this.maxBuffered = opts.maxBuffered ?? 4 * 1024 * 1024;
-    this.alive = true;
+    this.maxMessage = opts.maxMessage ?? 64 * 1024;
+    this.bytesPerSec = opts.bytesPerSec ?? Infinity;
     this.closed = false;
+    /** 最近一次收到任何字节的时间。socket.setTimeout 会被我们自己的写操作
+     *  重置，看不出「对面早就没了」，所以自己记。 */
+    this.lastRx = Date.now();
     this._buf = Buffer.alloc(0);
-    this._frags = [];
+    this._frags = null;
     this._fragLen = 0;
-    this._fragOp = 0;
+    this._credit = this.bytesPerSec * 2;
+    this._creditAt = this.lastRx;
 
     socket.setNoDelay(true);
+    socket.setKeepAlive(true, 60000);
     socket.on('data', (d) => this._onData(d));
+    // http 服务的 socket 允许半开，对端直接断开时只有 'end'，得自己收尾。
+    socket.on('end', () => this.destroy());
     socket.on('error', () => this.destroy());
-    socket.on('close', () => {
-      if (!this.closed) {
-        this.closed = true;
-        this.emit('close');
-      }
-    });
+    socket.on('close', () => this._closed());
+  }
+
+  /** 还排在用户态、没交给内核的字节数。 */
+  get writableLength() {
+    return this.socket.writableLength;
+  }
+
+  /**
+   * 发一个拼好的帧。[onFlushed] 在它交给内核之后调用——上层靠它接着往下发。
+   * 用它而不是 'drain'：drain 只在超过高水位（64 KB）之后才会有，而我们在远低于
+   * 那里的地方就停手了。
+   */
+  sendFrame(frame, onFlushed) {
+    if (this.closed || this.socket.destroyed) return;
+    if (this.socket.writableLength > MAX_BUFFERED) {
+      this.destroy();
+      return;
+    }
+    this.socket.write(frame, onFlushed);
+  }
+
+  close(code = 1000, reason = '') {
+    if (this.closed) return;
+    const payload = Buffer.alloc(2 + Buffer.byteLength(reason));
+    payload.writeUInt16BE(code, 0);
+    payload.write(reason, 2);
+    this.sendFrame(encodeFrame(OP_CLOSE, payload));
+    this._closed();
+    // 留一点时间让关闭帧发出去，再硬断。
+    setTimeout(() => this.socket.destroy(), 250).unref();
+  }
+
+  destroy() {
+    this.socket.destroy();
+    this._closed();
+  }
+
+  _closed() {
+    if (this.closed) return;
+    this.closed = true;
+    this.emit('close');
   }
 
   _onData(d) {
+    if (this.closed) return;
+    this.lastRx = Date.now();
     this._buf = this._buf.length ? Buffer.concat([this._buf, d]) : d;
-    while (true) {
+    while (!this.closed) {
       const frame = this._parseFrame();
-      if (frame === undefined) return; // need more bytes
-      if (frame === null) return; // protocol error → destroyed
+      if (!frame) break;
+      this._credit -= frame.payload.length + FRAME_COST;
       this._onFrame(frame);
-      if (this.closed) return;
     }
+    this._throttle();
   }
 
-  /** Returns {fin, op, payload} | undefined (incomplete) | null (fatal). */
+  /** 超速就停读一会儿：TCP 窗口满了对端自然慢下来，一个字节都不丢。 */
+  _throttle() {
+    if (this.bytesPerSec === Infinity || this.closed) return;
+    const now = Date.now();
+    this._credit = Math.min(
+      this.bytesPerSec * 2,
+      this._credit + ((now - this._creditAt) * this.bytesPerSec) / 1000,
+    );
+    this._creditAt = now;
+    if (this._credit >= 0 || this.socket.isPaused()) return;
+    this.socket.pause();
+    setTimeout(
+      () => this.socket.resume(),
+      Math.ceil((-this._credit * 1000) / this.bytesPerSec),
+    ).unref();
+  }
+
+  /** 取出一个完整的帧；字节还不够、或因违反协议断开时返回 null。 */
   _parseFrame() {
     const b = this._buf;
-    if (b.length < 2) return undefined;
+    if (b.length < 2) return null;
     const fin = (b[0] & 0x80) !== 0;
-    const rsv = b[0] & 0x70;
     const op = b[0] & 0x0f;
-    const masked = (b[1] & 0x80) !== 0;
     let len = b[1] & 0x7f;
     let off = 2;
-    if (rsv !== 0 || !masked) {
-      // No extensions negotiated; client frames MUST be masked.
+    // 没协商过扩展，保留位必须为 0；客户端的帧必须掩码；控制帧不许分片、
+    // 不许超过 125 字节。
+    if ((b[0] & 0x70) !== 0 || (b[1] & 0x80) === 0 || (op >= 8 && (!fin || len > 125))) {
       this.destroy();
       return null;
     }
     if (len === 126) {
-      if (b.length < off + 2) return undefined;
-      len = b.readUInt16BE(off);
-      off += 2;
+      if (b.length < 4) return null;
+      len = b.readUInt16BE(2);
+      off = 4;
     } else if (len === 127) {
-      if (b.length < off + 8) return undefined;
-      const big = b.readBigUInt64BE(off);
-      if (big > BigInt(this.maxMessage)) {
-        this.destroy();
-        return null;
-      }
-      len = Number(big);
-      off += 8;
+      if (b.length < 10) return null;
+      len = Number(b.readBigUInt64BE(2));
+      off = 10;
     }
-    if (len > this.maxMessage || this._fragLen + len > this.maxMessage) {
-      this.destroy();
+    if (op < 8 && this._fragLen + len > this.maxMessage) {
+      this.close(1009);
       return null;
     }
-    if (b.length < off + 4 + len) return undefined;
+    if (b.length < off + 4 + len) return null;
     const mask = b.subarray(off, off + 4);
     off += 4;
     const payload = Buffer.allocUnsafe(len);
@@ -133,109 +222,41 @@ class WsConn extends EventEmitter {
 
   _onFrame({ fin, op, payload }) {
     switch (op) {
-      case OP_TEXT:
       case OP_BIN:
-        if (!fin) {
-          this._fragOp = op;
+        if (this._frags) return this.close(1002);
+        if (fin) {
+          this.emit('message', payload);
+        } else {
           this._frags = [payload];
           this._fragLen = payload.length;
-        } else {
-          this._emitMessage(op, payload);
         }
         break;
       case OP_CONT: {
-        if (!this._frags.length && this._fragLen === 0 && this._fragOp === 0) {
-          this.destroy();
-          return;
-        }
+        if (!this._frags) return this.close(1002);
+        if (this._frags.length >= MAX_FRAGMENTS) return this.close(1009);
         this._frags.push(payload);
         this._fragLen += payload.length;
         if (fin) {
           const whole = Buffer.concat(this._frags, this._fragLen);
-          const fop = this._fragOp;
-          this._frags = [];
+          this._frags = null;
           this._fragLen = 0;
-          this._fragOp = 0;
-          this._emitMessage(fop, whole);
+          this.emit('message', whole);
         }
         break;
       }
       case OP_PING:
-        this._writeFrame(OP_PONG, payload);
+        this.sendFrame(encodeFrame(OP_PONG, payload));
         break;
       case OP_PONG:
-        this.alive = true;
         break;
       case OP_CLOSE:
         this.close(1000);
         break;
       default:
-        this.destroy();
+        // 文本帧和保留的操作码：协议里没有。
+        this.close(1003);
     }
-  }
-
-  _emitMessage(op, payload) {
-    this.alive = true;
-    // The relay treats everything as opaque text lines.
-    this.emit('message', payload.toString('utf8'), op === OP_BIN);
-  }
-
-  _writeFrame(op, payload) {
-    if (this.closed || this.socket.destroyed) return false;
-    if (this.socket.writableLength > this.maxBuffered) {
-      // Slow consumer — cut it loose rather than queue unboundedly.
-      this.destroy();
-      return false;
-    }
-    const len = payload.length;
-    let header;
-    if (len < 126) {
-      header = Buffer.from([0x80 | op, len]);
-    } else if (len < 65536) {
-      header = Buffer.allocUnsafe(4);
-      header[0] = 0x80 | op;
-      header[1] = 126;
-      header.writeUInt16BE(len, 2);
-    } else {
-      header = Buffer.allocUnsafe(10);
-      header[0] = 0x80 | op;
-      header[1] = 127;
-      header.writeBigUInt64BE(BigInt(len), 2);
-    }
-    this.socket.write(Buffer.concat([header, payload]));
-    return true;
-  }
-
-  send(text) {
-    return this._writeFrame(OP_TEXT, Buffer.from(text, 'utf8'));
-  }
-
-  ping() {
-    this._writeFrame(OP_PING, Buffer.alloc(0));
-  }
-
-  close(code = 1000, reason = '') {
-    if (this.closed) return;
-    const r = Buffer.from(reason, 'utf8');
-    const p = Buffer.allocUnsafe(2 + r.length);
-    p.writeUInt16BE(code, 0);
-    r.copy(p, 2);
-    this._writeFrame(OP_CLOSE, p);
-    this.closed = true;
-    this.emit('close');
-    // Give the close frame a moment to flush, then hard-close.
-    setTimeout(() => this.socket.destroy(), 250).unref?.();
-  }
-
-  destroy() {
-    if (this.closed) {
-      this.socket.destroy();
-      return;
-    }
-    this.closed = true;
-    this.socket.destroy();
-    this.emit('close');
   }
 }
 
-module.exports = { acceptUpgrade, WsConn };
+module.exports = { acceptUpgrade, binaryFrame, isUpgrade, WsConn };

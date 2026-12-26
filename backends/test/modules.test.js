@@ -17,10 +17,12 @@ const net = require('node:net');
 const SERVER = path.join(__dirname, '..', 'server', 'server.js');
 
 function start(env) {
+  const dataDir = fs.mkdtempSync('/tmp/ejmod-');
+  process.on('exit', () => fs.rmSync(dataDir, { recursive: true, force: true }));
   const p = spawn(process.execPath, [SERVER], {
     env: {
       ...process.env,
-      DATA_DIR: fs.mkdtempSync('/tmp/ejmod-'),
+      DATA_DIR: dataDir,
       LOG_LEVEL: 'info',
       ...env,
     },
@@ -123,11 +125,11 @@ test('只开排行榜：HTTP 可用，WS 升级被拒', async () => {
     // The relay is not merely unrouted, it was never constructed — so the
     // upgrade must be refused rather than handled.
     assert.notStrictEqual(
-      await upgradeStatus(19101, '/group/v1/ws?room=r'),
+      await upgradeStatus(19101, '/group/v2/ws?group=g&peer=p'),
       101,
       'WS 升级必须被拒',
     );
-    assert.strictEqual((await fetch('http://127.0.0.1:19101/group/v1/info')).status, 404);
+    assert.strictEqual((await fetch('http://127.0.0.1:19101/group/v2/info')).status, 404);
     assert.match(p.out, /modules=leaderboard\b/, '启动日志要报告实际启用了哪些模块');
   } finally {
     await stop(p);
@@ -138,14 +140,14 @@ test('只开组队：排行榜路由 404，组队仍在', async () => {
   const p = start({ EJ_MODULE_LEADERBOARD: '0', PORT: '19102' });
   try {
     await waitUp(19102, p);
-    for (const route of ['/entries', '/monthly', '/index']) {
+    for (const route of ['/entries', '/avatars/x.jpg']) {
       assert.strictEqual(
         (await fetch(`http://127.0.0.1:19102${route}`)).status,
         404,
         `${route} 应当 404`,
       );
     }
-    assert.strictEqual((await fetch('http://127.0.0.1:19102/group/v1/info')).status, 200);
+    assert.strictEqual((await fetch('http://127.0.0.1:19102/group/v2/info')).status, 200);
     const status = await (await fetch('http://127.0.0.1:19102/api/status')).json();
     assert.ok(status.modules.group);
     assert.ok(!('leaderboard' in status.modules));
