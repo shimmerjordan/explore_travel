@@ -1,205 +1,168 @@
-# Explore Journal — Security & Data Safety
+# 数据与隐私
 
-> For app-store reviewers, privacy-policy authors, and anyone shipping
-> this codebase under their own brand. Tells you exactly what data the
-> app touches, where it lives, what crosses a network boundary, and
-> what an attacker with the device in their hands can see.
+写给应用商店的审核、写隐私政策的人，和用自己的名字发布这个应用的人：它碰哪些数据、存在哪、什么时候
+会离开这台设备、发给谁。
 
-## TL;DR
+应用没有自己的服务器，没有统计、广告、崩溃上报，也不会把任何东西发给作者。
 
-| Data class                   | Where                                                                                                              | Encrypted at rest? | Leaves the device?                                |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------ | ------------------------------------------------- |
-| GPS samples / fog tiles      | SQLite (`fog_tiles`, `track_points`)                                                                               | No (app sandbox)   | Only if user enables WebDAV/local backup          |
-| Journal text + media         | SQLite + `media/` folder (or user's GitHub repo when image host is enabled)                                        | No                 | Only if user enables image host or backup         |
-| Chat messages                | SQLite (`chat_messages`)                                                                                           | No (app sandbox)   | E2E to peers (AES-GCM-256 / PBKDF2 from passphrase) |
-| Avatar (256×256 JPEG)        | base64 in SharedPreferences                                                                                        | No                 | Inlined into signed leaderboard entries shared with peers |
-| Display name, peerId         | SharedPreferences                                                                                                  | No                 | Yes — sent to peers in `hello` frames             |
-| WebDAV / GitHub / token creds | **flutter_secure_storage** → Android Keystore-backed EncryptedSharedPreferences / iOS Keychain                    | **Yes**            | Sent to the specific server the user configured   |
-| P2P shared passphrase        | **flutter_secure_storage**                                                                                         | **Yes**            | Never                                             |
-| Ed25519 leaderboard keypair  | SharedPreferences (private key is base64; public key not secret)                                                   | No \[1\]           | Public key embedded in every leaderboard entry; private key never leaves |
-| Geocoding cache              | SharedPreferences key `geocode_cell_cache_v1`                                                                      | No                 | No                                                |
-| Music platform cookies       | SharedPreferences `musicCredentials`                                                                               | No \[2\]           | Sent only to the platform's API on the user's behalf |
+## 一眼看全
 
-\[1\] The Ed25519 *private* key probably should move to secure storage in
-a future revision. Today it's stamped at app first-run; rotating it
-breaks the TOFU pin on every peer who already knows you, so we'd
-need a migration UX for that.
-\[2\] These travel in `Cookie:` headers to public music APIs.
-Compromise = the same as a stolen browser session for that site.
+| 数据 | 存在哪 | 加密吗 | 什么时候离开这台设备 |
+|---|---|---|---|
+| 走过的路：定位点、迷雾、到访的地点 | 数据库（SQLite） | 不加密，靠系统把各个应用隔开 | 开了云同步、世界迷雾互通、组队，或者自己导出时 |
+| 手账的文字 | 数据库 | 同上 | 开了云同步，或者自己导出时 |
+| 手账的照片 | `journal_media/` | 同上 | 只有开了图床才上传。没传过图床的会放进自己导出的备份 |
+| 组队聊天和语音 | 数据库、`group_voice/` | 同上 | 发给队友。文字还会跟着云同步和备份走 |
+| 和 AI 的对话 | 旅伴的在 `ai_companion_history.json`，行程规划的在设置 | 同上 | 发给你填的 AI 服务。行程规划还会跟着云同步和备份走，和旅伴聊的只留在本机 |
+| 昵称、头像、设备编号 | 设置 | 同上 | 组队的人和你填的排行榜服务器看得到 |
+| 登录、令牌、口令、各家的密钥 | **系统的安全存储** | **加密** | 只发给它自己的那家服务。备份和云同步默认不带，设了口令才加密带上 |
+| 排行榜的签名钥匙 | 设置 | 不加密 | 跟着备份和云同步走，不然换了手机就成了另一个人 |
+| 查过的地名 | 设置 | 不加密 | 跟着备份和云同步走 |
 
-## Threat model
+排行榜的签名钥匙只能用来冒充你上榜，看不到你的任何数据。
 
-**In scope:** lost / stolen phone (without user PIN); a backup zip leaking onto cloud storage; a misconfigured WebDAV server; an attacker on the same Wi-Fi.
+## 防什么，不防什么
 
-**Out of scope:** rooted device with active malware; a determined attacker who has the user's PIN; nation-state mounted on the supply chain.
+**防得住**：手机丢了，锁屏还在；备份文件流到别人手里，里面的密码；同一个 Wi-Fi 里的陌生人；
+自己架的服务器被人看到流量。
 
-## Where credentials live
+**防不住**：已经获取 root 又装了恶意软件的手机；知道你锁屏密码的人；拿到备份文件的人看你去过哪里
+——备份里的足迹不加密，**别把备份发给别人**。
 
-### Secure storage (Keystore / Keychain)
+## 密码存在哪
 
-These call into `flutter_secure_storage`, which on Android is backed by
-`EncryptedSharedPreferences` + the system Keystore (hardware-backed
-where available), and on iOS by Keychain Services with
-`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. Bytes are not readable
-without the device unlocked, even by root or `adb backup`:
+存在 `flutter_secure_storage` 里：安卓上由系统的 Keystore 加密，iOS 上是钥匙串。包括：
 
-- GitHub PAT (public + private repos)
-- WebDAV password
-- AI provider API key
-- Custom image-host auth header
-- P2P shared passphrase
-- Leaderboard community-repo PAT
-- Leaderboard server bearer token
+- WebDAV 密码、OneDrive 登录
+- GitHub 令牌（公开库和私有库各一个）、自定义图床的认证头
+- AI 的密钥，语音识别和语音合成单独填的密钥
+- 高德的密钥
+- 群组口令，中继和排行榜服务器的访问口令
+- 云同步用的「密码口令」
 
-Code: [`lib/services/security/secure_credentials.dart`](../lib/services/security/secure_credentials.dart).
+完整清单是 [`backup_service.dart`](../lib/services/backup/backup_service.dart) 里的
+`kVaultSecretKeys`，新加的密码要记得写进去；存取都在
+[`secure_credentials.dart`](../lib/services/security/secure_credentials.dart)。
+「同步与备份 → 高级 → 清除这台设备上的内容 → 登录和密钥」会把它们全部删掉。
 
-### SharedPreferences (cleartext, sandboxed)
+系统的自动备份和换机搬家会带走数据库和设置，带不走这一份：钥匙留在旧手机上，搬过去也解不开。应用
+发现密码没了，会把下一次同步当成第一次来做，不会拿空的盖掉云端加密的那份。
 
-Everything in `AppSettings` that isn't on the list above — map style,
-fog color, layer overrides, geocoding cache, planner history,
-display name, peerId, avatar.
+其余设置（昵称、头像、地图样式、查过的地名……）是明文，丢了最多让人知道你的昵称。
 
-App-sandbox protection is enough for these because losing one is at
-most "the attacker now knows your nickname" — not "the attacker can
-post to your GitHub". The cleartext is convenient for the backup
-module: settings backups remain importable on any device.
+## 备份和云同步
 
-## Backup safety
+**设置里的密码一律去掉**，不管导出还是同步。想让密码跟着走，就设一个口令：
 
-Backup zips are generated by [`BackupService.exportToArchive`](../lib/services/backup/backup_service.dart).
+- 导出备份时现场填一个，或者在「同步」里设一个「密码口令」，几台设备填同一个。
+- 密码单独加密成一份（随机盐、60 万轮 PBKDF2、AES-256-GCM）。口令找不回来：忘了就只能把各家密码
+  重新填一遍，别的内容不受影响。
+- 口令对不上的设备会把云端那份原样留着，不会盖掉。
 
-**Always-scrubbed fields** (replaced with `null` before the zip is
-written, even if the user clicked "settings" in the module checklist):
+**只留在这台设备上的**：记录模式、调试开关、备份勾了哪些、登录的微软账号名（`kDeviceOnlySettings`）。
+云端自己的地址和账号（`kCloudLinks`）会带上，但只在对方一项都没填时补上，免得一台把另一台挤下线。
 
-```
-webdavPass, p2pPassphrase, aiApiKey,
-githubPat, githubPrivatePat, customAuthHeader,
-leaderboardRepoPat, leaderboardServerToken,
-musicCredentials
-```
+**排行榜和删除记录每份备份都带**。榜单上的每一条都有签名，改过的导入时会被丢掉。
 
-The user re-enters credentials on the receiving device. This protects
-the case where a user uploads a backup to a public file share, sends it
-in chat to a friend, or stores it on a WebDAV provider that gets
-compromised.
+## 会连哪些地方
 
-**Always-included** in every backup (cannot be deselected): the
-**leaderboard** module. Each entry is signed with the device's
-Ed25519 key, so even if a malicious user edits the jsonl by hand and
-re-imports it elsewhere, signature verification will discard the
-forgery before it touches the local store.
+| 用来做什么 | 连哪里 | 发了什么 |
+|---|---|---|
+| 看地图 | 所选的底图：OpenStreetMap、高德、Google、Esri，或自己填的地址 | 看的是哪一块 |
+| 认出去过哪些省市 | 下载边界：阿里云 DataV（国内）、GADM 和 jsDelivr（国外） | 下载了哪些地区的边界；坐标不发出去，在本机比对 |
+| 给地点起名、认国外的城市 | 填了高德密钥时问高德，否则问系统自带的地名服务 | 坐标 |
+| 在手账里搜地点 | 高德（填了密钥）或 Nominatim | 搜的那几个字 |
+| 云同步、世界迷雾互通 | 自己的 OneDrive 或 WebDAV | 勾选要同步的内容 |
+| 传照片 | 自己的 GitHub 仓库或自定义图床；公开的照片从 CDN 显示 | 缩到 2560 像素、去掉拍摄信息的照片 |
+| AI 旅伴、行程规划 | 自己填的服务（默认硅基流动） | 说的话、附的照片、现在的时间和位置（精确到约 100 米） |
+| 和 AI 打电话 | 语音识别、语音合成各自的服务，可以是系统自带的 | 说话的录音、要念的文字 |
+| 组队 | 同一个 Wi-Fi 里的队友，或自己的中继 | 位置、聊天、语音、昵称、头像 |
+| 排行榜 | 自己的服务器 | 昵称、头像、设备编号、点亮的面积，**没有位置** |
+| 搜歌、放歌 | GD 音乐台和它给的播放地址 | 搜的歌名 |
+| 查新版本 | 自己的服务器，没有再看 GitHub | 什么都不带 |
+| 把设置推到网页版 | 自己的 web-front | 看自己云端要用的那部分设置 |
+| 手机把设置发到车机 | 同一个 Wi-Fi 里的车机 | 挑中的设置，用 6 位数字换出的钥匙加密 |
 
-## Network policy
+看地图、认省市、给地点起名是自动的，查新版本每天一次、可以关掉；其余都要自己填了地址或者动手点了
+才会连。
 
-### Cleartext HTTP
+两处要留意：
 
-Android's `network_security_config.xml` permits cleartext globally —
-otherwise users couldn't point WebDAV / image hosts at their own NAS
-boxes (which never have TLS). But the **runtime HTTP guard** in
-[`http_guard.dart`](../lib/services/security/http_guard.dart) attaches
-to every `Dio` instance and refuses cleartext requests to non-private
-hosts. Private = RFC1918, loopback, Tailscale CGN (100.64/10),
-link-local, and `.local`.
+- **公开仓库里的照片谁都能看**，路径里还带着城市和手账标题。不想公开就打开手账里的「照片仅自己可见」，
+  它会传到私有仓库。
+- **没设群组口令就没有加密。** 中继上的人、同一个 Wi-Fi 里的人都看得到内容。设了口令，除了口令一样的
+  人，连中继也只看得到密文；局域网里口令对不上的连不进来。
 
-Add the guard everywhere you create a fresh `Dio`:
+## 不加密的 http
+
+安卓的 `network_security_config.xml` 放开了明文，因为自己的 NAS 往往没有证书。真正把关的是
+[`http_guard.dart`](../lib/services/security/http_guard.dart)：发给公网的明文请求直接拒绝，只有
+局域网地址（10、172.16–31、192.168、100.64–127、169.254 开头的，和 `.local`）放行。
+
+例外是**自己填的服务器地址**：WebDAV、中继、排行榜和自定义的底图。填 `http://` 就照 http 连，密码会
+明文经过路上的每一段，所以放在公网上的要配 https。应用内更新不在例外里——清单是从公网明文来的就不认，
+因为安装包的真假全靠它。
+
+要联网就用 `guardedDio()` 建客户端，不要直接 `Dio()`：
 
 ```dart
-final dio = Dio()..interceptors.add(HttpGuardInterceptor());
+final dio = guardedDio();
 ```
 
-### TLS trust anchors
+正式版只信系统自带的证书，不信用户自己装的，防得住被动过手脚的手机和公司的中间人代理。调试版放开，
+方便抓包。
 
-System CAs only in release builds. User-installed CAs are NOT trusted,
-which defends against tampered phones / corporate MITM. The debug
-build inherits the loose policy via `<debug-overrides>` so devs can
-plug in mitmproxy when they need to.
+## 权限
 
-### No telemetry / analytics
+| 权限 | 用来做什么 | 不给会怎样 |
+|---|---|---|
+| 定位（精确、大致、后台） | 记录走过的路 | 不能记录，只能看；只给大概位置也一样，误差一两公里 |
+| 前台服务、前台服务（定位） | 锁屏后接着记 | 随安装就有 |
+| 通知 | 显示「正在记录」 | 看不到通知，记录照常 |
+| 忽略电池优化、开机启动、保持唤醒 | 不被系统掐断；重启后接着没停的记录；车机上车自动开始 | 锁屏久了可能停 |
+| 麦克风、调整音频 | 和 AI 打电话、组队对讲 | 这两样用不了 |
+| 读取图片（可以只给几张）、照片的拍摄位置 | 从相册选照片；按拍摄位置放到地图上 | 选不了照片；照片要自己定位置 |
+| 读写存储（安卓 10 以前） | 导入导出文件 | 新系统用不到 |
+| Wi-Fi 状态、组播 | 在同一个 Wi-Fi 里找队友、找车机 | 随安装就有 |
+| 安装应用 | 应用内更新，点「安装」时才用 | 只能手动装新版 |
+| 网络、网络状态 | 上面表里的那些 | 随安装就有 |
 
-The app makes outbound calls only to:
+不要相机权限：拍照交给系统的相机。
 
-1. Map tile servers (provider chosen by user)
-2. The user's WebDAV server (if configured)
-3. The user's image host or GitHub (if configured)
-4. The user's AI provider (if configured)
-5. The user's music platform (if configured)
-6. Geocoding: Amap reverse API (only if 高德 key configured) + system geocoder
-7. Optional leaderboard community repo / server (only if configured)
-
-No third-party analytics SDK is included. No crash reporter calls out.
-There is no telemetry dial-home. Search the codebase for `http` /
-`https` to verify — every call site is listed above.
-
-## Permissions
-
-| Permission                                  | Why                                              | Optional? |
-| ------------------------------------------- | ------------------------------------------------ | --------- |
-| `ACCESS_FINE_LOCATION`                      | Core feature — GPS sampling for fog/trail        | Required  |
-| `ACCESS_BACKGROUND_LOCATION` (Android 10+)  | Foreground service keeps recording when screen locked | Recommended |
-| `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_LOCATION` | Persistent recording                          | Required for bg recording |
-| `INTERNET`                                  | Map tiles, WebDAV, image host, AI                 | Required  |
-| `ACCESS_NETWORK_STATE`                      | Detect online/offline (geocoding fallback)        | Required  |
-| `CHANGE_WIFI_MULTICAST_STATE`               | mDNS group discovery on Wi-Fi (Android only)      | Optional  |
-| `READ_MEDIA_IMAGES` / `READ_EXTERNAL_STORAGE` | Journal image picker                            | Optional  |
-| `RECORD_AUDIO`                              | Push-to-talk in group chat                        | Optional  |
-| `POST_NOTIFICATIONS` (Android 13+)          | Foreground-service notification visibility        | Recommended |
-
-Privacy-policy implication: only #1, #2, and #4 are "personal data"
-under GDPR / China's PIPL. The user controls everything else.
-
-## Privacy-policy boilerplate
-
-A minimum-viable privacy policy that covers what this app actually
-does:
+## 隐私政策可以直接抄的一段
 
 ```
-"<App name>" stores all user data locally on your device by default.
+「<应用名>」默认把所有数据存在你自己的设备上。
 
-GPS coordinates are recorded ONLY while you have started a recording
-session and are used to draw your trail and clear the fog of war on
-the map. Data is held in a local SQLite database in the app sandbox.
+只有在你开始记录之后，应用才会获取定位，用来画出你走过的路、点亮地图上的迷雾。车机上可以设成
+上车自动开始记录。定位数据存在应用自己的数据库里，别的应用读不到。
 
-If you enable any of the following optional features, the listed data
-crosses a network boundary, sent ONLY to the destination you
-configured:
-  • WebDAV backup → your WebDAV server
-  • Image host → your GitHub repository or custom server
-  • AI trip planning → the AI provider you configured
-  • Group sharing → other devices in the same group, end-to-end
-    encrypted with a passphrase you set
-  • Leaderboard → other peers in your group, or the community
-    repository / server you configured
+打开下面这些功能后，对应的数据会发出去，而且只发给你自己填写的地方：
+  • 云同步、备份 → 你的 OneDrive 或 WebDAV 服务器
+  • 图床 → 你的 GitHub 仓库或自己的图床服务器
+  • AI 旅伴、语音通话、行程规划 → 你填写的 AI 服务：你说的话、附上的照片和当前位置
+  • 组队 → 同一个群组里的人；设了群组口令时端到端加密
+  • 排行榜 → 你填写的服务器和同组的人：昵称、头像和点亮的面积，不含位置
+显示地图时会向所选的地图服务请求底图。给地点起名时会把坐标发给高德或系统的地名服务。
 
-We do not run any analytics, telemetry, advertising, or crash-
-reporting SDK. No data is sent to the app authors.
+应用不含任何统计、广告或崩溃上报，不向开发者发送任何数据。
 
-Credentials (passwords, tokens, API keys) are stored in
-platform-encrypted storage (Android Keystore / iOS Keychain). They
-are never included in user-initiated backup files.
+密码、令牌和密钥存在系统的加密存储里。导出的备份默认不包含它们；你设了口令时才会加密带上。
+
+要删除全部数据，卸载应用，或者在「同步与备份 → 高级 → 清除这台设备上的内容」里分类清除。存在你自己
+云盘上的那份需要在云盘里删除。
 ```
 
-Adapt brand names + add contact / data-deletion procedure as your
-local regulator requires.
+把应用名换掉，再按上架地区的要求补上联系方式。
 
-## Operational checklist before publishing
+## 发布前检查
 
-- [ ] Verified `flutter_secure_storage` writes succeed on a release
-      build (debug builds sometimes fall back to a less-strict store).
-- [ ] Stripped any AI/WebDAV/Imghost provider default credentials
-      from `prefs.dart` defaults — never ship a build with embedded
-      keys.
-- [ ] Confirmed `http_guard` is installed on every `Dio` used by the
-      app (AI service, image host, leaderboard, music).
-- [ ] Bumped `version:` in `pubspec.yaml` AND the `_kAppVersion`
-      constant in `lib/ui/about/about_screen.dart`.
-- [ ] Tested backup → import on a fresh install: verified credentials
-      are NOT restored, prefs are.
-- [ ] Tested with airplane mode: app launches cleanly, recording
-      starts, no hangs waiting on network.
-- [ ] Reviewed `AndroidManifest.xml` permissions — every permission
-      listed must map to a feature the store description mentions.
-- [ ] Reviewed iOS `Info.plist` `NS*UsageDescription` strings — each
-      one should be one sentence, plain English, no marketing.
-- [ ] If publishing in China: PIPL "personal information impact
-      assessment" filed; ICP filing / 备案 done for any optional
-      backend you ship (leaderboard server, custom image host).
+- [ ] `lib/core/prefs.dart` 的默认值里没有真的账号、密码、密钥。
+- [ ] 新加的联网功能用的是 `guardedDio()`，地址写进了上面「会连哪些地方」。
+- [ ] 新加的密码写进了 `kVaultSecretKeys`。
+- [ ] 正式版上测过安全存储能写（有些旧机型的系统会失败）。
+- [ ] 不填口令导出一份备份，到新装的应用里导入：内容都在，密码都要重新填。
+- [ ] 开着飞行模式也能启动、能开始记录，不会卡着等网络。
+- [ ] `AndroidManifest.xml` 里的每一项权限，商店说明里都有对应的功能。
+- [ ] `Info.plist` 里的每一条用途说明都是一句大白话。
+- [ ] 在国内上架：做过个人信息保护影响评估；自己架的公网服务办了备案。

@@ -56,7 +56,7 @@ colors:
   chrome-online: "#43A047"
   chrome-simulated: "#7E57C2"
   # ── 迷雾（数据可视化，用户可调）────────────────────────────────────
-  fog-veil-default: "#101820"
+  fog-veil-default: "#0B0B0B" # 55%；四种现成样式见 lib/models/models.dart 的 FogStyle
   fog-veil-dark-map: "#05070A"
   tile-backdrop: "#EAE6DE"
 typography:
@@ -170,6 +170,8 @@ components:
 
 有物理含义的颜色不参与主题化：定位点与精度圈的白环、图层的用户自选色、热图色板、迷雾幕。
 
+**同一条路处处一样粗。** 迷雾走廊、彩色图层、回放、队友轨迹、热图光带的宽度都从 `TrailWidth`（`lib/services/map/fog_raster.dart`）取，哪些点连成线都问 `TrackLink`；页面里不另写线宽，也不另定断段规则。总结卡没有比例尺，用 `TrailWidth` 的最细一档。
+
 ## Typography
 
 **一套字体，全局像素。** 缝合像素字体（fusion-pixel-font 12px 简中，OFL）注册为 `PixelZh`，通过 `ThemeData.fontFamily` 应用到正文、标签、按钮、标题——这是明确的产品选择，不是只给标题用。缺字自动回落系统字面。**国旗 emoji 必须显式指定 `fontFamily: 'Roboto'`**，否则渲染成字母方块；国行 ROM 常无 regional-indicator 字形，`FlagBadge` 会检测并回退成两字母 ISO 徽章。
@@ -190,14 +192,18 @@ components:
 
 形状尺度六档，语义清晰：chip 6 < 面/列表项/SnackBar 8 < 按钮 10 < FAB 12 < 对话框 14 < 底板 16。AppBar 居中标题、`elevation: 0`（亮色滚动后 1）。
 
-- **底部导航**：`BottomAppBar` 高 64，四项（附近手账 / 组队 / 歌单 / 更多）+ 中央 72px 录制 FAB 停靠。**刻意不用 `CircularNotchedRectangle`**：它的裁剪器会在路由转场中读 `Scaffold.geometryOf()`，命中"只能在 paint 阶段"的断言。
-- **地图浮层**：左上图层胶囊、顶部状态胶囊排、右侧竖排 48dp 圆形按钮列、右下 FAB。能收起就收起，能半透明就别挡视线。
+- **主导航**：四项（附近手账 / 组队 / 足迹 / 更多）+ 中央 72px 录制键。竖屏是高 64 的 `BottomAppBar`，录制键停靠其上；又矮又宽的屏（车机、横放的手机）改成左侧 72dp 的竖栏，左边再让出 24dp——车机左缘是系统栏，贴边容易误触。**刻意不用 `CircularNotchedRectangle`**：它的裁剪器会在路由转场中读 `Scaffold.geometryOf()`，命中"只能在 paint 阶段"的断言。
+- **地图浮层**：左上三颗（卫星 / 夜间 / 热图）加图层胶囊，右侧四颗（＋ / − / 编辑 / 定位），左下 AI 旅伴，右上资料卡。横屏时资料卡再往里让 88dp，那个角是车机的系统悬浮球。不常用的开关进弹层；能收起就收起，能半透明就别挡视线。
 - **空状态**：`EmptyState` —— **一句现状 + 一句下一步该做什么**，可配像素精灵与行动按钮。写"暂无数据"或让新用户看一屏全零的仪表盘，都算 bug。文案里引用的标签必须是**用户看得见的文字**，不能引用只存在于 `tooltip` 或语义标签里的词。
 - **加载态**：`LoadingState` 带说明文字（"统计中…"比孤零零一个转圈有用）。内容区中央转圈是下策但仍胜过一片空白让人以为坏了。
-- **失败提示**：`showFailure` —— 「<动作>失败 · <原因>」+ 可重试就给「重试」。异常原文只进 `LogBuffer`，不上屏。
+- **失败提示**：`showFailure` —— 「<动作>失败 · <原因>」+ 可重试就给「重试」。异常原文只进 `LogBuffer`，不上屏。提示条在底部：宽屏上只占中间 560dp（`CompactSnackBars`），不压两边的控件；要马上再按一次的按钮就在底部时（对讲），原因写在按钮上方那一行，别用提示条盖住它。
+- **数字怎么写**：距离、时长、面积、字节、相对时间一律用 `lib/ui/common/format.dart`，页面里不另写一份。
+- **手账照片**：一律用 `JournalImage`，别直接 `Image.file` / `Image.network`。它按显示宽度解码、优先用本机原图，看不了时写明原因（在另一台设备、没设置私有图床……）。
+- **要用位置却没拿到**：`offerLocationSettings` / `explainNoFix` —— 没给权限、系统定位开关关着时说清原因并给「去设置」，别只说「没定到位」。
+- **要等一阵的事**：`withProgress` —— 挡住页面、写明在做什么、做到第几个，做完自己收起。
 - **交互状态**：M3 角色自带 hover / focus / pressed / disabled / selected。不给非激活态用重色或满饱和强调色。
 
-触控目标 ≥ 48dp、间距 ≥ 8dp。地图顶栏几枚状态胶囊目前小于 48dp——那是"地图是主角"与触控下限之间的已知取舍，放大要连带重排顶栏。
+触控目标 ≥ 48dp、间距 ≥ 8dp，地图上的按钮也不例外：1368×540、950×540、393×852 三种屏幕各有一条测试（`test/ui/map_screen_test.dart`）量大小和重叠。
 
 ## Do's and Don'ts
 

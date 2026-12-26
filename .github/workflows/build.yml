@@ -5,9 +5,10 @@ name: 构建与发布
 #
 #   version ── 从 CHANGELOG.md 取版本号
 #   test（调用 test.yml）── 三种语言的门禁，下面每一个 job 都 needs 它
-#     ├─ image    GHCR 单镜像：web-front(48080) + ej-backend(48081) 双架构
-#     ├─ site     公开站点 → web-build 分支 → Vercel / Cloudflare Pages
 #     ├─ android  APK
+#     ├─ image    GHCR 单镜像：web-front(48080) + ej-backend(48081) 双架构，
+#     │           等 android 编完，把 arm64 安装包带进去
+#     ├─ site     公开站点 → web-build 分支 → Vercel / Cloudflare Pages
 #     ├─ ios      IPA
 #     └─ release  把 APK / IPA 挂到 GitHub Release
 #
@@ -34,7 +35,8 @@ name: 构建与发布
 # **push 不会触发它。** 每次 push 自动跑的只有 test.yml。理由是这里的每一个 job
 # 都是「对外发生副作用」的动作，而且都很贵：
 #   · image  —— 交叉编译两个架构 + 在 QEMU 下跑四套容器冒烟，约 40 分钟，
-#                成功即把 GHCR 上的 `latest` 顶掉（NAS 上 compose 拉的就是它）
+#                正式版成功即把 GHCR 上的 `latest` 顶掉（NAS 上 compose 拉的就是它）；
+#                预发布（-pre / -rc 之类，或勾了 prerelease）只推自己的版本号
 #   · site   —— 强制重写 web-build 分支，Vercel 随即把公开站点换掉
 #   · release —— 建 / 更新 GitHub Release
 # 这些该由人决定「现在发」，而不是由「我推了一行代码」决定。所以门禁自动化、
@@ -70,9 +72,9 @@ on:
         type: boolean
         default: true
       prerelease:
-        description: 'GitHub Release 标记为预发布？'
+        description: '标记为预发布？勾上的话，应用里的「检查更新」看不到这一版，镜像的 latest 也不指过来'
         type: boolean
-        default: true
+        default: false
       on_conflict:
         description: '这个版本号已经发过了怎么办'
         type: choice
@@ -163,9 +165,13 @@ jobs:
   #
   # `publish` 取消勾选时，编译与四套冒烟照常全跑，只是不登录、不算标签、不推送 ——
   # 想验证一次镜像改动而不顶掉 GHCR 上的 `latest` 时用它。
+  #
+  # 等 android：手机和车机的应用内更新从自己的服务器取安装包，镜像里要带上同一次发版的
+  # 那一份。安卓包编不出来就不出镜像 —— 少了它，已经装好的手机会一直看不到新版本，
+  # 而且没人会发现。代价是整条流水线多等一个安卓构建的时间。
   image:
     name: GHCR 镜像（双架构 + 两套冒烟）
-    needs: [version, test]
+    needs: [version, test, android]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -178,7 +184,8 @@ jobs:
       - uses: ./.github/actions/flutter-setup
 
       # 只构建一次，两个架构共用（纯静态资源与架构无关）。必须在 docker build
-      # 之前：Dockerfile 的 `COPY web-front/web-dist/ /web/` 不是可选的。
+      # 之前：Dockerfile 从 web-front/web-dist/ 取它，压缩和换字体在镜像构建里做。
+      # --no-web-resources-cdn：画图组件用自带的，不从谷歌取，国内才打得开。
       - name: 构建 Flutter web 产物
         env:
           V: ${{ needs.version.outputs.version }}
@@ -186,18 +193,33 @@ jobs:
           set -euo pipefail
           # 与 APK / IPA / 站点同一个版本号，好让「镜像里这份前端是哪个版本」
           # 在 App 内的关于页就能看到（package_info 读的就是 build-name）。
-          flutter build web --release --build-name="$V" --build-number="$GITHUB_RUN_NUMBER"
+          flutter build web --release --no-web-resources-cdn \
+            --build-name="$V" --build-number="$GITHUB_RUN_NUMBER"
           # 先清空再拷：残留的上一次产物会被一起打进镜像，而 Flutter 的文件名
           # 并非全都带内容哈希，旧文件不会被新文件覆盖掉。
           rm -rf web-front/web-dist
           mkdir -p web-front/web-dist
           cp -r build/web/. web-front/web-dist/
-          # 产物必须全局可读：COPY 保留宿主权限位，0600 的文件在镜像里对
-          # nonroot 不可读（见根 Dockerfile 里 /web 那段注释）。
-          chmod -R a+rX web-front/web-dist
           echo "产物大小：$(du -sh web-front/web-dist | cut -f1)"
           test -f web-front/web-dist/index.html || {
             echo "::error::web-dist 里没有 index.html —— 镜像会退化成只有说明页"; exit 1; }
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apks
+          path: apks
+
+      # 只带 arm64 那一份，镜像多约 20 MB：近几年的手机和车机都装得上，通用包要大一倍多。
+      # 清单跟着只留这一条，免得别的机型照着去取一个镜像里没有的文件。
+      - name: 放进同一次发版的安卓安装包
+        run: |
+          set -euo pipefail
+          mv apks/*-android-arm64.apk web-front/app-dist/
+          jq '.packages |= map(select(.abis == ["arm64-v8a"]))' apks/latest.json \
+            > web-front/app-dist/latest.json
+          jq -e '.packages | length == 1' web-front/app-dist/latest.json >/dev/null || {
+            echo "::error::清单里没有 arm64 安装包"; exit 1; }
+          ls -l web-front/app-dist
 
       # QEMU 只用于「跑」arm64 的容器做冒烟，不用于编译。
       - uses: docker/setup-qemu-action@v3
@@ -222,12 +244,13 @@ jobs:
           # 三个标签各有用途：
           #   v<版本>  —— 与 APK / IPA / 站点同号，是「这次发布」的名字
           #   sha-<7>  —— 可复现发布的锚点（同一个版本重跑一次也能区分）
-          #   latest   —— 只在默认分支上打，否则一条特性分支的运行会把它抢走，
-          #               而 latest 正是 compose 文件默认拉的那个
+          #   latest   —— compose 文件默认拉的那个，所以只给默认分支上的正式版。
+          #               特性分支和预发布（-pre.N、-rc.N，或勾了 prerelease）都不许
+          #               动它，否则 NAS 下一次 pull 就从稳定版换成了试用的东西。
           tags: |
             type=raw,value=${{ needs.version.outputs.tag }}
             type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref_name == github.event.repository.default_branch && needs.version.outputs.prerelease != 'true' && github.event.inputs.prerelease != 'true' }}
 
       # 先单架构 load 到本地 daemon，才能把容器真跑起来验。
       # context 是仓库根（Dockerfile 要同时拿到 web-front/ 与 backends/ 两棵子树）；
@@ -239,6 +262,7 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: ej-app:smoke-amd64
+          build-args: NEED_FONTS=1
           cache-from: type=gha,scope=app-amd64
           cache-to: type=gha,scope=app-amd64,mode=max
 
@@ -247,7 +271,7 @@ jobs:
       # 让它们别再自己 build（web-front 那套默认就不 build，后端那套用 SKIP_BUILD=1）。
       - name: 冒烟 amd64 · web-front 完整 API
         working-directory: web-front
-        run: IMAGE=ej-app:smoke-amd64 ./scripts/docker-smoke.sh
+        run: IMAGE=ej-app:smoke-amd64 EXPECT_APP=1 ./scripts/docker-smoke.sh
 
       - name: 冒烟 amd64 · 后端容器级 E2E
         working-directory: backends
@@ -260,6 +284,7 @@ jobs:
           platforms: linux/arm64
           load: true
           tags: ej-app:smoke-arm64
+          build-args: NEED_FONTS=1
           cache-from: type=gha,scope=app-arm64
           cache-to: type=gha,scope=app-arm64,mode=max
 
@@ -270,7 +295,7 @@ jobs:
       # 跑同一个交叉编译产物）注册 0.115 s、单次 Argon2 验证 0.096 s，理由不成立。
       - name: 冒烟 arm64 · web-front 完整 API + 架构核对
         working-directory: web-front
-        run: IMAGE=ej-app:smoke-arm64 PLATFORM=linux/arm64 ./scripts/docker-smoke.sh
+        run: IMAGE=ej-app:smoke-arm64 EXPECT_APP=1 PLATFORM=linux/arm64 ./scripts/docker-smoke.sh
 
       # PLATFORM 与 web-front 那步同一个约定：既让 docker 别再警告「没指定平台」，
       # 也让脚本核对镜像架构确为 arm64，并放宽依赖宿主内核如实上报的断言
@@ -328,6 +353,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: NEED_FONTS=1
           cache-from: |
             type=gha,scope=app-amd64
             type=gha,scope=app-arm64
@@ -373,7 +399,7 @@ jobs:
 
           cat >> "$S" <<'HEADER'
 
-          **发布对象**：一个镜像两个服务 —— `web-front`（Rust，48080：单 admin 登录 + 加密配置保管 + 运维看板 + Flutter web 静态托管 + 只读 WebDAV 代理）与 `ej-backend`（Node，48081：社区排行榜 + 组队中继），由 supervisord 带起，两个进程分别以 UID 65532 / 1000 运行，各自只写得动自己的数据目录。镜像里带着本次构建的 web 产物。
+          **发布对象**：一个镜像两个服务 —— `web-front`（Rust，48080：单 admin 登录 + 加密配置保管 + 运维看板 + Flutter web 静态托管 + 只读 WebDAV 代理）与 `ej-backend`（Node，48081：社区排行榜 + 组队中继），由 supervisord 带起，两个进程分别以 UID 65532 / 1000 运行，各自只写得动自己的数据目录。镜像里带着本次构建的 web 产物和 arm64 安卓安装包（`/app/latest.json`，手机和车机填了这台服务器的地址就从这里更新）。
 
           HEADER
 
@@ -402,9 +428,9 @@ jobs:
 
           ### 本次验证了什么
 
-          测试（Flutter analyze + 约 500 个 flutter test、后端 node --test、web-front cargo test）由本次运行的 `测试` job 统一跑，红了这个 job 根本不会启动。镜像侧额外做的是：
+          测试（Flutter analyze + 全部 flutter test、后端 node --test、web-front cargo test）由本次运行的 `测试` job 统一跑，红了这个 job 根本不会启动。镜像侧额外做的是：
 
-          - **web-front 完整 API 冒烟 · amd64 与 arm64 各一遍** —— 默认口令能登录且自报 `is_default_password` → 未鉴权时配置/指标/导出全部 401 → 配置往返字节一致 → 导出默认脱敏而 `secrets=1` 才出明文 → 看板页免 session 可取 → 无 web 产物时根路径给说明页、带扩展名的路径给 JSON 404 → **改密后用新口令仍能读出配置（验证重加密真的发生了）** → `docker restart` 后会话消失而口令与密文都还在 → 代理关闭时连功能存在都不暴露、打开后写动词 405 且穿越 403
+          - **web-front 完整 API 冒烟 · amd64 与 arm64 各一遍** —— 默认口令能登录且自报 `is_default_password` → 未鉴权时配置/指标/导出全部 401 → 配置往返字节一致 → 导出默认脱敏而 `secrets=1` 才出明文 → 看板页免 session 可取 → 无 web 产物时根路径给说明页、带扩展名的路径给 JSON 404 → **改密后用新口令仍能读出配置（验证重加密真的发生了）** → `docker restart` 后会话消失而口令与密文都还在 → WebDAV 代读在默认口令下不开、改密后写动词 405 且穿越 403 → 首屏文件带压缩、可长缓存 → 安卓安装包断点续传后与清单里的校验值一致
           - **后端容器级 E2E · amd64 与 arm64 各一遍** —— 开放模式与令牌强制模式各跑一轮完整 API、数据正确性、中继、重启持久化
           - **升级路径** —— 造一份合并前的数据布局，验证首次启动把它搬进 `/data/web` 与 `/data/backend`、内容完好、重启不重复搬、目标已存在时不覆盖
           - **为什么 arm64 也要打全套** —— ring 有 aarch64 专用汇编、Argon2 有架构相关路径，「能链接」不等于「算得对」；同时核对镜像架构确为 `arm64`，防止交叉编译静默产出宿主架构的产物
@@ -467,7 +493,7 @@ jobs:
 
           cat >> "$S" <<HOWTO2
 
-          镜像那行默认是 \`:latest\`，**每次发布都会自动指向最新一次成功构建**，所以 NAS 上 \`compose pull\` 就能升级，不用改文件。想钉死本次这个版本（可复现、可回滚）就把它换成：
+          镜像那行默认是 \`:latest\`，**每次发正式版都会自动指过来**，所以 NAS 上 \`compose pull\` 就能升级，不用改文件。预发布（版本号带 \`-pre\` / \`-rc\`，或勾了 prerelease）不动 \`:latest\`。想用上预发布，或者钉死本次这个版本（可复现、可回滚），就把它换成：
 
           \`\`\`yaml
               image: ${IMAGE}:${VTAG}
@@ -486,12 +512,12 @@ jobs:
 
           浏览器打开 \`http://<NAS>:48080/admin\`，用 \`admin\` / \`admin\` 登录——顶部会挂一条红色横幅，改密表单就内联在里面。**任何能连到这个端口的人都能用默认口令登录并读走你全部云凭据。**
 
-          之后在手机 App 的 **备份 → 「Web 前端 · 配置推送」** 里把配置推上来，浏览器打开 \`http://<NAS>:48080/\` 就能看数据了。
+          之后在手机 App 的 **设置 → 同步与备份 → 高级 → 网页版** 里把配置推上来，浏览器打开 \`http://<NAS>:48080/\` 就能看数据了。
 
           ### 之后的运维
 
           \`\`\`bash
-          # 升级到最新一次发布（compose 里写的是 :latest，每次发布自动指过来）
+          # 升级到最新的正式版（compose 里写的是 :latest，每次发正式版自动指过来）
           sudo docker compose pull && sudo docker compose up -d
 
           # 钉版本 / 回滚：把 compose 里 image 那行的 :latest 换成 :${VTAG}
@@ -502,9 +528,6 @@ jobs:
 
           # 备份（两个子目录一起）
           sudo tar czf ej-backup-\$(date +%F).tgz -C /share/Web/ej_data/app .
-
-          # WebDAV 用户需要打开只读代理（浏览器无法直连 WebDAV）
-          # 在 compose 的 environment 里把 EJ_PROXY_ENABLED 改成 "1"
           \`\`\`
 
           ### 几个容易踩的点
@@ -515,7 +538,7 @@ jobs:
           - **旧的 \`web-front\` / \`ej-backend\` 两个包已经不再更新**（流水线合并时就停了）。还拉着它们的 \`:latest\` 的话，看到的永远是合并之前那一版——换成上面这份 compose 里的 \`app\` 包。
           - **忘记 admin 口令 = 已存的配置永久读不出来**。配置是用口令派生的密钥加密的，没有恢复通道。出路是从手机端重推一份覆盖它。
           - **地理定位与 PWA 安装需要安全上下文**：用 \`http://<局域网IP>:48080\` 打开时浏览器不给这些能力。在 NAS 本机用 \`localhost\`，或前面套个带证书的反代。
-          - **必须置于带超时的反代之后**：web 侧是 thread-per-request 的，8 个慢速连接就能把全部 worker 占死。反代需要**同时**有读超时与响应写超时（或做响应缓冲）。
+          - **信号不好、流量紧**：反代该留哪些设置、要不要开 BBR，见 \`docs/self-host.md\` 的「弱网与省流量」。
           - **经反代暴露时两个 TRUST_PROXY 都要开**（\`EJ_TRUST_PROXY=1\` 与 \`TRUST_PROXY=1\`），否则两个服务的限流都按反代自己的 IP 分桶，等于没有限流。
           - **OneDrive 重定向 URI**：Azure 应用注册里要加 SPA 平台的 \`http://<NAS>:48080/auth.html\`。
           - **镜像可见性**：本仓库是公开的，经 Actions 用 \`GITHUB_TOKEN\` 推送的包会关联到仓库并随之公开，NAS 上**不需要** \`docker login\`。万一 \`pull\` 报 \`denied\`/\`unauthorized\`，说明那个包是 private，两条路：① NAS 上 \`docker login ghcr.io -u <你的用户名>\`，密码填带 \`read:packages\` 的 PAT；② 包页 → 齿轮 **Package settings** → **页面最底部的 Danger Zone** → **Change visibility**。注意公开后**不能再改回私有**。
@@ -619,7 +642,7 @@ jobs:
           EOF
           echo "::notice::Upload keystore wired — release APK will be production-signed."
 
-      # 通用 APK —— 一个包同时含 armv7 / arm64 / x86_64。大（约 70-100 MB）但装得上
+      # 通用 APK —— 一个包同时含 armv7 / arm64 / x86_64。大（约 45 MB）但装得上
       # 每台设备，也绕开了 split-per-abi 与已装包签名不同导致的「软件包与现有软件包
       # 存在冲突」。要给应用商店做分包就在本地跑 `--release --split-per-abi`：
       # CI 这里的产物是给侧载用的，一包通吃比体积更重要。
@@ -628,22 +651,31 @@ jobs:
           V: ${{ needs.version.outputs.version }}
         run: flutter build apk --release --build-name="$V" --build-number="$GITHUB_RUN_NUMBER"
 
-      - name: Rename APK
-        id: find_apk
+      # 应用内更新下的是这一份：只带 arm64，不到通用包的一半，车机连着热点也拖得动。
+      # 不用 --split-per-abi，它会改构建号，以后想装回通用包就成了降级，系统不让。
+      - name: Build APK (arm64)
+        env:
+          V: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           set -euo pipefail
-          ls -lah build/app/outputs/flutter-apk/
-          TAG="${{ needs.version.outputs.tag }}"
-          cp build/app/outputs/flutter-apk/app-release.apk \
-             "explore_journal-${TAG}-android-universal.apk"
-          ls -lah explore_journal-${TAG}-android-universal.apk
-          echo "name=explore_journal-${TAG}-android" >> "$GITHUB_OUTPUT"
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          mkdir apks
+          mv "$APK" "apks/explore_journal-${TAG}-android-universal.apk"
+          flutter build apk --release --target-platform android-arm64 \
+            --build-name="$V" --build-number="$GITHUB_RUN_NUMBER"
+          mv "$APK" "apks/explore_journal-${TAG}-android-arm64.apk"
+
+      # 应用里的「检查更新」读的清单，格式见 docs/car.md。里面只写文件名，所以这个目录
+      # 原样放到 GitHub Release，或者自己服务器的 app/ 下，都能直接用。
+      - name: Write update manifest
+        run: python3 scripts/update-manifest.py apks
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-apks
-          path: ./explore_journal-*-android-universal.apk
+          path: apks
           if-no-files-found: error
           retention-days: 14
 
@@ -858,11 +890,14 @@ jobs:
             echo "| iOS IPA | 见下 | $(ls artifacts/*.ipa >/dev/null 2>&1 && echo '✅' || echo '❌') |"
             echo
 
-            if ls artifacts/explore_journal-*-android-universal.apk >/dev/null 2>&1; then
+            if ls artifacts/explore_journal-*-android-*.apk >/dev/null 2>&1; then
               echo "## Android"
-              for f in artifacts/explore_journal-*-android-universal.apk; do
+              for f in artifacts/explore_journal-*-android-*.apk; do
                 bn=$(basename "$f")
-                echo "- \`$bn\` — universal build, installs on every Android device (armv7 / arm64 / x86_64 all included)"
+                case "$bn" in
+                  *-arm64.apk) echo "- \`$bn\` — 给 64 位的手机和车机，小一半多；应用内更新下的就是它" ;;
+                  *) echo "- \`$bn\` — 通用包，哪台安卓设备都能装" ;;
+                esac
               done
               echo
               echo "_Signing: your own upload key if you set \`ANDROID_KEYSTORE_BASE64\`, otherwise the committed stable sideload key — either way every build signs identically, so 覆盖安装（in-place upgrade）works._"
@@ -916,5 +951,6 @@ jobs:
           # 追加资产：同一个 tag 重跑时不会因为文件已存在而失败。
           fail_on_unmatched_files: false
           files: |
+            artifacts/latest.json
             artifacts/*.apk
             artifacts/*.ipa

@@ -24,14 +24,16 @@ fi
 echo "==> flutter build web (base-href /app/)${BUILD_NAME:+ · v$BUILD_NAME}"
 # `${arr[@]+"${arr[@]}"}` 而不是 `"${arr[@]}"`：后者在空数组 + `set -u` 下会被
 # 老版本 bash 当成未绑定变量而报错。
-flutter build web --release --base-href /app/ ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}
+# 画图组件用自带的，不从谷歌取，国内才打得开。
+flutter build web --release --no-web-resources-cdn --base-href /app/ ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}
 
 echo "==> assembling ./dist"
 rm -rf dist
-mkdir -p dist/app
+mkdir -p dist
 cp -r website/. dist/           # promo landing → site root
 rm -f dist/README.md            # don't ship the site's dev README
-cp -r build/web/. dist/app/     # Flutter app → /app
+# Flutter app → /app。压缩交给托管平台，它们自己会做。
+node web-front/scripts/pack-web.mjs build/web dist/app --no-compress --need-fonts
 
 echo "==> done. ./dist ready (landing at /, app at /app/)."
 echo "    Serve ./dist and open the ROOT path:  cd dist && python3 -m http.server 48082"

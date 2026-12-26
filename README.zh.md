@@ -1,8 +1,8 @@
 # Explore Journal · 旅行探索
 
 > 一款受 **Fog of World** 启发的零后端旅行/探索 App。
-> 走过即点亮迷雾、3D 地球俯瞰足迹、富文本旅行手账、AI 旅行规划、去中心化排行榜、
-> 多通道 P2P 实时同行共享、WebDAV / 本地一键备份——
+> 走过即点亮迷雾，和世界迷雾双向互通；3D 地球俯瞰足迹、旅行手账、AI 旅伴、回放与统计、
+> 和同行的人实时共享位置、聊天、对讲；手机和安卓车机都能装——
 > **所有数据完全在你自己手里，没有任何自建后端。**
 >
 > **同一套 Flutter 代码**还构建出一个**只读的 Web「回忆版」**，在浏览器里重温旅程；
@@ -22,26 +22,29 @@
 
 | 模块 | 内容 |
 |------|------|
-| 🗺️ 地图 | OSM / 高德 / Google × 标准 / 卫星 / 混合，一键切换 · GCJ-02 ↔ WGS-84 自动换算 · 离线瓦片缓存（最多 10 万块 / 365 天）· 旋转锁定（默认关）+ 指北针 · 位置点在移动（>0.5 m/s）时显示朝向箭头 |
-| 🌫️ 迷雾 | 与 **Fog of World 兼容**的位图瓦片（512×512 网格、每格 128×128 块、每块 64×64 bit，赤道约 9.55 m/像素）· 迷雾**烘焙成真正的地图瓦片**，与底图逐像素同步缩放 · **FoW 风格平滑显示**：z15–17 按瓦片原生烘焙（抗锯齿圆盘并集 + 高斯羽化），任何倍率都不出现像素阶梯，z≤14 位级精确 · 记录中的新走廊**增量合并**进快照（不再全表重读）· 可选彩色轨迹线按**逐点记录宽度**描边 · GPS 掉点自动断段（间隔 30s / 异常速度 / 精度 >150m）· 画笔半径/颜色/浓度可调 · 深色蒙版模式 |
+| 🗺️ 地图 | OSM / 高德 / Google / 自己的奥维实例 × 标准 / 卫星，一键切换 · GCJ-02 ↔ WGS-84 自动换算 · 底图离线优先（有缓存先画缓存，满 60 天再后台换新，最多 10 万块）· 打开就回到上次看的地方 · 可选双指旋转 + 指北针 · 位置点在移动（>0.5 m/s）时显示朝向箭头 |
+| 🌫️ 迷雾 | 与 **Fog of World 兼容**的位图瓦片（512×512 网格、每格 128×128 块、每块 64×64 bit，赤道约 9.55 m/格）· 走过的路在数据里是**一格宽的线**，画到屏幕上是边缘柔和的走廊，各级缩放都和世界迷雾一样粗 · 自己录的、GPX 导回来的、从世界迷雾转一圈回来的，画出来**逐像素相同** · 在后台 isolate 里画成地图瓦片，平移缩放时不重新栅格化 · 黑雾 / 白雾 × 标准 / 浓，或自选颜色 · 轨迹粗细五档 · 图层可着色 · GPS 掉点自动断段 · 暗色地图模式 |
 | 🌍 3D 地球 | 在最小缩放再捏一次即进入 · 昼夜纹理球（日照分界线按 UTC 实时计算）· 去过的足迹叠加成热力辉光 · 拖动旋转、捏合缩放、定位飞行 |
-| 📍 记录 | Android 前台服务（锁屏 / Doze 持续记录；进程被杀、重启后若在记录则自动恢复并补齐缓冲）· 三档模式 **高性能 1s/2m · 平衡 10s/15m · 省电 30s/40m** · 双流架构（实时 UI + JSONL 落盘缓冲，防止后台丢点）· 每行 UUID 跨设备去重 · **记录时相机自动跟随**（手动拖动/旋转即暂停，点定位键恢复居中）· GPS 信号格只看「能否拿到定位 + 精度」，静止不动不会掉格 |
-| 🗂️ 图层 | 增删改 / 合并 / 可见性 · 每图层独立线条颜色、浓度(0.1–1)、宽度(2–60m) · 颜色 + 标签 · GPX / KML 导出 |
-| 🖋️ 手账 | Quill 富文本 + 内嵌图片/视频 · 批量导入照片（每张一条，自动读 EXIF GPS 定位）· SQLite **FTS5 全文搜索** · 地图图钉（可单个 / 全局隐藏，**导入后即时刷新**）· 公开 / 私有 + 归属人 · 全屏画廊 |
-| 🧭 探索成就 | **真实面积**进度（已点亮 km² ÷ 地区真实面积，非 bbox 估算）· 190+ ISO 国家 + 省级行政区 · **最小 bbox 归属**避免一个点被多省/多国重复计数 · 访问中「学习」出更精细的地区边界 |
-| 🏆 排行榜 | **去中心化、仅追加、签名**（每台设备一对 Ed25519 密钥）· LWW 冲突合并 + TOFU 防伪 · 全球 km² + 逐月榜 · 通过 P2P 自动同步 / GitHub PR / 可选 REST 服务 |
-| 🤖 AI 规划 | OpenAI 兼容（硅基流动 / OpenAI / DeepSeek / OpenRouter…，可自定义 base URL）· 流式生成、可中途取消、30 分钟超时 · 历史保留 30 天、回屏自动续上 · 从返回 JSON 渲染迷你地图 + 能量（千卡 / 步数 / 时长）估算 · 生成搜歌关键词 |
-| 🎵 音乐 | **网易 / 酷我 / JOOX 直连后端 + GD聚合兜底** · WebView 抓登录 cookie · 按「地点 + 心情」生成 AI 歌单 · 收藏带 GPS · 收藏地图 · 可向同行广播同步播放 |
-| 🛰️ P2P 同行 | **四种通道**：局域网 UDP 组播 (239.42.42.42) + 子网 TCP 扫描、ZeroTier 等虚拟局域网、WebRTC（WebDAV 信令）、frp XTCP 内网穿透 · 实时位置 / 轨迹共享 · 群聊 + 1:1 私聊 · 对讲(PTT) · 同步放歌 · **AES-GCM-256 端到端**（PBKDF2-SHA256 5 万轮）· WebDAV 离线信箱 · 群组诊断 |
-| ☁️ 导出与导入 | 统一页：**12 个模块**可勾选 · **分块归档**（迷雾为**世界迷雾原生瓦片文件**、轨迹按月、聊天按对端）· 本地导出/导入 + WebDAV 上传/恢复，同一份字节互通 · **增量云同步**：MD5 索引只传变化分片 + 3 路并行 + 全程连续进度条 · **三向增量**：增量加（按位并集/按行）、增量改（行级 LWW，编辑会传播）、增量减（墓碑+擦除掩码，不复活）· 跨设备**图层按 uuid 重挂** · 导出会**剔除密钥字段** |
-| 🌫️ FOW 兼容 | **双向互通**：云端/备份里的迷雾就是 FoW 原生瓦片文件，与世界迷雾 Sync 文件夹**直接互拷** · 手动导入：系统文件选择器**多选**（**支持 OneDrive 等云盘**，按文件魔数自动识别 zip / 瓦片）· 导出：打包成 zip 走系统分享 |
-| 🖼️ 图床 | GitHub 直传（公开 / 私有库）+ jsDelivr / Statically CDN · 自定义图床（URL 模板）· 私有图走 `gh-private://` + PAT 加载器 + LRU 缓存 · 异步上传队列 + 自动重试 · 路径 `traveler/年/月/洲/国/省/市/标题-id/uuid` |
-| 🎞️ 回放 | 按「记录会话」分组（间隔 ≥10 分钟自动断、≥10 点）· 年 / 月筛选 + 区间统计 · 多会话拼接回放 · 1–16× 倍速 · 同行轨迹 + 手账气泡（可隐藏） |
+| 📍 记录 | Android 前台服务（锁屏 / Doze 持续记录；进程被杀、重启后若在记录则自动恢复并补齐缓冲）· 三档模式 **高性能 1s/2m · 平衡 10s/15m · 省电 30s/40m** · 每个定位先落盘再入库，断电也不丢 · 两台设备一起录同一趟，里程和次数只算一份 · **记录时相机自动跟随**（手动拖动/旋转即暂停，点定位键恢复居中）· GPS 信号格只看「能否拿到定位 + 精度」，静止不动不会掉格 |
+| 🚗 车机 | 安卓车机直接装（对着坦克 400 Hi4-T 2024 款做的，还没上过真车）· 一开机自动记录，熄火前后自动分段 · 横屏和分屏各有排法，字和按钮按坐姿距离放大 · 用卫星时间，不怕车机的钟不准 · 应用内更新 · 6 位数字把手机上的设置发过来 · [车机说明](docs/car.md) |
+| 🗂️ 图层 | 增删改 / 合并 / 显示隐藏 · 每图层各自的颜色和浓淡，默认不涂色，和世界迷雾一样 · 标签 · 导入 GPX / KML / KMZ / GeoJSON，或从照片点亮 · 导出 GPX / KML |
+| 🖋️ 手账 | Quill 富文本 + 内嵌图片 · 新建、看、改是同一页，写到一半自动留草稿 · 批量导入照片（每张一条，位置读 EXIF，没有就按当时的轨迹推算）· 搜标题和正文 · 地图图钉（可单个 / 全局隐藏，**导入后即时刷新**）· 全屏画廊 |
+| 🧭 足迹 | 点亮了多少平方公里、占地球多少 · 去过的国家、省、市，走过的迷雾落在谁的边界里就算到过谁，在本机判断 · 去过的市在地图上整块亮起来 · 里程、出门天数、最长的一次、一天里的节律、最常去的地方 · 年度总结卡 |
+| 🗓️ 时间轴 | 按天看去过哪里、待了多久、怎么走的 · 自动认出停留，拿不准的先问一句 · 地点可以改名、合并、删掉 |
+| 🔥 热图 | 走得越多越亮，倾斜起来是立体的山脊 · 全部 / 今年 / 近 30 天 / 自选日期 · 去过的地方按天数缩放 |
+| 🏆 排行榜 | **去中心化、签名**（每台设备一对 Ed25519 密钥）· 同一个人留最新的一份，只认第一次见到的公钥 · 点亮的面积和占地球的比例 · 组队时自动互换 · 也可以自己架服务器：打开页面自动同步一次，只取前 100 名和本机没有的头像 |
+| 🤖 AI | OpenAI 兼容（硅基流动 / OpenAI / DeepSeek / OpenRouter…，可自定义 base URL）· 旅伴能看照片、能打电话 · 行程规划流式生成、可中途叫停、断了能接着写、离开页面也会写完 · 规划历史保留 30 天 · 路线画成小地图 + 能量（千卡 / 步数 / 时长）估算 |
+| 🎵 歌单 | 搜歌、播放、收藏，走 GD 音乐台这一个接口 · 组队时可以一起听 |
+| 🛰️ 组队 | 两种连法：**同一个 Wi-Fi 或手机热点**（设备直接互连，不用服务器）· **自建服务器中转**（`ej-backend`，在哪儿都行）· 实时位置和轨迹 · 群聊 + 私聊，没信号时照样能发 · 对讲 · 一起听歌 · **AES-256-GCM 端到端加密**（PBKDF2-SHA256 5 万轮）· 每人每小时约 0.2 MB |
+| ☁️ 同步与备份 | 一页分成同步、世界迷雾互通、导入与导出和折叠的「高级」· **导入只有一个入口**，备份、`Sync.zip`、散着的瓦片文件、GPX / KML / KMZ / GeoJSON 都认得，动手前说清里面有什么、会怎样 · 大备份用到哪份才读哪份，1 GB 的导入只多占约 200 MB 内存 · 默认带上全部内容，也可以挑 · **双向云同步**（OneDrive / WebDAV）：先并后传，只传变化的文件，断了接着传，没有变化只花一个请求 · 新增、修改、删除都会同步（按行 LWW、迷雾逐格三方合并、删除留记录，不复活也不误删）· 跨设备**图层按 uuid 重挂** · 导出会**剔除密钥字段** |
+| 🌫️ 世界迷雾互通 | **直接读写世界迷雾自己的 Sync 文件夹**（OneDrive / WebDAV / 本机文件夹），两边走过的路自动补齐，打开应用时自动对一次 · 只加不减：不删它的，也不让擦掉的被它带回来 · 手工导入 `Sync.zip`、快照或散着的瓦片文件（可以先清空图层、以世界迷雾为准）· 导出成 `Sync.zip` |
+| 🖼️ 图床 | GitHub 直传（公开 / 私有库）+ jsDelivr / Statically CDN · 自己的图床（兰空 / EasyImage / Chevereto / Telegraph-Image，自动认出网址）· 私有图记成 `gh-private://`，带访问令牌取回并存进磁盘缓存 · 上传前缩到长边 2560 px，去掉拍摄信息（含位置）· 断网留在队里自动续传 · 路径 `self/年/月/洲/国/省/市/标题-id/uuid` |
+| 🎞️ 回放 | 一次记录一条（隔 10 分钟以上算下一次，不到 10 个点的不列）· 同一趟记进几个图层、几台设备只列一次 · 几次合起来放，也可以存成一条 · 停着不动的时间自动跳过 · 0.5–4 倍速 · 队友的路线和沿途的手账 · 做成总结卡、导出视频 |
 | 👤 个人资料 | 头像（256×256 JPEG ≤30 KB，base64）· 昵称内联编辑 · peerId 复制 · 头像内嵌进排行榜与同行标记 |
-| 🐞 调试模式 | 隐藏入口（首页版本号连点 10 次）· 1000 条环形日志缓冲 + 过滤 / 分享 · 迷雾 / 记录诊断 · 模拟行走面板（Release 版也可用） |
-| 🔒 安全 | 密钥（PAT / 令牌 / WebDAV 密码 / 同行口令）存 `flutter_secure_storage`（Android Keystore / iOS Keychain）· 备份导出与云同步都**从设置里剔除密钥**；两者都可选把密钥**单独加密**携带（随机盐 + 600k 轮 PBKDF2 + AES-GCM）——备份用导出时现场输入的口令，云同步用一个设一次的「同步凭据口令」（后台跑，没人能输口令）。没有口令的归档仍然什么都拿不到 · 运行时 HTTP 守卫拒绝**明文连公网**（局域网 HTTP 仍可）· 无埋点、无遥测、无第三方分析 SDK |
-| 💾 数据可迁移 | 全部数据 = 一个 SQLite（全表 UUID、FTS5）+ 一个 `journal_media/` 目录 · 标准 GPX / KML / GeoJSON · 无任何厂商绑定 |
-| 🌐 Web 回忆版 | 同一套代码构建到浏览器，作为**只读**展示/回忆版 · drift `WasmDatabase`（IndexedDB）· 导入备份 zip → 重温地图/迷雾/手账/3D 地球 · 可选**登录**：自建 Rust+Docker **web-front** 只保管一份**加密的设置**（你的数据仍在自己的 WebDAV/GitHub）· 支持 **PWA 安装** · 调试模式后门可解锁编辑 · [部署指南](docs/web-display-deploy.md) |
+| 🐞 调试模式 | 隐藏入口（「关于」页版本号连点 10 次）· 1000 条环形日志缓冲 + 过滤 / 分享 · 迷雾 / 记录诊断 · 模拟行走面板（Release 版也可用） |
+| 🔒 安全 | 密钥（PAT / 令牌 / WebDAV 密码 / 群组口令）存 `flutter_secure_storage`（Android Keystore / iOS Keychain）· 备份导出与云同步都**从设置里剔除密钥**；两者都可选把密钥**单独加密**携带（随机盐 + 600k 轮 PBKDF2 + AES-GCM）——备份用导出时现场输入的口令，云同步用一个设一次的「密码口令」（后台跑，没人能输口令）。没有口令就取不出密钥 · 运行时 HTTP 守卫拒绝**明文连公网**（局域网 HTTP 仍可）· 无埋点、无遥测、无第三方分析 SDK |
+| 💾 数据可迁移 | 全部数据 = 一个 SQLite（全表 UUID）+ 一个 `journal_media/` 目录 · 标准 GPX / KML / GeoJSON · 无任何厂商绑定 |
+| 🌐 Web 回忆版 | 同一套代码构建到浏览器，作为**只读**展示/回忆版 · drift `WasmDatabase`（IndexedDB）· 导入备份 zip → 重温地图/迷雾/手账/3D 地球 · 可选**登录**：自建 Rust+Docker **web-front** 只保管一份**加密的设置**（你的数据仍在自己的 WebDAV/OneDrive）· 支持 **PWA 安装** · 调试模式后门可解锁编辑 · [部署指南](docs/web-display-deploy.md) |
 
 ---
 
@@ -51,50 +54,60 @@
 
 ### 🌫️ 迷雾引擎与轨迹渲染
 
-迷雾按 **Fog of World 的瓦片格式**存储：全球 512×512 个瓦片（zoom 9），每个瓦片 128×128 个 block，每个 block 是 64×64 bit 的位图（512 字节，MSB 在前），赤道处约 **9.55 m/像素**。这套格式既用于统计与同步，也保证能和世界迷雾互导。点亮采用「扫掠圆盘」沿线逐像素推进（不是按半径跳步），避免对角线出现扇贝状缺口；单段最多 8192 步以防失控写入。
+迷雾按 **Fog of World 的瓦片格式**存储：全球 512×512 个瓦片（zoom 9），每个瓦片 128×128 个 block，每个 block 是 64×64 bit 的位图（512 字节，MSB 在前），赤道处约 **9.55 m/格**。走过的路在这张网格里就是**一格宽的线**，和世界迷雾导入轨迹时画的线一样；看上去有多粗只在画的时候决定。
 
-探索区域**烘焙成真正的 Web-Mercator 地图瓦片**，由 flutter_map 的瓦片管线绘制——迷雾随底图逐像素平移/缩放，没有逐帧重栅格化，也没有动态 painter 时代的手势/粗细伪影。迷雾原生倍率（z14，1 迷雾格 = 1 px）及以下用**位级精确**的整数打孔，与 FOW 位图完全对齐；z15–17 每块瓦片按其倍率原生烘焙：每个已探索格画成抗锯齿圆盘，并集再过一次高斯羽化——得到**世界迷雾那种**圆角、柔边、自然融合的走廊，而不是放大的像素阶梯；超过 z17 后柔边瓦片继续放大也依旧平滑。记录中新点亮的走廊经 `FogEngine.changes` **增量流**合并进瓦片快照，不再每个刷新周期全表重读。
+相邻两个定位点相距不超过 1900 米、间隔不超过 10 分钟、速度也说得通，才连成线；精度差于 100 米的点只留在库里，不画。录制、GPX / KML 导入导出、回放、热图、队友轨迹都用同一条规则（`TrackLink`），哪个页面都不会多出一条别处没有的直线。
 
-可选的彩色轨迹线沿记录轨迹描边，**每个点用它记录时的宽度**（改滑杆只影响之后的新点；手绘点按下笔时的尺寸显示）。掉点保护：相邻两点间隔 >30 秒、速度异常（≈70 m/s）或精度 >150m 就**断段**，不会在两次定位之间凭空连一条直线。画笔半径、颜色、浓度均可按图层调节。
+画的时候先把格子拉直（每个亮格挪到它与相邻亮格的重心，做两遍），再以它们为圆心画抗锯齿的圆盘：边缘平直、街角是尖的，放多大都没有一格一格的锯齿。走廊在省级视图里约 2 像素宽，16 级 22 像素，17 级 44 像素——量自世界迷雾的官方截图，各处统一从 `TrailWidth` 取。画面只取决于格子，所以同一段路无论是自己录的、GPX 导回来的，还是从世界迷雾转一圈回来的，看上去**逐像素相同**。
+
+迷雾切成和底图一样的瓦片：后台 isolate 持有位图、负责画，界面线程只管贴。新录一个点只重画它碰到的那几张；缩放换级时旧的先顶着，等新的画好；还没画好的地方铺整片的雾，没走过的地方不会露出来闪一下。
 
 ### 📍 记录与定位的可靠性设计
 
-- **双流**：前台 `LocationService` 喂实时 UI，后台 isolate 把样本落到 `pending_track.jsonl`（`SampleBuffer`）。即便主 isolate 被系统挂起、锁屏、Doze，后台仍在攒点；回到前台 / 冷启动 / 重新开始记录时把缓冲**去重后灌库**。
+- **先落盘再入库**：后台 isolate 每得到一个定位，先写进 `pending_track.jsonl`（`SampleBuffer`），再告诉界面。锁屏、Doze、界面被系统收走时照样在攒；界面回来、冷启动、重新开始记录时整批收进库。
+- **两条路，一个结果**：界面实时收到的和事后整批补收的，走同一套判断（`Trail`：是不是噪点、跟不跟上一个点连线），库里已经有结论的以库里为准。所以应用开着录和关着录，库里的点和画出来的迷雾逐格相同，同一批点收几遍也只有一份。
 - **自动恢复**：若上次在记录中被杀进程或重启，冷启动会自动重新挂起前台服务并补齐缓冲，无需手动再点开始。
-- **去重**：样本按 200ms 时间取整 + 6 位经纬度去重；每行带 UUID，跨设备备份导入也不会重复。
+- **停了就是断开**：停止之后再开始是新的一段，中间那截不会连成直线，哪怕只隔了几秒。
+- **噪点**：速度说不通的点先存着、标上记号，不画也不算里程。真正的路如果和它接不上，过两三个点就改信真的那边，不会因为开头一个定位偏到外地就把后面全作废。
+- **同一趟只算一份**：手机和车机一起录、同一趟记进了两个图层，里程、到访次数、回放列表、热图都只算一份，地图上照样都画。
 - **相机跟随**：记录中默认居中跟随你的位置；手动拖动 / 旋转 / 缩放会暂停跟随（定位键图标变为「搜索」样式），点定位键即恢复居中并跟随；开始一次新记录会自动重新打开跟随。
 - **GPS 信号格**：只取决于「这次会话有没有拿到过定位」以及该定位的精度（≤10m 满格、≤30m、≤80m、更差 1 格）。**位置长时间不变不代表没信号**——静止时不会因为「没更新」而掉格。
 
 ### 🏆 排行榜的信任模型
 
-完全去中心化：每台设备生成一对 **Ed25519** 密钥，每条榜单记录用规范化 JSON（键排序、无空白）签名。合并时按 `statsAt` 时间戳 **LWW（后写覆盖）**，对同一 peerId 采用 **TOFU**（首次见到的公钥即锁定，拒绝换钥）。同步有三条路：① 经 P2P 通道自动八卦（`lb_hello` 哈希 → `lb_pull` → `lb_batch`）；② 向社区注册仓库提 GitHub PR；③ 可选的 REST 服务（见 [docs/leaderboard-server-api.md](docs/leaderboard-server-api.md)）。逐月榜的 km² 由当月轨迹点数按比例分摊得到。
+完全去中心化：每台设备生成一对 **Ed25519** 密钥，每条榜单记录用规范化 JSON（键排序、无空白）签名。合并时按 `statsAt` 时间戳 **LWW（后写覆盖）**，对同一 peerId 采用 **TOFU**（首次见到的公钥即锁定，拒绝换钥）。比的是时间不是大小：面积重算之后变小了，也照样换成新的。成绩有两条路过来：组队时自动互换各自那一条，或者经自己架的服务器（见 [docs/leaderboard-server-api.md](docs/leaderboard-server-api.md)）；不管从哪来，本机都会再验一遍签名。
 
-### 🛰️ P2P 同行的四种通道
+### 🛰️ 组队的两种连法
 
-App 不依赖任何中心服务器，发现 / 连接同伴有四条独立通道，全部走同一套「换行分隔的 JSON」线协议：
+两种连法走同一套二进制协议，上层功能完全一样：
 
-1. **局域网 UDP 组播**：`239.42.42.42:47829` 广播 + 子网 TCP 扫描（端口 47830–47834），Android 加 `MulticastLock`。
-2. **ZeroTier 等虚拟局域网**：ZeroTier / Tailscale / 家庭 Wi-Fi 只是「网络底座」，App 在其上用同样的组播 + TCP 网格发现彼此。
-3. **WebRTC**：用 WebDAV 上的文件交换 SDP/ICE 信令，建立 `RTCDataChannel`。
-4. **frp XTCP 内网穿透**：内置 gomobile 版 frpc，按口令派生的 `secretKey` 校验，自动分配访客端口。
+1. **同一个 Wi-Fi**：用 UDP 广播（端口 47829）找到彼此，再直接建 TCP 连接（47830 起）。路由器挡住广播时，可以手动填队友的地址。
+2. **服务器中转**：每台设备只用一条出站的 WebSocket 连到自己架的 `ej-backend`，手机流量、车机、没有公网 IP 的家里都能用。
 
-消息可选 **AES-GCM-256** 端到端加密：口令经 **PBKDF2-SHA256（5 万轮 + 固定盐）**派生 256 位密钥，每条消息一个随机 nonce。能力涵盖实时位置 / 轨迹共享、群聊、1:1 私聊、对讲（24kHz AAC、350ms 一块）、同步放歌；对方不在线时走 WebDAV 信箱离线投递。
+内容可以用 **AES-256-GCM** 端到端加密：群组口令经 **PBKDF2-SHA256（5 万轮 + 固定盐）**派生钥匙，每条消息一个随机 nonce，服务器只见密文。位置、资料、正在放的歌只留最新一份；聊天和语音按序送到、只到一次，没信号时先排队，连上自动补。对讲是按住录一段（16 kHz AAC，最长 60 秒），松手发出。
 
-### ☁️ 导出与导入 / FOW 兼容
+协议和弱网实测（每个方向丢 20%、来回 300 毫秒）见 [backends/README.md](backends/README.md)。
 
-「导出与导入」页把数据打成一份**分块 zip**：12 个模块（手账、图层、迷雾瓦片、收藏、轨迹点、聊天、AI 历史、设置、图床记录、地理编码缓存、学习地区、排行榜——排行榜与删除记录为必含）各自成目录，**迷雾直接是世界迷雾原生瓦片文件**（`fow/<图层uuid>/<混淆文件名>`，解压即可丢进 FoW 的 Sync 文件夹），轨迹按月、聊天按对端分文件。本地文件、WebDAV 上传是**同一份字节**，可互相搬。导入是**带比较的增量合并**：新行插入；日记 / 图层等可编辑行按 `updatedAt` 做**行级 LWW**（较新一方胜出，编辑真正传播）；轨迹点、聊天等不可变行按 UUID 去重；所有行经**图层 uuid 重映射**挂到正确图层（各设备的自增 id 并不相同）。导出时自动**从设置里剔除所有密钥字段**，所以泄露的归档不会泄露凭据。但只剔除会让备份
+### ☁️ 同步与备份 / 世界迷雾互通
+
+「导出备份」把数据打成一份**分块 zip**：15 个模块（手账、图层、点亮的迷雾、歌曲收藏、轨迹点、到访地点、合并记录、聊天、AI 规划、设置、图床上传记录、查过的地名、去过的省市、排行榜、删除记录——最后两样必含）各自成目录，没传到图床的手账照片也在里面。**迷雾直接是世界迷雾原生瓦片文件**（`fow/<图层uuid>/<混淆文件名>`，解压即可丢进 FoW 的 Sync 文件夹），轨迹按周、聊天按对端分文件。导入是**带比较的增量合并**：新行插入；设置一项一项比，哪台设备后改的听哪台的，新装的设备不会拿出厂设置盖掉你配好的；日记 / 图层等可编辑行按 `updatedAt` 做**行级 LWW**（较新一方胜出，编辑真正传播）；轨迹点、聊天等不可变行按 UUID 去重；所有行经**图层 uuid 重映射**挂到正确图层（各设备的自增 id 并不相同）。导出时自动**从设置里剔除所有密钥字段**，所以泄露的归档不会泄露凭据。但只剔除会让备份
 **恢复不了应用**（落到新机器上要手工重填 WebDAV 口令、各家令牌与 API 密钥），所以导出时可以
 给一个**口令**，凭据会被**单独加密**成归档里的一个成员（随机盐 + 600k 轮 PBKDF2-HMAC-SHA256
 + AES-GCM-256，KDF 参数一并参与认证，防止被改成低轮次再递回来）。拿到 zip 而没有口令的人，
 看到的与这个功能不存在时完全一样：脱敏后的设置，每个凭据都是 null。**口令不会被记住也无法
-找回**——忘了它，那份备份里的凭据就取不出来了（数据本身不受影响）。不填口令则不带凭据，
-那样的 zip 可以放心分享。自动云同步**不带**凭据：它在后台跑，没有人可以输口令。
+找回**——忘了它，那份备份里的凭据就取不出来了（数据本身不受影响）。不填口令则不带凭据。
+**不管带不带，备份里都有你的全部足迹，别发给别人。**云同步默认不带凭据；几台设备在「同步」里
+填上同一个「密码口令」，凭据就按同样的办法加密后跟着同步，打不开的设备会把那份原样传回去，不会盖掉。
 
-**增量云同步**（OneDrive / GitHub / WebDAV / NAS，统一走 `SyncStorage` 接口）把上面的条目重组为分片：**迷雾瓦片按世界迷雾原生文件 1:1 原样直传**（不套 zip——云端 `Sync/fow/` 本身就是一套合法的 FoW 瓦片集，可与世界迷雾直接互拷；空间局部性让"只有走过的区域附近才重传"）；轨迹按年、聊天按对端、其余进 `meta.zip`，时间戳与擦除掩码等 FoW 格式装不下的元数据放 `fogindex.zip`；zip 分片原始体积超过 24 MB 时确定性地拆成 `.pN.zip` 分卷（压缩后每个约 ≤10 MB；只拆出一卷时保留原名）。云端 `.ej_index.json` 记录每片的 MD5，**上传和拉取都只传变化的分片**（类似 git 的增量——拉取前先在本地重建分片哈希做基线比对，日常拉取只需几个请求；「恢复」模式才全量下载）。小文件 8 路并行、大 zip 3 路并行，打包在后台 isolate 进行、OneDrive 超限文件自动走可续传上传会话；进度条从导出→打包→比对→传输→写索引**全程连续推进**。
+**双向云同步**（OneDrive 或任意 WebDAV 服务器，统一走 `SyncStorage` 接口）把上面的条目分成一个个小文件：**迷雾瓦片就是世界迷雾的原生文件，1:1 直传**（`fow/<图层uuid>/`，不套 zip），擦除记录放 `fogindex.zip`；轨迹按周、聊天按对端，其余每个模块一个 zip。云端 `.ej_index.json` 记着每个文件的内容指纹，没有变化时只花一个请求。规则有三条：
 
-**删除与擦除也会同步（增量减）**：擦除轨迹点、删除手账 / 图层 / 收藏都会记录**墓碑**（随每次导出自动携带）；导入时先应用墓碑（删除本地对应行）再合并、并跳过这些 uuid。迷雾按**位并集 + 擦除掩码**合并：两台设备在同一块里各自探索，合并后是**两边像素的并集**（谁都不丢）；橡皮擦扫过的像素记进 `fog_erases` 掩码（带时间戳，随导出携带），合并时只清除**早于该擦除**的副本上的像素——擦除传播到所有设备，擦除之后重新走过的区域（块时间戳更新）则正当复活。任何方向、任何顺序的同步都不会让已删数据复活，也不会丢并发新增。
+- **先并后传**：云端变过的先并进本机，再把合并的结果传上去；写的时候带条件，别的设备抢先改了就重读重并，不会互相盖掉。
+- **没有证据不删**：云端的文件只有在本机确实并进来过、之后又没了的时候才删。新装的 App、只勾了几个模块、清空过本机、上次同步到一半，都不会让云端变少。总目录丢了或坏了就照实际文件重建。
+- **断了接着来**：每个文件单独记进度，再点一次只做剩下的。4 路并行、超时按体积放宽、断线与限流退避重试，大文件分块续传。
 
-**FOW（世界迷雾）双向兼容**：云同步与备份里的迷雾**就是** FoW 原生瓦片文件——把 `fow/<图层uuid>/` 里的文件拷进世界迷雾的 `Sync` 文件夹即可导入 FoW；反过来把 FoW 的瓦片放进备份 zip 的 `fow/` 下（带不带图层子目录都行）即可导入本应用，无图层信息时挂到默认图层。手动导入也仍然保留：系统文件选择器**多选**——这个弹窗能进 **OneDrive 等云盘**（SAF 的「选文件夹」反而看不到 OneDrive）；程序按文件魔数自动区分 zip 与原始瓦片。导出可把可见图层的迷雾打包成 zip 走系统分享。
+**删除与擦除也会同步（增量减）**：擦除轨迹点、删除手账 / 图层 / 收藏都会记录**墓碑**（随每次导出自动携带）；导入时先应用墓碑（删除本地对应行）再合并、并跳过这些 uuid。迷雾**逐格三方合并**：走过的格子永远取并集；和上次同步时两边共同的样子比，哪边少了格子，必须有橡皮擦留下的记录（`fog_erases`）为证才去掉，没有证据的一律当成意外补回来。擦了之后又走过的照常亮着。真碰上说不清先后的（一台刚擦、另一台同时在走），宁可让格子重新亮起，也不误删走过的路。
+
+**与世界迷雾（Fog of World）互通**：直接读写世界迷雾自己放在网盘里的 `Sync` 文件夹（OneDrive / WebDAV / 本机文件夹）。每个瓦片记着两边都见过的格子：它那边新走的写进指定图层，本机新走的才送过去；见过的就不再管，所以在本机擦掉的不会被它带回来，它那边缺了什么也不会动本机。没变过零下载零上传；读不懂、不完整的文件跳过，不改不删。怎么设置见 [docs/onedrive_setup.md](docs/onedrive_setup.md#与世界迷雾互通可选)。手工导入导出仍然在：文件选择器可以多选，也进得去 **OneDrive 等云盘**；`Sync.zip`、快照、散着的瓦片文件都认，坏文件跳过并说明。备份 zip 里的迷雾同样是原生瓦片文件（`fow/<图层uuid>/`），与世界迷雾可以直接互拷。
 
 ---
 
@@ -106,14 +119,14 @@ App 不依赖任何中心服务器，发现 / 连接同伴有四条独立通道�
 ├─────────────────────────────────────────────────────────────┤
 │  状态管理：Riverpod 2                                       │
 ├──────────┬─────────────┬─────────────┬──────────────────────┤
-│   定位   │   数据库    │     P2P     │    外部 API          │
-│ • 前台服务│  • Drift   │  • mDNS     │  • OpenAI 协议       │
-│ • EXIF   │ (web:Wasm) │  • Socket   │  • gdstudio 音乐     │
-│          │  • FTS5    │  • AES-GCM  │  • 地图瓦片服务      │
+│   定位   │   数据库    │    组队     │    外部 API          │
+│ • 前台服务│  • Drift   │  • 局域网   │  • OpenAI 协议       │
+│ • EXIF   │ (web:Wasm) │  • 中继     │  • GD 音乐台         │
+│          │  • SQLite  │  • AES-GCM  │  • 地图瓦片服务      │
 ├──────────┴─────────────┴─────────────┴──────────────────────┤
 │  迷雾引擎（自研）：64×64 位图瓦片，可压缩                   │
 ├─────────────────────────────────────────────────────────────┤
-│  SyncStorage（与传输解耦）：WebDAV · GitHub · OneDrive       │
+│  SyncStorage（与传输解耦）：WebDAV · OneDrive                │
 ├─────────────────────────────────────────────────────────────┤
 │  持久化边界：SQLite + 文件 → 备份 .zip                      │
 └─────────────────────────────────────────────────────────────┘
@@ -137,8 +150,8 @@ App 不依赖任何中心服务器，发现 / 连接同伴有四条独立通道�
 浏览器版是同一个 App 的**只读「回忆」面**——用来在大屏上重温旅程，而不是记录。
 手机仍是记录主战场，Web 端是「导入 → 展示」。
 
-- **Web 上能用：** 地图 · 迷雾 · 3D 地球 · 手账 · 探索成就 · 回放。
-  记录、Android 前台服务、P2P 聊天在浏览器里是 no-op。
+- **Web 上能用：** 地图 · 迷雾 · 热图 · 3D 地球 · 手账 · 足迹 · 时间轴 · 回放。
+  记录、Android 前台服务、组队在浏览器里是 no-op。
 - **存储：** drift 跑在 `WasmDatabase`（IndexedDB），打包 `sqlite3.wasm` + `drift_worker.js`。
 - **导入数据：** 导入备份 `.zip`（与手机端同一 schema），或登录后由 App 从你的同步源拉取。
 - **只读设计：** 编辑工具隐藏；打开**调试模式**是重新解锁编辑的后门。
@@ -146,21 +159,24 @@ App 不依赖任何中心服务器，发现 / 连接同伴有四条独立通道�
 
 ### 可选自建服务 web-front（Rust + Docker）
 
-一个极小的自建服务 [`web-front/`](web-front/)（tiny_http + argon2 +
+一个极小的自建服务 [`web-front/`](web-front/)（每条连接一个线程 + argon2 +
 chacha20poly1305 + ureq，无 async 运行时、无数据库）。**单 admin 账号，没有注册、
 没有多用户。** 它做四件事：托管 web 产物、保管一份加密的设置、提供运维看板、
 以及替浏览器读它自己读不到的 WebDAV。
 
 - 手机把「够用来访问你自己的云」的那部分设置推上来，服务端用 **ChaCha20-Poly1305**
   加密存一份，密钥由 admin 口令派生。**不存你的原始旅行数据**（那些仍在你自己的
-  WebDAV / GitHub / OneDrive）。
+  WebDAV / OneDrive）。
 - ⚠️ **服务端能解密这份设置。** 这与项目早期的「零知识保险箱」相反，是刻意的改变：
-  保密边界从「客户端持有的密钥」换成了 **admin 口令**。换来的是浏览器里不必持有
-  任何云凭据。静态状态下服务端不持有明文——只有登录时才派生密钥放进那个会话。
+  保密边界从「客户端持有的密钥」换成了 **admin 口令**。换来的是打开网页只要这一个
+  口令，登录后设置就交给浏览器。静态状态下服务端不持有明文——只有登录时才派生密钥放进
+  那个会话。
   **忘记 admin 口令 = 已存的设置永久读不出来**，出路是从手机端重推一份。
 - 语音与音乐凭据**刻意不参与漫游**：只读 web 端不需要，上传只会扩大影响面。
 - 它还提供一个**只读**的、有 SSRF 防护的 **WebDAV 代理**，让浏览器能访问没有 CORS
-  的 WebDAV；写动词一律拒绝——一次 XSS 不能抹掉你的云备份。
+  的 WebDAV；写动词一律拒绝——一次 XSS 不能抹掉你的云备份。**先改掉默认口令**才能用，
+  不然任何能连到这个端口的人都读得到你的网盘。
+- 存口令的文件坏了会拒绝启动，不会悄悄变回默认口令；修好或者删掉那个文件再起。
 
 ```bash
 cd web-front
@@ -263,8 +279,9 @@ flutter build linux --release
 
 ```bash
 # 纯 App 构建（部署在站点根目录）：
-flutter build web --release
-cd build/web && python3 -m http.server 8000
+flutter build web --release --no-web-resources-cdn
+node web-front/scripts/pack-web.mjs build/web /tmp/web   # 压小，不连第三方网站
+cd /tmp/web && python3 -m http.server 8000
 
 # 或整合站点（落地页在 /、App 在 /app/）→ ./dist：
 bash scripts/build-site.sh
@@ -273,15 +290,16 @@ cd dist && python3 -m http.server 8080   # 打开根路径，不是 /app/
 
 ### 4. 首次配置
 
-打开 App → 右下「设置」：
+打开 App → 右下「更多」→「设置」：
 
-1. **AI**：填硅基流动 / OpenAI API Key + 选模型
-2. **WebDAV**：URL + 用户 + 密码（点「立即备份到 WebDAV」测试）
-3. **P2P 共享口令**：和朋友约定一个短语（如「我们一起去川西」），消息会用它派生的 AES-GCM 密钥加密
+1. **AI 服务**：填硅基流动 / OpenAI API Key + 选模型
+2. **同步与备份**：登录 OneDrive，或者选 WebDAV 填地址、用户名、密码（点「测试连接」看通不通），
+   再点「立即同步」
+3. **组队**：和朋友约好群组 ID 和群组口令，大家填一样的；发出去的内容都用口令派生的密钥加密
 4. **地图提供商**：在 OSM / 高德 / Google 之间切换
 5. **记录模式**：高性能 / 平衡 / 省电。日常用「省电」就够
 
-然后进「地图」→ 点「开始记录」→ 走起，迷雾会逐步点亮。
+然后回到地图，点最下面中间的按钮开始记录，走起来迷雾就会一点点散开。
 
 ---
 
@@ -289,46 +307,35 @@ cd dist && python3 -m http.server 8080   # 打开根路径，不是 /app/
 
 | 目标 | 命令 | 输出 |
 |------|------|------|
-| Android Debug APK | `flutter build apk --debug` | `build/app/outputs/flutter-apk/app-debug.apk`（约 160 MB） |
-| Android Release APK | `flutter build apk --release` | 需要签名 |
+| Android Debug APK | `flutter build apk --debug` | `build/app/outputs/flutter-apk/app-debug.apk`（约 120 MB） |
+| Android Release APK | `flutter build apk --release` | `app-release.apk`（约 45 MB）；加 `--target-platform android-arm64` 只要约 20 MB |
 | Android AAB（上架 Play） | `flutter build appbundle --release` | `build/app/outputs/bundle/release/app-release.aab` |
 | iOS IPA | `flutter build ipa --release` | `build/ios/ipa/explore_journal.ipa` |
 | Linux | `flutter build linux --release` | `build/linux/x64/release/bundle/` |
-| Web | `flutter build web --release` | `build/web/`（Drift 用 `sqlite3.wasm`；P2P 与前台服务在浏览器为 no-op，其余可用） |
+| Web | `flutter build web --release --no-web-resources-cdn` | `build/web/`，再用 `web-front/scripts/pack-web.mjs` 打包（Drift 用 `sqlite3.wasm`；组队与前台服务在浏览器为 no-op，其余可用） |
 
-### Android Release 签名
+### Android 签名
 
-新建 `android/key.properties`：
+自己装着用不用管：仓库里带着一把公开的钥匙（`android/keystore/explore-release.jks`），哪台机器、哪种
+构建签出来都一样，新版直接盖上去，数据还在。
+
+要上架，或者想用自己的钥匙，先生成一把：
+
+```bash
+keytool -genkey -v -keystore ~/upload.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
+```
+
+再新建 `android/key.properties`（已在 `.gitignore` 里），构建时会自动用它：
 
 ```
-storeFile=/绝对/路径/你的.keystore
+storeFile=/绝对/路径/upload.jks
 storePassword=...
-keyAlias=...
+keyAlias=upload
 keyPassword=...
 ```
 
-在 `android/app/build.gradle.kts`（或 `.gradle`）中加入：
-
-```kotlin
-signingConfigs {
-    create("release") {
-        storeFile = file(keystoreProperties["storeFile"] as String)
-        storePassword = keystoreProperties["storePassword"] as String
-        keyAlias = keystoreProperties["keyAlias"] as String
-        keyPassword = keystoreProperties["keyPassword"] as String
-    }
-}
-buildTypes {
-    release { signingConfig = signingConfigs.getByName("release") }
-}
-```
-
-生成 keystore：
-
-```bash
-keytool -genkey -v -keystore ~/explore-release.jks -keyalg RSA -keysize 2048 \
-        -validity 10000 -alias explore
-```
+换了钥匙，用旧钥匙签的那个版本就盖不上去，只能先卸载。**卸载会清空这台设备上的记录**，先同步或者
+导出一份备份。
 
 ---
 
@@ -341,58 +348,67 @@ App 只申请**真正用到的**权限：
 | `ACCESS_FINE_LOCATION` / `ACCESS_BACKGROUND_LOCATION` | 记录轨迹、点亮迷雾、手账定位 |
 | `FOREGROUND_SERVICE_LOCATION` | 锁屏后继续记录 |
 | `POST_NOTIFICATIONS` | 显示「正在记录」常驻通知 |
-| `CAMERA` + `READ_MEDIA_*` | 旅行手账拍照/选图 |
+| `READ_MEDIA_IMAGES` / `READ_MEDIA_VISUAL_USER_SELECTED` / `ACCESS_MEDIA_LOCATION` | 从相册选照片（Android 14 起可以只给几张）、读照片里的拍摄位置 |
+| `RECORD_AUDIO` | 和 AI 旅伴打电话、组队对讲 |
+| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` / `RECEIVE_BOOT_COMPLETED` / `WAKE_LOCK` | 锁屏后不被系统掐断；重启后接着没停的记录，车机上车自动开始 |
+| `ACCESS_WIFI_STATE` / `CHANGE_WIFI_MULTICAST_STATE` | 在同一个 Wi-Fi 里找到队友、找到要配对的车机 |
+| `REQUEST_INSTALL_PACKAGES` | 应用内更新，只在你点「安装」时用。上架 Google Play 要去掉，见 [发布与上架](docs/publishing.md#三google-play) |
 | `INTERNET` | 地图瓦片、AI、音乐、WebDAV |
-| iOS `NSLocalNetworkUsageDescription` + `NSBonjourServices` | mDNS 发现局域网内的同伴 |
+| iOS `NSLocalNetworkUsageDescription` | 和同一个 Wi-Fi 下的队友直接互连 |
+
+拍照直接打开系统相机，不需要相机权限。
 
 ---
 
 ## 数据存放位置
 
 ```
-<应用支持目录>/explore_journal.sqlite       # 主数据库（Drift）
-<应用支持目录>/pending_track.jsonl          # 后台 GPS 缓冲
-<应用文档目录>/journal_media/*              # 手账照片/视频（持久目录）
-<应用文档目录>/exports/<图层名>.{gpx,kml}   # GPX/KML 导出
-Android Keystore / iOS Keychain             # 全部凭据（PAT、密码、API key）
+<应用支持目录>/explore_journal.sqlite   # 主数据库（Drift）
+<应用支持目录>/explore_map_tiles.db     # 底图缓存，删了会重新下
+<应用支持目录>/pending_track.jsonl      # 还没入库的定位
+<应用支持目录>/recorder_log.txt         # 录制的大事记，不含位置
+<应用文档目录>/journal_media/*          # 手账照片
+<应用文档目录>/admin_regions/*          # 去过的省市的边界
+<应用文档目录>/group_voice/*            # 组队时的语音
+Android Keystore / iOS Keychain         # 全部凭据（PAT、密码、API key）
 ```
 
-以上路径（Keystore 除外，由系统单独恢复）都在自动备份范围内
-（`backup_rules.xml`），覆盖安装与换机迁移都不会丢数据。
+导出的 GPX / KML、备份、视频先写在临时目录，由你选存到哪里或者分享给谁。
+
+除了 Keystore，以上路径都在系统自动备份的范围内（`backup_rules.xml`），覆盖安装与换机迁移
+都不会丢数据。登录和密钥系统搬不走：在新手机上重新登录网盘、填回「密码口令」，再点「立即同步」，
+其余的就从云端加密的那份里回来了。
 
 WebDAV 远端镜像：
 
 ```
-/explore_journal/latest.zip                # 始终最新的快照
-/explore_journal/backup_<ISO 时间>.zip     # 历史版本（手动 + 自动）
-/explore_journal/mailbox/<peer>/           # P2P 离线消息信箱
+/explore_journal/Sync/                               # 云同步
+/explore_journal/explore_journal_backup_<时间>.zip   # 旧版本留下的整份备份，
+                                                     # 「同步与备份 → 高级」里还能恢复
 ```
 
 ---
 
 ## 音乐 API 说明
 
-默认调用 `https://music-api.gdstudio.xyz/api.php`，协议：
+搜歌和放歌都走 GD 音乐台 `https://music-api.gdstudio.xyz/api.php`，只用到两个请求：
 
-- `types=search&source={netease,tencent,kuwo,kugou,migu}&name=...`
-- `types=url&source=...&id=...&br=320`
-- `types=pic&source=...&id=...&size=300`
+- 搜索：`types=search&source=netease&name=...`
+- 播放地址：`types=url&source=...&id=...&br=320`
 
-如果服务不可用，去**设置 → 音乐 API**改成你自己的 endpoint。
-任何兼容此协议的服务都行（GitHub 上有公开源码可以自部署）。
+地址是 `lib/app/providers.dart` 里 `musicServiceProvider` 的一个常量。任何兼容此协议的服务都行，
+自己构建时换成你的。
 
 ---
 
-## ZeroTier 设置（P2P 实时共享）
+## ZeroTier 设置（可选）
+
+不想架服务器，又不在一起？虚拟局域网能让「同一个 Wi-Fi」这种连法在哪儿都能用：
 
 1. 注册 https://my.zerotier.com，创建一个 Network（免费）
-2. 在所有要共享路径的设备装 ZeroTier 客户端
-3. 用同一个 Network ID 加入，在网页后台 **Authorize** 每个设备
-4. 在 App **设置 → P2P 共享口令** 填同一短语
-5. 打开「同行聊天」，约 15 秒内 mDNS 会自动发现彼此
-
-整个过程**没有任何中心服务器**。消息用 AES-GCM-256 封装，密钥由
-PBKDF2-SHA256（5 万轮）从共享口令派生。
+2. 每台设备装 ZeroTier 客户端，用同一个 Network ID 加入，在网页后台 **Authorize**
+3. 打开 App 的「组队」，选「同一个 Wi-Fi」，大家填一样的群组 ID 和群组口令，点「连接」
+4. 一般几秒内就能看到彼此。看不到的，在页面最下面手动填他的 ZeroTier 地址
 
 ---
 
@@ -402,7 +418,8 @@ PBKDF2-SHA256（5 万轮）从共享口令派生。
 |------|------|
 | `Some Android licenses not accepted` | `flutter doctor --android-licenses`，一路 `y` |
 | 高德/Google 地图瓦片空白 | 网络问题，到设置切回 OSM |
-| 后台 GPS 没更新 | 首次记录时同意「忽略电池优化」 |
+| 锁屏后轨迹断了 | 到「设置 → 权限与后台」，把没打勾的几项给上，尤其是「始终允许」定位和电池优化白名单 |
+| 通知写着「轨迹没有在记了」 | 照它说的改：没有权限、系统定位开关关着，或者只给了大概位置 |
 | WebDAV 报 530 / InRelease 错误 | 确认 URL 以 WebDAV 根结尾（如 `https://dav.jianguoyun.com/dav/`） |
 | `pub get` 报 `Could not find package _macros` | 移除 `custom_lint` / `riverpod_lint`（与当前 Dart SDK 不兼容） |
 | iOS `pod install` 失败 | `cd ios && pod repo update && pod install` |
@@ -429,36 +446,42 @@ lib/
 ├── main.dart / main_native.dart / main_web.dart   入口 + go_router（平台分流）
 ├── app/
 │   ├── providers.dart            Riverpod 全局服务
-│   └── recording_controller.dart 记录管线
+│   ├── recording_controller.dart 记录管线
+│   ├── device_controller.dart    这台设备自己的设置（界面大小、上车自动记录）
+│   └── startup_maintenance.dart  启动时的数据库整理
 ├── core/prefs.dart               全局设置 + SharedPreferences
 ├── models/models.dart            DTO（含 RecordingMode 等枚举）
 ├── data/db/
-│   ├── database.dart             Drift schema(v6) + helper + FTS5
+│   ├── database.dart             Drift 表结构 + 读写 helper
 │   └── database.g.dart           自动生成
 ├── services/
-│   ├── ai/                       OpenAI 兼容客户端（流式 + 行程 JSON）
-│   ├── export/                   GPX/KML/GeoJSON/FOW 进出
-│   ├── fog/                      迷雾位图引擎 + FOW 兼容 + 扫掠圆盘渲染
-│   ├── geo/                      坐标换算 · 分层地理编码 · 学习地区 · GeoJSON
-│   ├── leaderboard/              Ed25519 签名榜单 + LWW 合并 + 同步
-│   ├── location/                 前台 GPS · 前台服务 · 落盘缓冲
-│   ├── map/                      瓦片源 · 离线缓存 · 迷雾 CustomPainter
-│   ├── media/exif_service.dart   照片 GPS 读取
-│   ├── music/                    网易/酷我/JOOX 直连 + GD 兜底
+│   ├── ai/                       AI 旅伴 · 通话 · 行程规划（OpenAI 兼容）
+│   ├── backup/                   分块 zip 备份 / 恢复 · 加密携带的凭据
+│   ├── device/                   是不是车机 · 设备信息 · 应用内更新 · 手机发设置到车机 · 说话时借声音
+│   ├── export/                   轨迹文件和照片导入 · GPX / KML 导出
+│   ├── fog/                      迷雾位图引擎 + 世界迷雾互通
+│   ├── geo/                      坐标换算 · 分层地理编码 · 省市边界
+│   ├── group/                    局域网/中继两种连法 · 聊天 · 对讲 · 一起听歌
+│   ├── heat/                     热图的取数、瓦片和立体山脊
 │   ├── imghost/                  GitHub/自定义图床 · 上传队列 · 私图加载
-│   ├── group/                    LAN/ZeroTier/WebRTC/frp · 对讲 · 同步
-│   ├── p2p/                      AES-GCM 加密 + 线协议
+│   ├── leaderboard/              Ed25519 签名榜单 + LWW 合并 + 同步
+│   ├── location/                 前台服务 · 落盘缓冲 · 噪点判断 · 连线规则
+│   ├── map/                      瓦片源 · 离线缓存 · 迷雾瓦片（后台 isolate 里画）
+│   ├── media/                    手账照片：存放 · 缩小 · 读拍摄信息 · 草稿
+│   ├── music/                    GD 音乐台：搜歌、放歌
+│   ├── playback/                 回放取数 · 合并记录 · 导出视频
 │   ├── security/                 安全存储 · HTTP 明文守卫
-│   ├── sync/                     SyncStorage 抽象：WebDAV·GitHub·OneDrive·NAS
-│   ├── vault/                    admin 登录 + 配置载荷 + 配置同步控制器
-│   ├── backup/backup_service.dart 分块 zip 备份 / 恢复
-│   └── webdav/webdav_service.dart
-└── ui/                           home · map · globe · layers · journal ·
-    explore · leaderboard · playback · ai_planner · music · chat ·
-    group_setup · imghost · backup · settings · permissions · debug · about ·
-    auth（Web 登录/注册）
+│   ├── stats/                    里程 · 面积 · 记录分段 · 同一趟只算一份 · 总结卡
+│   ├── storage/                  占了多少空间、清理
+│   ├── sync/                     云同步：OneDrive · WebDAV · 本机文件夹
+│   ├── vault/                    网页版登录 + 把设置推到自己的服务器
+│   ├── visits/                   认出停留、归到地点
+│   └── webdav/                   WebDAV 客户端
+└── ui/                           一个功能一个目录；common/ 是共用的主题、
+                                  排版和小组件
 
 web-front/                        可选 Rust + Docker 服务（登录 + 加密配置 + 看板 + 静态托管 + 只读 WebDAV 代理）
+backends/                         可选 Node 服务（排行榜 + 组队中继）
 ```
 
 单一功能模块单一目录。
@@ -469,23 +492,24 @@ web-front/                        可选 Rust + Docker 服务（登录 + 加密�
 
 - [x] 瓦片化迷雾引擎
 - [x] 图层、标签、颜色、合并、编辑
-- [x] WebDAV 一键备份 + 历史恢复
-- [x] AI 旅行规划 + 音乐关键词推荐
-- [x] P2P 实时共享 + 端到端加密
+- [x] OneDrive / WebDAV 双向同步 + 单文件备份
+- [x] AI 旅行规划 + 能看照片、能打电话的旅伴
+- [x] 组队实时共享 + 端到端加密
 - [x] 照片 EXIF GPS 自动定位
-- [x] GPX / KML 导出
-- [x] 收藏歌曲地图视图
+- [x] GPX / KML 导入导出
+- [x] 与世界迷雾双向增量互通
+- [x] 安卓车机：自动记录、应用内更新、从手机搬设置
 - [x] Web 目标：迁移 `NativeDatabase` → `WasmDatabase` + 打包 `sqlite3.wasm` + `drift_worker.js`
 - [x] 3D 地球俯瞰 + 足迹热力
-- [x] 去中心化签名排行榜（P2P / GitHub PR / 可选 REST）
+- [x] 去中心化签名排行榜（组队互换 / 可选自建服务器）
 - [x] GitHub / 自定义图床 + 私有图加载
-- [x] 多通道 P2P：局域网组播 / WebRTC / frp 内网穿透
+- [x] 组队走同一个 Wi-Fi 或自建中继，扛得住高丢包的手机网络
 - [x] 地图瓦片离线缓存
 - [x] Quill 富文本内嵌图片
 - [x] 只读 Web「回忆版」（导入 → 展示，支持 PWA）
 - [x] 加密的设置保管 + 可选 Rust/Docker web-front（看板 / 导出 / 只读 WebDAV 代理）
-- [x] CI：推送即构建 Web → `web-build` 分支 → Vercel / Cloudflare Pages
-- [x] 移动端「把设置推送到 NAS」的 UI（备份页 → 「Web 前端 · 配置推送」）
+- [x] CI：手动触发 → 构建 Web → `web-build` 分支 → Vercel / Cloudflare Pages
+- [x] 移动端「把设置推送到 NAS」的 UI（同步与备份 → 高级 → 网页版）
 - [ ] Apple Watch / Wear OS 配套
 - [ ] 实时共享地图中显示其他人的移动光标
 
@@ -495,21 +519,22 @@ web-front/                        可选 Rust + Docker 服务（登录 + 加密�
 
 `docs/` 下就是全部，没有第四个地方要找：
 
+- **[docs/car.md](docs/car.md)** — 装到安卓车机上（坦克 400 Hi4-T 2024 款）：怎么装、第一次设置、
+  怎么更新、怎么从手机搬设置、已知限制，以及出了问题把什么发给开发者。
 - **[docs/self-host.md](docs/self-host.md)** — `ej-backend`（社区排行榜 + 组队中继，48081）：
   用 GHCR 镜像或源码部署、直连端口 / frpc / Cloudflare Tunnel 三种暴露方式、按模块开关、
-  数据存哪；以及三条客户端接入（排行榜同步、云中继、把配置推给 `web-front`）。
+  数据存哪；以及三条客户端接入（排行榜同步、组队中继、把配置推给 `web-front`）。
 - **[docs/web-display-deploy.md](docs/web-display-deploy.md)** — Web 展示版：NAS 上部署
   `web-front`（48080）、宣传站那条 `web-build` → Vercel/Cloudflare 流水线、反代、局域网 http
   下的安全上下文限制，以及一整套排错。
-- **[docs/security-data-safety.md](docs/security-data-safety.md)** — 威胁模型、哪些数据在安全
-  存储里、备份脱敏了什么、HTTPS 运行时守卫，以及可直接抄进隐私政策的条款。
+- **[docs/security-data-safety.md](docs/security-data-safety.md)** — 数据存在哪、什么时候会离开
+  这台设备、发给谁，备份和云同步怎么保护密码，以及可以直接抄进隐私政策的条款。
 - **[docs/publishing.md](docs/publishing.md)** — Google Play、国内各安卓商店、App Store +
-  TestFlight 的逐步流程，含签名、ProGuard、版本号清单与审核驳回应对。
+  TestFlight 的逐步流程，含签名、版本号、权限申报与审核驳回应对。
 - **[docs/leaderboard-server-api.md](docs/leaderboard-server-api.md)** — 想自己写排行榜服务端
   （而不是跑 `ej-backend`）时的接口契约。
 - **[docs/onedrive_setup.md](docs/onedrive_setup.md)** — OneDrive 同步背后的 Azure 应用注册
-  （授权码 + PKCE、SPA 重定向 URI）。
-- **[docs/frp_embed.md](docs/frp_embed.md)** — 编进 App 的 frpc 与组队用的 XTCP 打洞。
+  （授权码 + PKCE、SPA 重定向 URI），云端的文件结构，以及怎么与世界迷雾互通。
 - **[docs/PRODUCT.md](docs/PRODUCT.md)** / **[docs/DESIGN.md](docs/DESIGN.md)** — 产品与视觉
   上下文（定位、用户、品牌性格、当前主题的真实取值）。设计技能按这两个文件名读取，别改名。
 
@@ -533,5 +558,5 @@ web-front/                        可选 Rust + Docker 服务（登录 + 加密�
 - [flutter_foreground_task](https://pub.dev/packages/flutter_foreground_task) — Android 持久定位
 - [flutter_quill](https://pub.dev/packages/flutter_quill) — 富文本编辑器
 - [cryptography](https://pub.dev/packages/cryptography) — 纯 Dart AES-GCM
-- gdstudio — 公共音乐 API
+- [GD 音乐台](https://music.gdstudio.xyz) — 公共音乐接口
 - Fog of World (com.ollix.fogofworld) — 灵感来源

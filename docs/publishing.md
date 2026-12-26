@@ -1,338 +1,142 @@
-# Explore Journal — Publishing Guide
+# 发布与上架
 
-> End-to-end checklist for shipping a release of this codebase to
-> Google Play, the major Chinese Android stores, and the Apple App
-> Store. Assumes you can already run `flutter build apk` /
-> `flutter build ipa` against your own signing identities.
+发一个新版本、把它放到 Google Play、国内安卓商店和 App Store 上要做的事。只是自己和朋友装着用，看
+第一节就够了。
 
 ---
 
-## 0. Prerequisites (one-time)
+## 一、发一个新版本
 
-- Flutter `3.32+`, Dart `3.5+`.
-- Android: Android Studio + JDK 17, accepted SDK licenses
-  (`flutter doctor --android-licenses`), `keystore` file created.
-- iOS: macOS + Xcode `15+`, Apple Developer Program enrolment
-  ($99 / yr personal · $299 / yr enterprise · ¥688 / yr 中国),
-  a Bundle Identifier registered in App Store Connect.
-- A reviewed-and-signed-off **privacy policy URL** (see
-  [security-data-safety.md](security-data-safety.md) for boilerplate).
-- App icon set + screenshots in every required size — generate from
-  `assets/icon.png` once with `flutter_launcher_icons` and save.
+版本号只有一个来源：`CHANGELOG.md` 里最大的那个版本标题。镜像、网页、APK、IPA 都打同一个号。
 
----
+1. **写变更记录。** 在 `CHANGELOG.md` 顶上写 `## [0.4.0] — TBD`，发布那天把 `TBD` 换成日期。下面加一节
+   「### 更新说明」，几句话说清对用户有什么用：它会原样显示在应用的「更新」页里。
+2. **改另外两处版本号**：`pubspec.yaml` 的 `version:` 和 `lib/core/app_version.dart`。对不上时
+   `scripts/version.sh --check` 会报错，每次 push 的测试也会拦下来。
+   `pubspec.yaml` 里的 `+1` 不用管，发布时的构建号用流水线的运行次数，每次都比上次大。
+3. **跑一遍** [数据与隐私](security-data-safety.md#发布前检查) 最后的检查清单。
+4. **装上正式版试一遍**（`flutter build apk --release`）：授权 → 开始记录 → 关掉再打开 → 导入一份备份
+   → 组队互相看得到。再开着飞行模式试一次。
+5. **发布**：GitHub 的 Actions 页 → 「构建与发布」→ Run workflow，三个选项都用默认。测试先跑，过了才
+   构建镜像、网页、APK 和 IPA，最后建好 `v<版本号>` 的标签和 Release。不要自己先打标签。
 
-## 1. Pre-release hardening (do once per release)
+想先验证不发出去，取消勾选「真的发布」；想发个试用版，版本号填 `0.4.0-rc.1`。试用版和勾了「预发布」的，
+应用里的「检查更新」看不到，镜像的 `latest` 也不会指过去。
 
-1. **Bump the version — in `CHANGELOG.md`**
-
-   `CHANGELOG.md` is the single source of truth for the version number
-   (`scripts/version.sh` reads it; same approach as xyz-studio-max's
-   `conanfile.py:get_version_changelog()`). Rename the top section:
-
-   ```markdown
-   ## [Unreleased] — …   →   ## [0.2.0] — TBD
-   ```
-
-   Then keep `pubspec.yaml` in step, because `test.yml` asserts they agree
-   (`scripts/version.sh --check`) — a mismatch means locally-built and
-   CI-built packages would claim different versions:
-
-   ```yaml
-   # pubspec.yaml
-   version: 0.2.0+1      # the `+N` here is only the local fallback
-   ```
-
-   **CI does not use that `+N`.** The release pipeline passes
-   `--build-name` from `CHANGELOG.md` and `--build-number` from the run
-   number, so every upload gets a fresh, monotonically increasing build
-   code — which is what Android requires (it increments by 1 every upload)
-   and what Apple reads as `CFBundleVersion`.
-
-   Verify before pushing:
-
-   ```bash
-   ./scripts/version.sh          # → 0.2.0
-   ./scripts/version.sh --check  # → 版本一致：0.2.0（pubspec: 0.2.0+1）
-   ```
-
-2. **Run the security checklist** at the bottom of
-   [`security-data-safety.md`](security-data-safety.md).
-
-3. **Smoke-test the release flavor**
-   ```bash
-   flutter build apk --release && \
-     adb install -r build/app/outputs/flutter-apk/app-release.apk
-   ```
-   Repeat the most-touched paths: launch → grant permissions → start
-   recording → close & reopen → restore from a backup → group chat
-   handshake. Anything that broke in release-vs-debug almost always
-   relates to R8 / ProGuard.
-
-4. **Smoke-test airplane mode**. The geolocator, fog rendering,
-   journal save, and backup-to-local should all work offline. Map tiles
-   gracefully show grey.
-
-5. **Strip embedded test creds** from `core/prefs.dart`. The default
-   constants in `AppSettings` must NOT contain real GitHub PATs,
-   WebDAV passwords, or AI keys. Grep:
-   ```bash
-   grep -E "(github_pat|ghp_|sk-|api_key.*=.*[A-Za-z0-9]{10,})" lib/
-   ```
+数据库或备份的格式改得旧版读不懂时，第一位版本号加一。
 
 ---
 
-## 2. Android — Google Play
+## 二、签名
 
-### 2.1 Build
+仓库里那把钥匙（`android/keystore/explore-release.jks`）是公开的，只适合直接发安装包：谁都能用它签，
+**上架必须换成自己的**。做法见 [README](../README.zh.md#android-签名)；流水线里把它放进
+`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`
+四个 secret。
 
-- `android/app/build.gradle` (or `.kts`): confirm `minSdkVersion >= 21`,
-  `targetSdkVersion = 34` (Google Play requirement as of late 2024;
-  bump per Play's annual deadline), `versionCode` matches pubspec build
-  number.
-- Signing config — put the keystore path & alias in
-  `android/key.properties` (gitignored). NEVER commit a keystore.
-  ```properties
-  storePassword=...
-  keyPassword=...
-  keyAlias=upload
-  storeFile=/abs/path/to/upload-keystore.jks
-  ```
-- Generate the AAB (Play requires AAB for new apps since 2021):
-  ```bash
-  flutter build appbundle --release
-  # → build/app/outputs/bundle/release/app-release.aab
-  ```
+已经装着公开钥匙那一版的人换不过来，只能先同步、再卸载重装。所以打算上架的话，越早换越好。
 
-### 2.2 ProGuard / R8
-
-Enabled by default in Flutter release. If anything reflective breaks
-(common with `drift`, `flutter_quill`, `cryptography`), add rules at
-`android/app/proguard-rules.pro`:
-
-```
-# Drift uses generated classes that R8 might consider dead.
--keep class drift.** { *; }
--keep class * extends drift.GeneratedDatabase { *; }
-
-# cryptography (pointycastle fallback) uses reflective lookups.
--keep class org.bouncycastle.** { *; }
--keep class org.pointycastle.** { *; }
-```
-
-Wire into `build.gradle`:
-```groovy
-buildTypes {
-    release {
-        minifyEnabled true
-        shrinkResources true
-        proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'),
-                      'proguard-rules.pro'
-        signingConfig signingConfigs.release
-    }
-}
-```
-
-### 2.3 Play Console listing
-
-Required fields (the dropdowns will block you until each is filled):
-
-- **App name** + **short description** (80 chars) + **full description**
-  (4 000 chars). Mention what GPS / background location / camera are
-  actually used for; Google's reviewers DO read this.
-- **Screenshots** — 2–8 phone shots, optionally tablet (16:9 or 9:16,
-  ≥1080 px short edge). The 雾 / 轨迹 / playback shots are the
-  highest-converting; lead with those.
-- **Feature graphic** 1024×500.
-- **Privacy Policy URL** — non-negotiable for apps that ask for
-  location. Host the doc from
-  [security-data-safety.md](security-data-safety.md) on GitHub
-  Pages or your own site.
-- **Data Safety form** — declare these flags (matches what the app
-  actually does):
-  - *Location:* collected, not shared, optional, used for App
-    functionality. Encrypted in transit (TLS for any upload).
-    Deletable by the user (uninstall or "clear data").
-  - *Personal info — name:* (the display name) collected,
-    not shared, optional.
-  - *Photos:* collected, not shared, optional, journal feature.
-  - *App activity:* none.
-  - *Crash logs:* none (no Crashlytics integration).
-- **Target audience** — Adults / Everyone. Travel apps usually map
-  to "Everyone".
-- **Ads** — None.
-- **Government app** — No.
-
-### 2.4 Common rejections
-
-| Reason                                        | Fix                                                                              |
-| --------------------------------------------- | -------------------------------------------------------------------------------- |
-| Background location without justification     | Add a paragraph in the listing AND in the in-app permission rationale dialog.    |
-| "Sensitive permissions" without explanation   | Same — every requested permission needs a sentence in the store description.    |
-| Privacy policy missing or mismatched          | Use the boilerplate; make sure the URL actually loads (not a 404).               |
-| AAB unsigned / signed with debug key          | Re-build with `--release` and key.properties pointing to your real keystore.    |
-| `targetSdkVersion` too old                    | Bump to whatever Play requires this year.                                        |
-
-### 2.5 Phased rollout
-
-Start at 5 % staged rollout; bump to 20 % / 50 % / 100 % over 3–5 days
-once you've watched crash-free sessions on the Play Console vitals
-page. Don't 100% on day one — `flutter_secure_storage` sometimes
-fails on weird OEM ROMs (older Vivo / Realme) and you want time to
-notice.
+苹果的证书放进 `IOS_CERTIFICATE_BASE64`、`IOS_CERTIFICATE_PASSWORD`、`IOS_PROVISIONING_PROFILE_BASE64`、
+`IOS_TEAM_ID`、`IOS_EXPORT_METHOD`。不配也能构建，出来的是没签名的包。
 
 ---
 
-## 3. Chinese Android stores
+## 三、Google Play
 
-The Chinese ecosystem requires extra paperwork (ICP filing / 备案 for
-any associated backend, real-name developer cert, and increasingly an
-"App-net备案" 工信部 record for the app itself). Each store has a
-separate console, but the AAB → APK conversion + listing fields are
-basically the same.
+### 上架前要改的
 
-| Store              | Console URL                          | Notes                                                                                |
-| ------------------ | ------------------------------------ | ------------------------------------------------------------------------------------ |
-| 小米 Mi Apps       | dev.mi.com                           | Faster review (~24h). Requires real-name + business license for paid features.       |
-| OPPO 软件商店      | open.oppomobile.com                  | Similar to Mi. Background location triggers a manual review (~3 days).               |
-| vivo 应用商店      | dev.vivo.com.cn                      | Ditto. They sometimes require a video demo of background location use.               |
-| 华为 AppGallery    | developer.huawei.com/consumer        | Strictest. **App-net备案** mandatory. Will reject if you use Google Maps tiles.      |
-| 应用宝 (Tencent)   | open.tencent.com / qq.com            | Largest reach. Bundles 加固 (anti-tamper) automatically — review for any false-positives. |
-| 酷安               | developer.coolapk.com                | Hobbyist-friendly; lighter requirements. Great place to soft-launch.                 |
+- **去掉应用内更新。** Play 只许应用通过它自己更新。从 `AndroidManifest.xml` 删掉
+  `REQUEST_INSTALL_PACKAGES`，设置里的「更新」入口也一起去掉。
+- **用 AAB**：`flutter build appbundle --release`，产物在
+  `build/app/outputs/bundle/release/app-release.aab`。
+- `targetSdk` 跟着 Flutter 走，Play 每年会提高最低要求，升级 Flutter 就能跟上。最低支持 Android 7.0
+  （API 24）。
 
-**Build differences from Play**: distribute an **APK** (not AAB —
-Chinese stores don't ingest Play's split-APK format). Build with:
+### 要申报的权限
+
+在 Play Console 的「应用内容」里逐项填，说法和商店说明里的一致：
+
+| 权限 | 怎么说明 |
+|---|---|
+| 后台定位 | 锁屏后接着记录走过的路。要附一段录像，拍到开始记录、锁屏、通知里显示「正在记录」 |
+| 前台服务（定位） | 同上 |
+| 忽略电池优化 | 不加的话，系统会在锁屏后停掉记录 |
+| 读取图片、照片的拍摄位置 | 系统的选图器不给拍摄位置，而「从照片点亮」和把照片放到地图上都要用它 |
+
+### 数据安全表
+
+照 [数据与隐私](security-data-safety.md) 填，要点：
+
+- **位置**：收集，不分享，可选，用于应用功能。传到用户自己的云端时走加密连接。
+- **姓名**（昵称）、**照片**、**音频**、**其他用户生成的内容**（手账、聊天）：收集，可选，用于应用
+  功能。
+- **设备标识**：组队和排行榜用一个随机生成的编号，不是硬件编号。
+- 崩溃日志、分析数据：没有。
+- 用户能自己删除数据。
+
+### 发布节奏
+
+先放 5%，看两三天 Play Console 里的崩溃率，再逐步放到全部。冷门机型上最容易出事的是系统的安全存储。
+
+---
+
+## 四、国内安卓商店
+
+用 APK，不用 AAB。商店多半要单独的 64 位包：
+
 ```bash
-flutter build apk --release --split-per-abi
+flutter build apk --release --target-platform android-arm64
 ```
-This gives three APKs (armeabi-v7a / arm64-v8a / x86_64); upload all
-three (or just `arm64-v8a` for modern devices to keep the listing under
-the 100 MB free tier).
 
-**Permissions justification**: every store requires a 用途说明 for
-every permission. Reuse what you put in the Play description; the
-text doesn't need to be identical but the listed permissions must
-match what `AndroidManifest.xml` actually requests.
+每家都要实名的开发者账号、APP 备案、隐私政策网址，多数还要软件著作权证书。只连用户自己服务器的应用
+不用给服务器备案；自己架了给大家用的排行榜或中继，放在国内就要备案。
 
-**ICP filing** (only required for hosted backends): if you stand up a
-leaderboard server or custom image host on a domain pointed at a
-mainland-China-hosted IP, you'll need 工信部 ICP备案 before you can
-ship the URL in your app. Apps that talk only to the user's own
-WebDAV server don't need ICP because no shared backend exists.
+| 商店 | 地址 | 留意 |
+|---|---|---|
+| 小米 | dev.mi.com | |
+| OPPO | open.oppomobile.com | 后台定位会人工审核 |
+| vivo | dev.vivo.com.cn | 可能要一段后台定位的演示录像 |
+| 华为 | developer.huawei.com/consumer | 审得最严，默认底图别用 Google |
+| 应用宝 | open.tencent.com | 会自动加固，加固后的包要重新试一遍 |
+| 酷安 | developer.coolapk.com | 要求少，适合先放出来试 |
 
----
-
-## 4. Apple App Store
-
-### 4.1 Build
-
-- Open `ios/Runner.xcworkspace` in Xcode.
-- `Runner` → Signing & Capabilities → tick **Automatically manage
-  signing**, set your **Team** + **Bundle Identifier**.
-- Set deployment target to `iOS 13.0` minimum (most Flutter packages
-  drop iOS 12 in 2024).
-- `Info.plist`: every permission used needs a usage string. Required:
-  ```xml
-  <key>NSLocationWhenInUseUsageDescription</key>
-  <string>Used to record your travel trail on the map.</string>
-  <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-  <string>Recording continues when the screen is locked.</string>
-  <key>NSPhotoLibraryUsageDescription</key>
-  <string>Attach photos to your travel journal.</string>
-  <key>NSMicrophoneUsageDescription</key>
-  <string>Push-to-talk voice messages to group members.</string>
-  <key>NSLocalNetworkUsageDescription</key>
-  <string>Discover other Explore Journal devices on the same Wi-Fi to share live trails.</string>
-  <key>NSBonjourServices</key>
-  <array>
-      <string>_explorejournal._tcp</string>
-  </array>
-  ```
-  (Skip Bonjour entry if you don't ship the LAN transport.)
-
-- Background modes (Signing & Capabilities → + Capability):
-  - **Location updates**
-  - **Background processing** (optional, only if you re-enable
-    BGTaskScheduler).
-  - Do NOT enable "Background fetch" or "Audio" if you don't actually
-    use them — Apple's review is pickier than Play's about declared
-    but unused capabilities.
-
-- Build the archive:
-  ```bash
-  flutter build ipa --release
-  # → build/ios/ipa/explore_journal.ipa
-  open build/ios/archive/Runner.xcarchive   # opens Organizer
-  ```
-  In Organizer: Distribute App → App Store Connect → Upload.
-
-### 4.2 App Store Connect listing
-
-- **App Name** (30 chars) + **Subtitle** (30 chars).
-- **Description** — Apple's reviewers explicitly look for any
-  mention of features that DON'T exist in the binary (placeholder
-  marketing text → rejection).
-- **Keywords** (100 chars total, comma-separated).
-- **Support URL** + **Marketing URL** + **Privacy Policy URL**.
-- **App Privacy** (similar to Play's Data Safety):
-  - *Location → Coarse + Precise:* Linked to user (only if user
-    sets a display name; if peerId-only, choose "Not Linked").
-  - *Contacts:* not collected.
-  - *Identifiers:* the device peerId is a random UUID generated
-    on-device — declare as "Other Identifier", linked to user.
-  - *Diagnostics:* not collected.
-- **Age rating** — 4+ (no objectionable content).
-- **App Review Information** — leave a demo group-id / passphrase
-  so the reviewer can actually exercise group chat.
-- **Export Compliance** — you use AES-GCM-256 + Ed25519 (via
-  `cryptography` and `flutter_secure_storage`). Tick "Uses standard
-  encryption exempt under Note 4 / TSU exception" — both Ed25519 and
-  AES-GCM are in the published standards. File a one-time CCATS only
-  if you ship custom crypto, which this app does not.
-
-### 4.3 TestFlight first
-
-ALWAYS push to TestFlight before submitting to the store. Internal
-test (≤100 testers, no review needed) catches issues in hours; external
-test goes through "Beta App Review" (~24h) but accepts up to 10 000
-testers. Run for at least 3 days before submitting to App Review.
-
-### 4.4 Common rejections
-
-| Reason                                                              | Fix                                                                                                 |
-| ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| 5.1.1 Data Collection & Storage                                     | Mention every category in the App Privacy declaration. Even peerId counts as an "identifier".       |
-| 4.5.3 Spam / 1.5 Developer Information                              | Make sure marketing URL ≠ privacy URL; both must load with substantive content.                     |
-| 2.1 Performance — App Completeness                                  | Reviewer hit a crash. Run on physical iPhone 8 / SE (low-spec) before submitting.                   |
-| 5.1.2 Data Use & Sharing                                            | The app sends data to user-configured endpoints (AI, WebDAV) → declare in App Privacy as "user-configured" and explain in the review notes that these are user-owned servers. |
-| Background location not justified                                   | Add a screenshot / paragraph showing the on-screen banner "正在后台记录轨迹" so the reviewer sees the affordance. |
+- 每一项权限都要写用途，和 `AndroidManifest.xml` 里声明的一一对应。
+- 有的商店不许应用自己下载安装包更新，被驳回就照上一节去掉。
 
 ---
 
-## 5. Versioning & changelog discipline
+## 五、App Store
 
-- Use semantic versioning: `MAJOR.MINOR.PATCH`. `CHANGELOG.md` holds it;
-  `## [0.2.0] — TBD` while in progress, swap `TBD` for the date on release.
-- Bump `MAJOR` for any backup/database schema break that requires a
-  migration path.
-- The App Store / Play store "What's New" copy is literally just the
-  latest section of `CHANGELOG.md`.
-- **Don't tag by hand.** The release pipeline creates / updates the
-  `v<version>` tag and its GitHub Release for you, with the APK and IPA
-  attached — so Chinese stores can pick them up without rebuilding.
-  Tagging first would invert the dependency: the tag is the *result* of a
-  release, not its input.
-- One run publishes all four artifacts at that same version — Docker
-  image (`ghcr.io/<owner>/<repo>/app:v0.2.0`), the public site, the APK
-  and the IPA. The Release notes list all four with their status.
+### 构建
+
+- `ios/Runner.xcworkspace` → Signing & Capabilities：选好 Team 和 Bundle Identifier。最低 iOS 13。
+- 每一项用途说明都已经写在 `ios/Runner/Info.plist` 里：定位、相机、相册、麦克风、本地网络。改了功能要
+  一起改。
+- 后台模式勾了「定位」和「后台获取」。审核会问「后台获取」用来做什么，不用就去掉。
+- `flutter build ipa --release`，再用 Xcode 的 Organizer 或 Transporter 上传。
+
+### 商店信息
+
+- **App 隐私**：位置（精确）、照片、音频、用户内容、标识符（随机生成的编号），都「用于 App 功能」。
+  设了昵称就算关联到用户。诊断数据选没有。
+- **审核备注**：写明 AI、WebDAV、图床的地址都由用户自己填，应用没有自己的服务器；留一组能用的群组 ID
+  和口令，方便审核试组队；附一张正在后台记录时的截图。
+- **出口合规**：用的是标准加密算法（AES-GCM、Ed25519），选「只使用标准加密」。
+
+先发 TestFlight 用几天再提交审核：内部测试不用审，当天就能发现问题。
+
+### 常见的驳回
+
+| 理由 | 怎么办 |
+|---|---|
+| 5.1.1 数据收集说明不全 | App 隐私里把每一类都列上，随机编号也算标识符 |
+| 2.1 完整性 | 审核时崩了。提交前在一台老手机上从头用一遍 |
+| 后台定位理由不足 | 商店说明和审核备注里都写上「锁屏后接着记录走过的路」 |
+| 说明里写了没有的功能 | 商店说明只写这一版真有的 |
 
 ---
 
-## 6. Post-launch
+## 六、发布之后
 
-- Monitor Play Console **vitals** (crash-free sessions, ANR rate)
-  for 7 days. If crash-free dips below 99.5 %, halt rollout.
-- Apple's **Xcode Organizer → Crashes** equivalent.
-- Both stores let users email feedback; route that to a real inbox.
-- Plan one release per 4–8 weeks; users associate silence with
-  abandonment.
+看一周崩溃和无响应，商店里的反馈邮箱要有人看。出了严重问题，先停下放量，修好再发一个小版本——装上去的
+版本收不回来。
