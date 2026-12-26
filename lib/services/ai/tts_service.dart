@@ -1,168 +1,238 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_tts/flutter_tts.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/prefs.dart';
-import 'ai_service.dart';
+import '../device/sound_focus.dart';
 import '../security/http_guard.dart';
+import 'ai_service.dart';
 
-/// 文字转语音 —— 三个可切换引擎（跟小智 AI 一样的插拔思路）：
+/// 一句准备好的话：叫它就念出来，念完返回。
+typedef Speech = Future<void> Function();
+
+/// 把字念出来。声音有三种，在设置里换：
 ///
-///  * `system`  —— 手机自带 TTS 引擎（Android TextToSpeech）。免费、离线、
-///                 零流量；音色去系统设置里换。默认引擎。
-///  * `volcano` —— 火山引擎豆包语音合成 HTTP 接口（付费，音色最好，
-///                 湾湾小何 `zh_female_wanwanxiaohe_moon_bigtts` 就在这）。
-///  * `openai`  —— 任何 OpenAI 兼容 `/audio/speech` 端点：硅基流动
-///                 CosyVoice2（便宜）、OpenAI tts-1、自建开源 TTS 网关等。
-///
-/// 统一返回可直接播放的音频字节（网络引擎 MP3、系统引擎 WAV——just_audio
-/// 按内容识别，不看后缀）。
-///
-/// 为什么没有 EdgeTTS：微软前端 2026 起按客户端指纹放行，Python 官方库能连，
-/// Dart 网络栈同参数直接 403（本机与真机都验证过）。与其猫鼠游戏，不如把
-/// 「免费」交给系统引擎。
+///  * `system`  系统自带的，免费、离线、不花流量；
+///  * `volcano` 火山引擎豆包（付费，湾湾小何在这里）；
+///  * `openai`  任何 OpenAI 兼容的 `/audio/speech`：硅基流动、自建的 EdgeTTS 中转
+///    （`tools/edge_tts_proxy.py`；微软那边按客户端指纹放行，应用里直接连会被拒绝）。
 class TtsService {
+  TtsService({this.retryAfter = const Duration(seconds: 1)});
+
+  final Duration retryAfter;
+  final _focus = SoundFocus.shared;
   final Dio _dio = guardedDio();
+  late final _system = FlutterTts();
+  late final _player = SoundFocus.player();
+  bool _usedSystem = false, _usedPlayer = false;
+  int _stops = 0;
 
-  FlutterTts? _sys;
-  bool _sysReady = false;
+  /// 最近合成过的，同一句不再花一次流量。
+  final _made = <String, Uint8List>{};
+  int _slot = 0;
 
-  /// 系统引擎自己出声（speak），没有 bytes 可拿——调用方据此分流：
-  /// true 走 [speakDirect]/[stopDirect]，false 走 [synthesize] + 自己播放。
-  ///
-  /// 为什么不用 synthesizeToFile 统一成 bytes：MIUI 等 ROM 上它的完成回调
-  /// 经常不触发（Future 永久悬挂，真机实测），speak 路径可靠得多。
-  bool playsItself(AppSettings settings) => settings.ttsEngine == 'system';
-
-  Future<Uint8List> synthesize({
-    required AppSettings settings,
-    required String text,
-  }) {
-    switch (settings.ttsEngine) {
+  /// 现在为什么出不了声；能出声返回空。拨号前先问：没有语音引擎的车机上，系统的
+  /// 「朗读」一去不回，不能等接通了才发现。
+  Future<String?> whyNot(AppSettings s) async {
+    switch (s.ttsEngine) {
       case 'volcano':
-        return _volcano(settings, text);
+        return _filled(s.volcTtsAppId) && _filled(s.volcTtsToken)
+            ? null
+            : '火山引擎的 AppID 和 Token 还没填，去 设置 → AI 服务 填上';
       case 'openai':
-        return _openai(settings, text);
-      default:
-        throw AiException('系统 TTS 走 speakDirect，不产出音频字节');
+        return null;
     }
-  }
-
-  // ─── 系统 TTS（免费离线，直接朗读）────────────────────────────────────
-
-  Future<FlutterTts> _sysTts(AppSettings s) async {
-    final tts = _sys ??= FlutterTts();
-    if (!_sysReady) {
-      await tts.awaitSpeakCompletion(true);
-      _sysReady = true;
-    }
-    await tts.setLanguage('zh-CN');
-    // flutter_tts 的 0.5 ≈ 系统正常语速，把 0.5~2.0 的倍率映射过去。
-    await tts.setSpeechRate((s.ttsSpeed * 0.5).clamp(0.1, 1.0));
-    return tts;
-  }
-
-  /// 用系统引擎朗读一句话，播完返回。外层务必套 timeout —— 部分 ROM 的
-  /// 完成回调不可靠，悬挂时靠超时兜底，绝不能卡死通话循环。
-  Future<void> speakDirect({
-    required AppSettings settings,
-    required String text,
-  }) async {
+    _usedSystem = true;
     try {
-      final tts = await _sysTts(settings);
-      final r = await tts.speak(text);
-      if (r != 1) {
-        throw AiException('系统 TTS 朗读失败（code=$r）——'
-            '检查手机是否装了中文语音引擎（设置→系统/无障碍→文字转语音）');
-      }
-    } on AiException {
-      rethrow;
-    } catch (e) {
-      throw AiException('系统 TTS 出错：$e');
+      final chinese = await _system
+          .isLanguageAvailable('zh-CN')
+          .timeout(const Duration(seconds: 6));
+      if (chinese == true) return null;
+    } catch (_) {
+      // 没有引擎时有的设备干脆不回话。
     }
+    return '这台设备没有会说中文的系统语音。去 设置 → AI 服务，把说话的声音换成在线的';
   }
 
-  Future<void> stopDirect() async {
+  /// 把一句话准备好。在线的声音这时就去合成，放上一句的同时可以先备着下一句。
+  Future<Speech> prepare(AppSettings s, String sentence) async {
+    final text = speakable(sentence);
+    if (s.ttsEngine == 'system') return () => _speak(s, text);
+    final volcano = s.ttsEngine == 'volcano';
+    final key = [
+      s.ttsEngine,
+      ...volcano ? [s.volcTtsVoice] : [s.ttsBaseUrl, s.ttsModel, s.ttsVoice],
+      s.ttsSpeed,
+      text,
+    ].join('\n');
+    final audio = _made.remove(key) ??
+        await aiRequest<Uint8List>(
+            retryAfter: retryAfter,
+            () => volcano ? _volcano(s, text) : _openai(s, text));
+    if (audio.isEmpty) throw const AiException('没有合成出声音');
+    _made[key] = audio;
+    if (_made.length > 40) _made.remove(_made.keys.first);
+    return () => play(audio);
+  }
+
+  /// 立刻闭嘴，正在念的那句随之返回。
+  Future<void> stop() async {
+    _stops++;
     try {
-      await _sys?.stop();
+      if (_usedSystem) await _system.stop();
+      if (_usedPlayer) await _player.stop();
     } catch (_) {}
   }
 
-  // ─── 火山引擎豆包（付费音色，湾湾小何在此）────────────────────────────
+  Future<void> _speak(AppSettings s, String text) async {
+    _usedSystem = true;
+    // 有的手机念完了不通知。按字数估个时间，到点就当它念完，不能一直等下去。
+    final limit = Duration(
+        milliseconds: 4000 + (text.length * 400 / s.ttsSpeed).round());
+    final turn = _stops;
+    Object? said;
+    await _system.awaitSpeakCompletion(true);
+    await _system.setLanguage('zh-CN');
+    // 这个插件的 0.5 是正常语速。
+    await _system.setSpeechRate((s.ttsSpeed * 0.5).clamp(0.1, 1.0));
+    try {
+      await _focus.say(
+        start: () async => said =
+            await _system.speak(text, focus: SoundFocus.speechAsks),
+        pause: _system.stop,
+        done: () => said == 1 || turn != _stops,
+        limit: limit,
+      );
+    } on TimeoutException {
+      await stop();
+      throw const AiException('系统语音没有反应');
+    }
+    if (said != 1) throw const AiException('系统语音没有念出来');
+  }
+
+  /// 播放一段合成好的声音。
+  Future<void> play(Uint8List audio) async {
+    _usedPlayer = true;
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/companion_tts_${_slot++ % 4}.mp3');
+    await file.writeAsBytes(audio);
+    final length = await _player.setFilePath(file.path);
+    try {
+      await _focus.play(_player,
+          limit: (length ?? const Duration(minutes: 1)) +
+              const Duration(seconds: 5));
+    } finally {
+      await _player.stop();
+    }
+  }
 
   Future<Uint8List> _volcano(AppSettings s, String text) async {
-    final appId = (s.volcTtsAppId ?? '').trim();
-    final token = (s.volcTtsToken ?? '').trim();
-    if (appId.isEmpty || token.isEmpty) {
-      throw AiException('火山引擎 TTS 未配置：设置 → AI 服务 里填 AppID 和 Access Token');
-    }
-    try {
-      final resp = await _dio.post<Map<String, dynamic>>(
-        'https://openspeech.bytedance.com/api/v1/tts',
-        options: Options(
-          // 火山这个接口的鉴权就是这么写的：分号不是笔误。
-          headers: {'Authorization': 'Bearer;$token'},
-          sendTimeout: const Duration(seconds: 20),
-          receiveTimeout: const Duration(seconds: 30),
-        ),
-        data: {
-          'app': {'appid': appId, 'token': 'access_token', 'cluster': s.volcTtsCluster},
-          'user': {'uid': 'explore_journal'},
-          'audio': {
-            'voice_type': s.volcTtsVoice,
-            'encoding': 'mp3',
-            'speed_ratio': s.ttsSpeed,
-          },
-          'request': {
-            'reqid': const Uuid().v4(),
-            'text': text,
-            'operation': 'query',
-          },
+    final resp = await _dio.post<Map<String, dynamic>>(
+      'https://openspeech.bytedance.com/api/v1/tts',
+      options: Options(
+        // 火山就是这么规定的，分号不是笔误。
+        headers: {'Authorization': 'Bearer;${s.volcTtsToken?.trim()}'},
+        sendTimeout: const Duration(seconds: 20),
+        receiveTimeout: const Duration(seconds: 30),
+      ),
+      data: {
+        'app': {
+          'appid': s.volcTtsAppId?.trim(),
+          'token': 'access_token',
+          'cluster': s.volcTtsCluster,
         },
-      );
-      final j = resp.data ?? const {};
-      final code = (j['code'] as num?)?.toInt();
-      if (code != 3000) {
-        throw AiException('火山 TTS 失败 code=$code：${j['message'] ?? j}');
-      }
-      return base64Decode(j['data'] as String);
-    } on DioException catch (e) {
-      throw AiException.fromDio(e);
+        'user': {'uid': 'explore_journal'},
+        'audio': {
+          'voice_type': s.volcTtsVoice,
+          'encoding': 'mp3',
+          'speed_ratio': s.ttsSpeed,
+        },
+        'request': {
+          'reqid': const Uuid().v4(),
+          'text': text,
+          'operation': 'query',
+        },
+      },
+    );
+    final data = resp.data?['data'];
+    if (resp.data?['code'] != 3000 || data is! String) {
+      throw AiException('火山引擎没有合成（${resp.data?['code']}）：'
+          '看看 AppID 和 Token 对不对，音色要单独开通');
     }
+    return base64Decode(data);
   }
-
-  // ─── OpenAI 兼容 /audio/speech（硅基流动 CosyVoice2 等）───────────────
 
   Future<Uint8List> _openai(AppSettings s, String text) async {
-    final base = s.ttsBaseUrl.trim().isEmpty
-        ? 'https://api.siliconflow.cn/v1'
-        : s.ttsBaseUrl.trim();
-    final key = (s.ttsApiKey ?? '').trim().isNotEmpty
-        ? s.ttsApiKey!.trim()
-        : (s.aiApiKey ?? '');
-    try {
-      final resp = await _dio.post<List<int>>(
-        '$base/audio/speech',
-        options: Options(
-          headers: {'Authorization': 'Bearer $key'},
-          responseType: ResponseType.bytes,
-          sendTimeout: const Duration(seconds: 20),
-          receiveTimeout: const Duration(seconds: 40),
-        ),
-        data: {
-          'model': s.ttsModel,
-          'input': text,
-          'voice': s.ttsVoice,
-          'response_format': 'mp3',
-          'speed': s.ttsSpeed,
-        },
-      );
-      return Uint8List.fromList(resp.data ?? const []);
-    } on DioException catch (e) {
-      throw AiException.fromDio(e);
-    }
+    final key = _filled(s.ttsApiKey) ? s.ttsApiKey!.trim() : s.aiApiKey ?? '';
+    final resp = await _dio.postUri<List<int>>(
+      aiEndpoint(s.ttsBaseUrl, '/audio/speech'),
+      options: Options(
+        headers: {'Authorization': 'Bearer $key'},
+        responseType: ResponseType.bytes,
+        sendTimeout: const Duration(seconds: 20),
+        receiveTimeout: const Duration(seconds: 40),
+      ),
+      data: {
+        'model': s.ttsModel,
+        'input': text,
+        'voice': s.ttsVoice,
+        'response_format': 'mp3',
+        'speed': s.ttsSpeed,
+      },
+    );
+    return Uint8List.fromList(resp.data ?? const []);
   }
+
+  static bool _filled(String? s) => (s ?? '').trim().isNotEmpty;
+
+  void dispose() {
+    unawaited(stop());
+    if (_usedPlayer) unawaited(_player.dispose());
+  }
+}
+
+/// 去掉念不出来的：排版符号、表情。
+String speakable(String text) => text
+    .replaceAll(RegExp(r'^\s*[-+]+\s+', multiLine: true), ' ')
+    .replaceAll(RegExp(r'[*#`>~_|\[\]()]'), '')
+    .replaceAll(
+        RegExp(r'[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]',
+            unicode: true),
+        '')
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();
+
+/// 从 [carry] 里取走说完整了的句子，剩下的半句留着；[all] 为真时半句也取走。
+///
+/// 太短的（「好的！」）和下一句并着念，少跑一趟网络；太长还没标点的在逗号处断开，不让
+/// 第一声等太久。
+List<String> takeSentences(StringBuffer carry, {bool all = false}) {
+  final out = <String>[];
+  var rest = carry.toString();
+  while (true) {
+    var end = rest.length < 6
+        ? 0
+        : rest.indexOf(RegExp(r'[。！？!?；;\n]'), 5) + 1;
+    if (end == 0 && rest.length > 80) {
+      final comma = rest.lastIndexOf(RegExp(r'[，,、\s]'), 79);
+      end = comma > 20 ? comma + 1 : 80;
+    }
+    if (end == 0) break;
+    out.add(rest.substring(0, end));
+    rest = rest.substring(end);
+  }
+  if (all) {
+    out.add(rest);
+    rest = '';
+  }
+  carry
+    ..clear()
+    ..write(rest);
+  return [...out.where(hasWords)];
 }

@@ -1,347 +1,302 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+
 import 'package:dio/dio.dart';
+
 import '../../core/prefs.dart';
 import '../security/http_guard.dart';
 
-class AiPingResult {
-  final bool success;
+/// AI 服务出的毛病。[message] 是能直接给用户看、照着做的一句话。
+class AiException implements Exception {
+  const AiException(this.message, {this.status, this.transient = false});
+
   final String message;
-  final int? latencyMs;
-  AiPingResult._(this.success, this.message, this.latencyMs);
-  factory AiPingResult.ok(String reply, int ms) =>
-      AiPingResult._(true, reply, ms);
-  factory AiPingResult.fail(String msg) => AiPingResult._(false, msg, null);
+
+  /// 对方回的 HTTP 状态码；根本没连上时为空。
+  final int? status;
+
+  /// 网络一类的，过会儿再试多半就好。密钥错、没有这个模型，再试也一样。
+  final bool transient;
+
+  @override
+  String toString() => message;
 }
 
-/// Chat-completion compatible AI client (OpenAI / SiliconFlow / DeepSeek /
-/// OpenRouter — anything that speaks the OpenAI /chat/completions schema).
-///
-/// Provides both a one-shot [chat] and a [chatStream] variant. Streaming is
-/// the path the UI uses for trip planning so the user sees tokens as they
-/// arrive — DeepSeek-R1 can spend 30-60s thinking before any output, which
-/// looks like a hang without streaming.
+/// 里面有没有字。只有标点、表情的不算。
+bool hasWords(String text) =>
+    text.contains(RegExp(r'[\p{L}\p{N}]', unicode: true));
+
+/// 拼出接口地址。结尾多个斜杠、把整条接口地址都贴进来，都认。
+Uri aiEndpoint(String? base, String path) {
+  var root = (base ?? '').trim();
+  if (root.isEmpty) root = 'https://api.siliconflow.cn/v1';
+  root = root.replaceFirst(
+      RegExp(r'(/chat/completions|/audio/(speech|transcriptions))?/*$'), '');
+  final uri = Uri.tryParse('$root$path');
+  if (uri == null ||
+      !(uri.isScheme('http') || uri.isScheme('https')) ||
+      uri.host.isEmpty) {
+    throw const AiException('地址不对，要写成 https://…/v1 的样子');
+  }
+  return uri;
+}
+
+/// 发一次请求，连不上时最多再试两次；报错翻成 [AiException]。
+Future<T> aiRequest<T>(Future<T> Function() send,
+    {Duration retryAfter = const Duration(seconds: 1)}) async {
+  for (var tries = 1;; tries++) {
+    try {
+      return await send();
+    } on DioException catch (e) {
+      final why = await explainAiError(e);
+      if (!why.transient || tries == 3) throw why;
+      await Future<void>.delayed(retryAfter * tries);
+    }
+  }
+}
+
+/// 把网络报错翻成人话。对方回的错误正文也要读：是余额不足还是模型名写错，只有那里写着。
+Future<AiException> explainAiError(DioException e) async {
+  final status = e.response?.statusCode;
+  if (status != null) return _refused(status, await _bodyOf(e.response?.data));
+  if (CancelToken.isCancel(e)) return const AiException('已停止');
+  final host = e.requestOptions.uri.host;
+  final cause = e.error;
+  if (cause is CleartextRefusedError) {
+    return const AiException('外网地址要用 https:// 开头');
+  }
+  if (e.type == DioExceptionType.receiveTimeout) {
+    return const AiException('等了太久没有动静，换个快一点的模型试试');
+  }
+  if (cause is TlsException) {
+    return AiException('和 $host 建立不了安全连接，看看设备的日期时间对不对');
+  }
+  if (await _offline()) return const AiException('现在没有网络', transient: true);
+  if (cause is SocketException) {
+    return cause.message.contains('host lookup')
+        ? AiException('找不到 $host：地址写错了，或者现在上不了外网', transient: true)
+        : AiException('连不上 $host：地址或端口不对，或者对方没开', transient: true);
+  }
+  return e.type == DioExceptionType.connectionTimeout ||
+          e.type == DioExceptionType.sendTimeout
+      ? AiException('连 $host 太慢，超时了', transient: true)
+      : const AiException('网络断了', transient: true);
+}
+
+/// 一个能用的网络接口都没有。查不了时当作有，不冤枉网络。
+Future<bool> _offline() async {
+  try {
+    return (await NetworkInterface.list()).isEmpty;
+  } catch (_) {
+    return false;
+  }
+}
+
+AiException _refused(int status, String said) {
+  final low = said.toLowerCase();
+  bool has(String pattern) => RegExp(pattern).hasMatch(low);
+  AiException say(String message) => AiException(message, status: status);
+
+  if (has(r'image_url|image input|\bvlm\b|vision|multi-?modal')) {
+    return say('这个模型看不了照片。去 设置 → AI 服务，在「看照片的模型」里填一个能看图的');
+  }
+  if (status == 402 || has('insufficient|balance|quota|余额|欠费')) {
+    return say('账户余额不足，或者免费额度用完了');
+  }
+  if (status == 401 || status == 403) return say('密钥没填，或者不对');
+  if (has('model.{0,80}(not exist|not found)|(invalid|unknown|no such|not a valid) model')) {
+    return say('没有这个模型，看看名字有没有写错');
+  }
+  if (status < 400 || status == 404 || status == 405) {
+    return say('地址不对：那里没有 AI 接口，地址一般以 /v1 结尾');
+  }
+  if (status == 429) return say('问得太频繁，过一会儿再试');
+  if (status >= 500) {
+    return AiException('对方的服务器出错了（$status），过一会儿再试',
+        status: status, transient: true);
+  }
+  final quote = said.length > 80 ? '${said.substring(0, 80)}…' : said;
+  return say('对方没有接受（$status）${quote.isEmpty ? '' : '：$quote'}');
+}
+
+/// 错误正文里写给人看的那句。各家的格式不一样，网页则一律不要。
+Future<String> _bodyOf(Object? body) async {
+  var data = body;
+  try {
+    if (data is ResponseBody) {
+      data = await utf8.decodeStream(data.stream).timeout(
+          const Duration(seconds: 5));
+    }
+    if (data is List<int>) data = utf8.decode(data, allowMalformed: true);
+    if (data is String) data = jsonDecode(data);
+  } catch (_) {
+    // 不是 JSON，就用原文。
+  }
+  if (data is Map) {
+    final error = data['error'];
+    data = (error is Map ? error['message'] : error) ??
+        data['message'] ??
+        data['detail'];
+  }
+  final text = data is String ? data.trim() : '';
+  return text.startsWith('<') ? '' : text.replaceAll(RegExp(r'\s+'), ' ');
+}
+
+/// 任何说 OpenAI `/chat/completions` 这套话的模型服务（硅基流动、DeepSeek、
+/// OpenRouter、自建的都行）。
 class AiService {
+  AiService({
+    this.idle = const Duration(seconds: 60),
+    this.retryAfter = const Duration(seconds: 1),
+  });
+
+  /// 多久没有新内容就算断了。
+  final Duration idle;
+  final Duration retryAfter;
   final Dio _dio = guardedDio();
 
-  Future<String> chat({
-    required AppSettings settings,
-    required List<Map<String, String>> messages,
-    double temperature = 0.7,
-    int maxTokens = 1024,
-    Duration timeout = const Duration(seconds: 60),
-  }) async {
-    final base = settings.aiBaseUrl ?? 'https://api.siliconflow.cn/v1';
-    final url = '$base/chat/completions';
-    final resp = await _dio.post(
-      url,
-      options: Options(
-        headers: {
-          'Authorization': 'Bearer ${settings.aiApiKey ?? ''}',
-          'Content-Type': 'application/json',
-        },
-        sendTimeout: timeout,
-        receiveTimeout: timeout,
-      ),
-      data: {
-        'model': settings.aiModel,
-        'messages': messages,
-        'temperature': temperature,
-        'max_tokens': maxTokens,
-      },
-    );
-    final data = resp.data as Map<String, dynamic>;
-    return (data['choices'][0]['message']['content'] as String).trim();
-  }
-
-  /// Quick health probe for the "测试" button: sends a 1-token round-trip
-  /// with a 10-second timeout, returns either the model's echoed reply or
-  /// a human-readable error string. Designed for diagnostics — never
-  /// throws.
-  Future<AiPingResult> ping(AppSettings settings) async {
-    if ((settings.aiBaseUrl ?? '').isEmpty) {
-      return AiPingResult.fail('未配置 AI Base URL');
-    }
-    if ((settings.aiApiKey ?? '').isEmpty) {
-      return AiPingResult.fail('未配置 AI API Key');
-    }
-    if (settings.aiModel.isEmpty) {
-      return AiPingResult.fail('未配置 AI Model');
-    }
-    final start = DateTime.now();
-    try {
-      final reply = await chat(
-        settings: settings,
-        messages: [
-          {'role': 'user', 'content': '回答"ok"两个字符即可。'},
-        ],
-        temperature: 0,
-        maxTokens: 16,
-        timeout: const Duration(seconds: 15),
-      );
-      final ms = DateTime.now().difference(start).inMilliseconds;
-      return AiPingResult.ok(reply, ms);
-    } on DioException catch (e) {
-      final code = e.response?.statusCode;
-      final body = e.response?.data?.toString();
-      String detail;
-      if (code != null) {
-        detail = 'HTTP $code';
-        if (body != null && body.isNotEmpty) {
-          detail += '：${body.length > 200 ? "${body.substring(0, 200)}…" : body}';
-        }
-      } else {
-        detail = e.message ?? e.type.toString();
-      }
-      return AiPingResult.fail(detail);
-    } catch (e) {
-      return AiPingResult.fail('$e');
-    }
-  }
-
-  /// AI-driven random trip suggestion.
+  /// 一段一段地收回复；空串表示模型在想、还没开口。
   ///
-  /// Throws [AiException] with a human-readable message on failure (instead
-  /// of a raw DioException) so the UI can show a useful snackbar without
-  /// having to know about dio internals. Uses a 2-minute timeout because
-  /// 1500-token outputs from cheaper models can easily take 60-90 s.
-  Future<String> suggestTrip({
-    required AppSettings settings,
-    required int budgetCny,
-    required int days,
-    required int people,
-    required String preferences,
-    String? origin,
-  }) async {
-    final system = '''
-你是旅行规划助手。根据用户输入给出一份具体可行的中文 Markdown 旅行方案。
-
-格式要求：
-- 用 ## 二级标题区分"目的地"、"行程概览"、"逐日安排"、"预算拆解"四个部分
-- 整体控制在 600 字左右，简洁、可执行
-- 不要寒暄、不要重复用户输入、不要插入图片链接（图片会让加载变慢，纯文字即可）
-
-直接给方案。
-''';
-    final user = '''
-预算：$budgetCny 元
-出发地：${origin ?? '不限'}
-天数：$days 天
-人数：$people 人
-偏好/期待：$preferences
-''';
-    try {
-      return await chat(
-        settings: settings,
-        messages: [
-          {'role': 'system', 'content': system},
-          {'role': 'user', 'content': user},
-        ],
-        temperature: 0.9,
-        // 800 tokens ≈ 600 中文字符；多数模型 30-60s 内能跑完。
-        maxTokens: 800,
-        timeout: const Duration(minutes: 30),
-      );
-    } on DioException catch (e) {
-      throw AiException.fromDio(e);
-    }
-  }
-
-  /// Streaming chat: yields each incremental content chunk as it arrives.
-  /// Caller should `await for` the stream and append to a buffer.
+  /// 正常结束就是说完了。没说完一律抛 [AiException]：连不上（还没收到内容时会先自己
+  /// 再试两次）、中途断了、到了长度上限；已经给出去的那些仍然有效。
+  /// [cancelToken] 叫停时安静地结束。
   ///
-  /// Why this exists: a normal [chat] call only returns when the model is
-  /// fully done, which for DeepSeek-R1 (reasoning mode) routinely means 60+
-  /// seconds of nothing — looks like a hang. SSE lets the user see the
-  /// first sentence ~1s in. Same OpenAI-format `data: {...}\n\n` SSE that
-  /// every provider in this ecosystem speaks.
-  ///
-  /// Errors are surfaced by adding an [AiException] to the stream and then
-  /// closing it.
-  /// [messages] 的 content 允许是纯文本，也允许是 OpenAI vision 内容数组
-  /// （[{'type':'image_url',...},{'type':'text',...}]）。[modelOverride]
-  /// 用于图片消息切到 [AppSettings.aiVisionModel]。
+  /// [messages] 的 content 可以是文字，也可以是带图的内容数组。
   Stream<String> chatStream({
     required AppSettings settings,
     required List<Map<String, dynamic>> messages,
-    double temperature = 0.7,
+    String? model,
+    double temperature = 0.8,
     int maxTokens = 1024,
-    Duration timeout = const Duration(minutes: 30),
-    String? modelOverride,
     CancelToken? cancelToken,
   }) async* {
-    final base = settings.aiBaseUrl ?? 'https://api.siliconflow.cn/v1';
-    final url = '$base/chat/completions';
+    final cancel = cancelToken ?? CancelToken();
+    for (var tries = 1;; tries++) {
+      var got = false;
+      try {
+        await for (final piece in _once(
+            settings, messages, model, temperature, maxTokens, cancel)) {
+          got = got || piece.isNotEmpty;
+          yield piece;
+        }
+        return;
+      } on AiException catch (e) {
+        if (cancel.isCancelled) return;
+        if (got || !e.transient || tries == 3) rethrow;
+      }
+      await Future.any(
+          [Future<void>.delayed(retryAfter * tries), cancel.whenCancel]);
+      if (cancel.isCancelled) return;
+    }
+  }
+
+  /// 「测试连接」：走和聊天一样的路，返回等了多久才有回应；不通就抛 [AiException]。
+  Future<Duration> ping(AppSettings settings) async {
+    final clock = Stopwatch()..start();
+    await _once(settings, const [{'role': 'user', 'content': '回答 ok'}],
+        null, 0, 16, CancelToken()).isEmpty;
+    return clock.elapsed;
+  }
+
+  Stream<String> _once(
+    AppSettings settings,
+    List<Map<String, dynamic>> messages,
+    String? model,
+    double temperature,
+    int maxTokens,
+    CancelToken cancel,
+  ) async* {
+    final name = model ?? settings.aiModel;
+    if (name.isEmpty) {
+      throw const AiException('模型还没填，去 设置 → AI 服务 填上');
+    }
     final Response<ResponseBody> resp;
     try {
-      resp = await _dio.post<ResponseBody>(
-        url,
+      resp = await _dio.postUri<ResponseBody>(
+        aiEndpoint(settings.aiBaseUrl, '/chat/completions'),
         options: Options(
           headers: {
             'Authorization': 'Bearer ${settings.aiApiKey ?? ''}',
-            'Content-Type': 'application/json',
             'Accept': 'text/event-stream',
           },
           responseType: ResponseType.stream,
-          sendTimeout: timeout,
-          receiveTimeout: timeout,
+          // 弱网上传一张照片要好一阵。
+          sendTimeout: const Duration(minutes: 2),
+          receiveTimeout: idle,
         ),
         data: {
-          'model': modelOverride ?? settings.aiModel,
+          'model': name,
           'messages': messages,
           'temperature': temperature,
           'max_tokens': maxTokens,
           'stream': true,
         },
-        cancelToken: cancelToken,
+        cancelToken: cancel,
       );
     } on DioException catch (e) {
-      if (CancelToken.isCancel(e)) return;
-      throw AiException.fromDio(e);
+      throw await explainAiError(e);
     }
-    final stream = resp.data!.stream;
-    final buffer = StringBuffer();
+
+    var finished = false;
+    final plain = StringBuffer(); // 不是事件的行；整篇都是的话，这不是流式接口
+    var events = false;
     try {
-    await for (final chunk in stream) {
-      buffer.write(utf8.decode(chunk, allowMalformed: true));
-      // Process whole SSE events ("data: {...}\n\n").
-      while (true) {
-        final s = buffer.toString();
-        final i = s.indexOf('\n\n');
-        if (i < 0) break;
-        final event = s.substring(0, i);
-        buffer
-          ..clear()
-          ..write(s.substring(i + 2));
-        for (final line in event.split('\n')) {
-          if (!line.startsWith('data:')) continue;
-          final payload = line.substring(5).trim();
-          if (payload.isEmpty) continue;
-          if (payload == '[DONE]') return;
-          try {
-            final j = jsonDecode(payload) as Map<String, dynamic>;
-            final delta = (j['choices'] as List?)?.firstOrNull
-                as Map<String, dynamic>?;
-            final content = (delta?['delta'] as Map?)?['content']
-                ?.toString();
-            if (content != null && content.isNotEmpty) yield content;
-          } catch (_) {
-            // Tolerate junk lines (some providers send keepalive comments
-            // like ": ping").
-          }
+      // 一个汉字、一行 JSON 都可能被网络切成两半，先拼成整行再解析。
+      final lines = resp.data!.stream
+          .cast<List<int>>()
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter());
+      await for (final line in lines) {
+        if (!line.startsWith('data:')) {
+          if (!events && plain.length < 100000) plain.writeln(line);
+          continue;
         }
+        events = true;
+        final payload = line.substring(5).trim();
+        if (payload == '[DONE]') return;
+        final Object? event;
+        try {
+          event = jsonDecode(payload);
+        } on FormatException {
+          continue;
+        }
+        if (event is! Map) continue;
+        if (event['error'] != null) throw _refused(400, await _bodyOf(event));
+        final choice = (event['choices'] as List?)?.firstOrNull;
+        if (choice is! Map) continue;
+        final delta = choice['delta'];
+        final text = delta is Map ? delta['content'] : null;
+        yield text is String ? text : '';
+        final reason = choice['finish_reason'];
+        if (reason == 'length') throw const AiException('太长了，没写完');
+        finished = finished || reason != null;
       }
-    }
-    } on DioException catch (e) {
-      if (CancelToken.isCancel(e)) return;
+    } on AiException {
       rethrow;
-    }
-  }
-
-  /// Continue an existing planner conversation with a follow-up question.
-  /// Caller passes the full message history so the model has context.
-  /// Throws [AiException] on failure.
-  Future<String> followUp({
-    required AppSettings settings,
-    required List<Map<String, String>> history,
-    required String question,
-  }) async {
-    final messages = [
-      ...history,
-      {'role': 'user', 'content': question},
-    ];
-    try {
-      return await chat(
-        settings: settings,
-        messages: messages,
-        temperature: 0.7,
-        maxTokens: 800,
-        timeout: const Duration(minutes: 30),
-      );
     } on DioException catch (e) {
-      throw AiException.fromDio(e);
+      if (finished) return;
+      throw await explainAiError(e);
+    } catch (_) {
+      // 收到一半时断线，dio 把底层的异常原样抛上来。
+      if (finished) return;
+      throw const AiException('网络断了，没收完', transient: true);
     }
-  }
-
-  /// Suggest a song mood/playlist based on travel context (place, time,
-  /// weather, recent music). Returns up to 10 search keywords to feed the
-  /// music API.
-  Future<List<String>> suggestSongKeywords({
-    required AppSettings settings,
-    required String placeDescription,
-    required String moodHint,
-    int count = 10,
-  }) async {
+    if (events) {
+      if (!finished) throw const AiException('网络断了，没收完', transient: true);
+      return;
+    }
+    // 有的自建服务不理会「流式」，一次给一整篇。
+    Object? whole;
     try {
-      final reply = await chat(
-        settings: settings,
-        messages: [
-          {
-            'role': 'system',
-            'content':
-                '你是旅行歌单 DJ，根据当前所在地与情绪给出 $count 个适合搜索的歌曲关键词。'
-                    '每行一个，可以是歌名、歌名+歌手、或情绪短语；不要序号、不要解释、不要空行。'
-                    '尽量风格多样不要重复。'
-          },
-          {
-            'role': 'user',
-            'content': '当前所在地描述：$placeDescription\n现在的情绪/路况：$moodHint'
-          },
-        ],
-        temperature: 0.95,
-        maxTokens: 400,
-        timeout: const Duration(seconds: 60),
-      );
-      return reply
-          .split('\n')
-          .map((l) => l.trim().replaceFirst(RegExp(r'^\d+[\.\)、]\s*'), ''))
-          .where((l) => l.isNotEmpty)
-          .take(count)
-          .toList();
-    } on DioException catch (e) {
-      throw AiException.fromDio(e);
+      whole = jsonDecode(plain.toString());
+    } on FormatException {
+      throw const AiException('地址不对：对方回的不是 AI 的内容，地址一般以 /v1 结尾');
     }
-  }
-}
-
-/// User-friendly wrapper around DioException. Carries the actual HTTP body
-/// from the AI provider when present (which usually contains the precise
-/// reason: "model not found", "rate limited", "context too long", etc.).
-class AiException implements Exception {
-  final String message;
-  AiException(this.message);
-
-  factory AiException.fromDio(DioException e) {
-    final code = e.response?.statusCode;
-    final body = e.response?.data;
-    String detail;
-    if (code != null) {
-      detail = 'HTTP $code';
-      if (body != null) {
-        final asString = body is String ? body : body.toString();
-        if (asString.isNotEmpty) {
-          detail += '：${asString.length > 300 ? "${asString.substring(0, 300)}…" : asString}';
-        }
-      }
+    if (whole case {'choices': [{'message': {'content': final String text}}, ...]}) {
+      yield text;
     } else {
-      switch (e.type) {
-        case DioExceptionType.connectionTimeout:
-        case DioExceptionType.sendTimeout:
-          detail = '连接超时——base URL 是否对、网络通不通？';
-          break;
-        case DioExceptionType.receiveTimeout:
-          detail = '响应超时——模型生成太慢或被限流，换更快的模型或重试';
-          break;
-        case DioExceptionType.connectionError:
-          detail = '连不上 ${e.requestOptions.uri.host}——网络/DNS/代理问题';
-          break;
-        default:
-          detail = e.message ?? e.type.toString();
-      }
+      throw _refused(400, await _bodyOf(whole));
     }
-    return AiException(detail);
   }
-
-  @override
-  String toString() => message;
 }

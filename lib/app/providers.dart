@@ -12,8 +12,10 @@ import '../core/prefs.dart';
 import '../models/models.dart' show GroupTransportX;
 import '../data/db/database.dart';
 import '../services/ai/ai_service.dart';
+import '../services/ai/chat_session.dart';
 import '../services/ai/companion_controller.dart';
 import '../services/ai/stt_service.dart';
+import '../services/ai/trip_plan.dart';
 import '../services/ai/tts_service.dart';
 import '../services/fog/fog_engine.dart';
 import '../services/group/group_service.dart';
@@ -141,24 +143,34 @@ final locationServiceProvider = Provider((ref) =>
 
 final aiServiceProvider = Provider((ref) => AiService());
 
-final sttServiceProvider = Provider((ref) => SttService());
-final ttsServiceProvider = Provider((ref) => TtsService());
-
-/// 地图页 AI 旅伴。挂全局：卡片最小化 / 切页面时通话与流式回复继续跑。
-final companionProvider =
-    ChangeNotifierProvider<CompanionController>((ref) {
-  final c = CompanionController(
-    ai: ref.read(aiServiceProvider),
-    stt: ref.read(sttServiceProvider),
-    tts: ref.read(ttsServiceProvider),
-    settingsOf: () => ref.read(settingsProvider),
-    geocodingOf: () => ref.read(geocodingServiceProvider),
-  );
-  // NOTE: no ref.onDispose(c.dispose) here — ChangeNotifierProvider already
-  // disposes its notifier on teardown; doing it again threw
-  // "used after being disposed" whenever the container shut down.
-  return c;
+final ttsServiceProvider = Provider((ref) {
+  final tts = TtsService();
+  ref.onDispose(tts.dispose);
+  return tts;
 });
+
+/// 地图页的 AI 旅伴。
+final companionProvider = ChangeNotifierProvider((ref) => CompanionController(
+      ai: ref.read(aiServiceProvider),
+      settingsOf: () => ref.read(settingsProvider),
+      history: ChatHistory.file('ai_companion_history.json'),
+      stt: SttService(),
+      tts: ref.read(ttsServiceProvider),
+      geocodingOf: () => ref.read(geocodingServiceProvider),
+    ));
+
+/// AI 行程规划。
+final tripBookProvider = ChangeNotifierProvider((ref) => TripBook(
+      ai: ref.read(aiServiceProvider),
+      settingsOf: () => ref.read(settingsProvider),
+      history: ref.read(plannerHistoryProvider),
+    ));
+
+final plannerHistoryProvider = Provider((ref) => ChatHistory.prefs(
+      'planner_history_v1',
+      onDelete: (ids) =>
+          ref.read(dbProvider).recordTombstones('planner_history', ids),
+    ));
 
 final musicServiceProvider = Provider((ref) {
   final svc = MusicService('https://music-api.gdstudio.xyz/api.php');
