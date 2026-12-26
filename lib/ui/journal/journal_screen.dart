@@ -116,7 +116,7 @@ class _JournalScreenState extends ConsumerState<JournalScreen> {
   Future<void> _importJournalsFromPhotos(AppDb db) async {
     final files = await ImagePicker().pickMultiImage();
     if (files.isEmpty || !mounted) return;
-    await ExifService.ensureLocationMetadataAccess();
+    await ExifService.ensureLocationAccess();
 
     // Lazily resolve a fallback location once for the whole batch — only
     // hit GPS if at least one photo lacks EXIF coordinates.
@@ -139,9 +139,9 @@ class _JournalScreenState extends ConsumerState<JournalScreen> {
 
     var interpolated = 0;
     for (final f in files) {
-      final meta = await ExifService.readMeta(f.path);
-      DateTime time = meta?.time ?? DateTime.now();
-      if (meta?.time == null) {
+      final meta = await ExifService.read(f.path);
+      DateTime time = meta.time ?? DateTime.now();
+      if (meta.time == null) {
         try {
           time = await File(f.path).lastModified();
         } catch (_) {}
@@ -149,12 +149,12 @@ class _JournalScreenState extends ConsumerState<JournalScreen> {
       // Copy out of image_picker's CACHE dir before storing the path — cache
       // files get purged by the OS and the photo would silently vanish.
       final stored = await JournalMediaStore.persist(f.path);
-      double? lat = meta?.lat;
-      double? lng = meta?.lng;
-      if ((lat == null || lng == null) && meta?.time != null) {
+      double? lat = meta.place?.lat;
+      double? lng = meta.place?.lng;
+      if ((lat == null || lng == null) && meta.time != null) {
         // No GPS but a capture time: place it on the trail we were walking
         // at that moment (±30 min), instead of wherever the phone is NOW.
-        final guess = await TrackInterpolator.positionAt(db, meta!.time!);
+        final guess = await TrackInterpolator.positionAt(db, meta.time!);
         if (guess != null) {
           lat = guess.lat;
           lng = guess.lng;
@@ -670,15 +670,14 @@ Future<bool> showJournalEditor(
                         final f =
                             await picker.pickImage(source: ImageSource.gallery);
                         if (f != null) {
-                          final meta = await ExifService.readMeta(f.path);
+                          final meta = await ExifService.read(f.path);
                           final stored =
                               await JournalMediaStore.persist(f.path);
                           // Photo with a time but no GPS → ask the trail
                           // where we were then (±30 min). Beats pinning it
                           // to wherever the phone happens to be right now.
                           InterpolatedPosition? guess;
-                          if (meta != null &&
-                              !meta.hasGps &&
+                          if (meta.place == null &&
                               meta.time != null &&
                               exifLat == null) {
                             guess = await TrackInterpolator.positionAt(
@@ -687,10 +686,10 @@ Future<bool> showJournalEditor(
                           if (!alive) return;
                           setState(() {
                             mediaPaths.add(stored);
-                            if (meta != null && exifLat == null) {
-                              if (meta.hasGps) {
-                                exifLat = meta.lat;
-                                exifLng = meta.lng;
+                            if (exifLat == null) {
+                              if (meta.place != null) {
+                                exifLat = meta.place!.lat;
+                                exifLng = meta.place!.lng;
                                 posNote = null;
                               } else if (guess != null) {
                                 exifLat = guess.lat;

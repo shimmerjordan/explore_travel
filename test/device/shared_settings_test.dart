@@ -46,7 +46,7 @@ void main() {
       'frpDashboardUser', 'frpDashboardPass', 'leaderboardRepoOwner',
       'leaderboardRepoName', 'leaderboardRepoBranch', 'leaderboardRepoPat',
     };
-    expect(seen.toSet().difference({'trailLevel'}),
+    expect(seen.toSet(),
         const AppSettings().toJson().keys.toSet().difference(leaving));
   });
 

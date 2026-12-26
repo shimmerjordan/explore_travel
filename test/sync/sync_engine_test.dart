@@ -313,7 +313,7 @@ void main() {
       ));
       const modules = {'layers', 'fog_tiles'};
       final fogA = FogEngine(dbA);
-      await fogA.revealPoint(
+      await fogA.revealDisc(
           lat: 30.0, lng: 104.0, radiusMeters: 30, layerId: lid);
       final before = await dbA.fogTilesForLayers([lid], FogEngine.tileZoom);
       expect(before.any((t) => t.bitmap.any((b) => b != 0)), isTrue);
@@ -436,8 +436,8 @@ void main() {
 
       // ~100 m apart → same 64×64-px FOW block (~610 m), different pixels.
       await FogEngine(dbA)
-          .revealPoint(lat: 30.0, lng: 104.0, radiusMeters: 10, layerId: lid);
-      await FogEngine(dbB).revealPoint(
+          .revealDisc(lat: 30.0, lng: 104.0, radiusMeters: 10, layerId: lid);
+      await FogEngine(dbB).revealDisc(
           lat: 30.0009, lng: 104.0, radiusMeters: 10, layerId: lidB);
 
       int pop(List<FogTile> rows) => rows.fold(
@@ -479,7 +479,7 @@ void main() {
         createdAt: DateTime(2026, 6, 1),
       ));
       await FogEngine(dbA)
-          .revealPoint(lat: 30.0, lng: 104.0, radiusMeters: 30, layerId: lid);
+          .revealDisc(lat: 30.0, lng: 104.0, radiusMeters: 30, layerId: lid);
       await cA.read(syncEngineProvider).syncUp(modules: modules);
       await cB
           .read(syncEngineProvider)
@@ -509,7 +509,7 @@ void main() {
       // on both devices.
       await Future<void>.delayed(const Duration(milliseconds: 1100));
       await FogEngine(dbA)
-          .revealPoint(lat: 30.0, lng: 104.0, radiusMeters: 10, layerId: lid);
+          .revealDisc(lat: 30.0, lng: 104.0, radiusMeters: 10, layerId: lid);
       await cA.read(syncEngineProvider).syncUp(modules: modules);
       await cB
           .read(syncEngineProvider)

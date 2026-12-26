@@ -2,18 +2,20 @@ import 'dart:io';
 import 'package:android_intent_plus/android_intent.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:permission_handler/permission_handler.dart';
+import '../../app/device_controller.dart';
 import '../common/status_palette.dart';
+import '../widgets/responsive_content.dart';
 
 /// First-run / "为什么后台不记录" troubleshooter.
 ///
-/// Background recording on Android relies on FOUR independent grants,
-/// any one of which can silently kill the trail:
+/// Background recording on Android relies on FOUR independent grants:
 ///
 ///   1. Fine + background location — the OS gate
-///   2. Notification permission (API 33+) — the foreground service
-///      needs to be visible or the OS treats it as a regular bg task
-///      after a few seconds
+///   2. Notification permission (API 33+) — recording runs without it,
+///      but then there is no ongoing notification to stop it from, and
+///      no way to tell the user that it was cut short
 ///   3. Battery optimisation exemption — the killer in practice; even
 ///      with all the above, "智能省电 / Adaptive Battery" will doze
 ///      the foreground service after the screen has been off for a
@@ -26,13 +28,16 @@ import '../common/status_palette.dart';
 /// This screen surfaces all four in one place with live status, fixes
 /// the easy ones inline, and deep-links to system settings for the
 /// rest.
-class PermissionsScreen extends StatefulWidget {
+///
+/// 车机只剩第 1 条和一句话：Android 9 没有单独的后台定位与通知授权，电池白名单和手机厂商
+/// 的自启动页也都不存在，管后台的是「座舱管家」。
+class PermissionsScreen extends ConsumerStatefulWidget {
   const PermissionsScreen({super.key});
   @override
-  State<PermissionsScreen> createState() => _PermissionsScreenState();
+  ConsumerState<PermissionsScreen> createState() => _PermissionsScreenState();
 }
 
-class _PermissionsScreenState extends State<PermissionsScreen>
+class _PermissionsScreenState extends ConsumerState<PermissionsScreen>
     with WidgetsBindingObserver {
   // Status snapshots — refreshed on screen open and whenever the user
   // returns to the app from a settings deep-link.
@@ -40,6 +45,9 @@ class _PermissionsScreenState extends State<PermissionsScreen>
   PermissionStatus? _bgLocation;
   PermissionStatus? _notif;
   bool? _batteryExempt;
+
+  /// 问过没给的。
+  final _refused = <Permission>{};
 
   @override
   void initState() {
@@ -61,9 +69,7 @@ class _PermissionsScreenState extends State<PermissionsScreen>
 
   Future<void> _refresh() async {
     final fg = await Permission.locationWhenInUse.status;
-    final bg = Platform.isAndroid
-        ? await Permission.locationAlways.status
-        : await Permission.locationAlways.status;
+    final bg = await Permission.locationAlways.status;
     final notif = await Permission.notification.status;
     final batt = Platform.isAndroid
         ? await FlutterForegroundTask.isIgnoringBatteryOptimizations
@@ -77,10 +83,23 @@ class _PermissionsScreenState extends State<PermissionsScreen>
     });
   }
 
-  Future<void> _askFg() async {
-    await Permission.locationWhenInUse.request();
+  /// 拒绝过两次以后系统不再弹窗，当场驳回，看上去就是点了没反应。只有插件自己问的它才认得出
+  /// 来，地图上问过的认不出，所以问过一次没给，往后就直接去设置页。
+  bool _onlyInSettings(Permission p, PermissionStatus? now) =>
+      now == PermissionStatus.permanentlyDenied || _refused.contains(p);
+
+  Future<bool> _ask(Permission p, PermissionStatus? now) async {
+    if (_onlyInSettings(p, now)) {
+      await openAppSettings();
+      return false;
+    }
+    final got = await p.request().isGranted;
+    if (!got) _refused.add(p);
     await _refresh();
+    return got;
   }
+
+  Future<bool> _askFg() => _ask(Permission.locationWhenInUse, _fgLocation);
 
   Future<void> _askBg() async {
     // On Android 11+, you must FIRST have foreground granted, and the
@@ -88,17 +107,11 @@ class _PermissionsScreenState extends State<PermissionsScreen>
     // showing an inline dialog. permission_handler abstracts that for
     // us — calling .request() either pops the dialog (older OS) or
     // opens the right settings page (newer OS).
-    if (_fgLocation != PermissionStatus.granted) {
-      await Permission.locationWhenInUse.request();
-    }
-    await Permission.locationAlways.request();
-    await _refresh();
+    if (_fgLocation != PermissionStatus.granted && !await _askFg()) return;
+    await _ask(Permission.locationAlways, _bgLocation);
   }
 
-  Future<void> _askNotif() async {
-    await Permission.notification.request();
-    await _refresh();
-  }
+  Future<void> _askNotif() => _ask(Permission.notification, _notif);
 
   Future<void> _askBattery() async {
     // foreground_task wraps the
@@ -160,12 +173,14 @@ class _PermissionsScreenState extends State<PermissionsScreen>
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final car = ref.watch(deviceProvider).isCar;
     final allGood = _fgLocation == PermissionStatus.granted &&
-        _bgLocation == PermissionStatus.granted &&
-        (_notif == PermissionStatus.granted ||
-            _notif == PermissionStatus.permanentlyDenied ||
-            !Platform.isAndroid) &&
-        (_batteryExempt == true);
+        (car ||
+            _bgLocation == PermissionStatus.granted &&
+                (_notif == PermissionStatus.granted ||
+                    _notif == PermissionStatus.permanentlyDenied ||
+                    !Platform.isAndroid) &&
+                _batteryExempt == true);
 
     return Scaffold(
       appBar: AppBar(
@@ -178,7 +193,7 @@ class _PermissionsScreenState extends State<PermissionsScreen>
           ),
         ],
       ),
-      body: ListView(
+      body: ResponsiveContent(child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
           // ── Status banner ──
@@ -198,7 +213,7 @@ class _PermissionsScreenState extends State<PermissionsScreen>
                 Expanded(
                   child: Text(
                     allGood
-                        ? '全部权限已就绪，后台记录应该稳定工作'
+                        ? (car ? '定位权限已就绪' : '全部权限已就绪，后台记录应该稳定工作')
                         : '后台记录可能不稳定，按下面的清单逐项授权',
                     style: TextStyle(
                       color: allGood
@@ -215,89 +230,107 @@ class _PermissionsScreenState extends State<PermissionsScreen>
 
           _PermissionRow(
             icon: Icons.my_location_rounded,
-            title: '前台定位 · 使用应用时',
+            title: car ? '定位' : '前台定位 · 使用应用时',
             description: '基础权限，没有它整个 GPS 都不能用。',
             status: _statusLabel(_fgLocation),
             isGood: _fgLocation == PermissionStatus.granted,
-            actionLabel: _fgLocation == PermissionStatus.granted ? '已授予' : '授权',
+            actionLabel: _askLabel(Permission.locationWhenInUse, _fgLocation),
             onAction: _fgLocation == PermissionStatus.granted ? null : _askFg,
           ),
-          _PermissionRow(
-            icon: Icons.location_on_outlined,
-            title: '后台定位 · 始终允许',
-            description:
-                '屏幕熄屏 / 应用切到后台后还能继续记录的核心权限。Android 11+ 会跳到系统设置页，请手动选「始终允许」。',
-            status: _statusLabel(_bgLocation),
-            isGood: _bgLocation == PermissionStatus.granted,
-            actionLabel: _bgLocation == PermissionStatus.granted ? '已授予' : '前往设置',
-            onAction: _bgLocation == PermissionStatus.granted ? null : _askBg,
-          ),
-          _PermissionRow(
-            icon: Icons.notifications_outlined,
-            title: '通知权限',
-            description:
-                '前台服务必须显示一条常驻通知，否则系统几秒钟后就会回收。Android 13+ 才会主动询问。',
-            status: _statusLabel(_notif),
-            isGood: _notif == PermissionStatus.granted,
-            actionLabel: _notif == PermissionStatus.granted ? '已授予' : '授权',
-            onAction: _notif == PermissionStatus.granted ? null : _askNotif,
-          ),
-          _PermissionRow(
-            icon: Icons.battery_charging_full_rounded,
-            title: '电池优化白名单',
-            description:
-                '把本应用加入电池优化白名单 / 「无限制」/ 「不优化」。这是后台记录死掉最常见的原因。',
-            status: _batteryExempt == null
-                ? '检查中…'
-                : (_batteryExempt! ? '已豁免' : '受限'),
-            isGood: _batteryExempt == true,
-            actionLabel: _batteryExempt == true ? '已豁免' : '请求豁免',
-            onAction: _batteryExempt == true ? null : _askBattery,
-          ),
-          _PermissionRow(
-            icon: Icons.power_settings_new_rounded,
-            title: '允许自启动 / 后台运行',
-            description:
-                '小米 / vivo / OPPO / 华为 / 荣耀 的「自启动 / 关联启动 / 后台运行」开关。系统 API 查不到状态，需要你手动确认。',
-            status: '请前往设置确认',
-            // We can't check this state programmatically — mark
-            // neutral so the user doesn't read "受限" as a real error.
-            isGood: null,
-            actionLabel: '打开设置',
-            onAction: _openAutostart,
-          ),
+          if (car)
+            // 系统没有接口能查它，也没有固定的页面可跳，只能说清楚去哪儿开。
+            const ListTile(
+              leading: Icon(Icons.directions_car_filled_outlined),
+              title: Text('在「座舱管家」里允许后台运行'),
+              subtitle: Text(
+                  '打开车机自带的「座舱管家」，把 Explore Journal 加进允许后台运行的名单。'
+                  '不加的话，熄火再上车时可能要手动打开一次才会接着记。'),
+            )
+          else ...[
+            _PermissionRow(
+              icon: Icons.location_on_outlined,
+              title: '后台定位 · 始终允许',
+              description:
+                  '屏幕熄屏 / 应用切到后台后还能继续记录的核心权限。Android 11+ 会跳到系统设置页，请手动选「始终允许」。',
+              status: _statusLabel(_bgLocation),
+              isGood: _bgLocation == PermissionStatus.granted,
+              actionLabel: _bgLocation == PermissionStatus.granted ? '已授予' : '前往设置',
+              onAction: _bgLocation == PermissionStatus.granted ? null : _askBg,
+            ),
+            _PermissionRow(
+              icon: Icons.notifications_outlined,
+              title: '通知权限',
+              description:
+                  '记录时通知栏里会有一条「正在记录」，可以直接停下来；中途断了也靠它提醒。不给也能记，只是看不到。',
+              status: _statusLabel(_notif),
+              isGood: _notif == PermissionStatus.granted,
+              actionLabel: _askLabel(Permission.notification, _notif),
+              onAction: _notif == PermissionStatus.granted ? null : _askNotif,
+            ),
+            _PermissionRow(
+              icon: Icons.battery_charging_full_rounded,
+              title: '电池优化白名单',
+              description:
+                  '把本应用加入电池优化白名单 / 「无限制」/ 「不优化」。这是后台记录死掉最常见的原因。',
+              status: _batteryExempt == null
+                  ? '检查中…'
+                  : (_batteryExempt! ? '已豁免' : '受限'),
+              isGood: _batteryExempt == true,
+              actionLabel: _batteryExempt == true ? '已豁免' : '请求豁免',
+              onAction: _batteryExempt == true ? null : _askBattery,
+            ),
+            _PermissionRow(
+              icon: Icons.power_settings_new_rounded,
+              title: '允许自启动 / 后台运行',
+              description:
+                  '小米 / vivo / OPPO / 华为 / 荣耀 的「自启动 / 关联启动 / 后台运行」开关。系统 API 查不到状态，需要你手动确认。',
+              status: '请前往设置确认',
+              // We can't check this state programmatically — mark
+              // neutral so the user doesn't read "受限" as a real error.
+              isGood: null,
+              actionLabel: '打开设置',
+              onAction: _openAutostart,
+            ),
 
-          const SizedBox(height: 24),
+            const SizedBox(height: 24),
 
-          // ── Vendor-specific tips ──
-          Card(
-            color: cs.surfaceContainerHigh,
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('厂商小贴士',
-                      style: Theme.of(context).textTheme.titleSmall),
-                  const SizedBox(height: 8),
-                  const Text(
-                    '• vivo / iQOO：设置 → 电池 → 后台高耗电 → 允许 · 「Explore Journal」\n'
-                    '• 小米 / Redmi：设置 → 应用 → Explore Journal → 省电策略 → 无限制\n'
-                    '• OPPO / 一加：设置 → 电池 → 高耗电应用 → 允许\n'
-                    '• 华为 / 荣耀：设置 → 应用 → Explore Journal → 电池 → 允许后台活动\n'
-                    '• 三星：设置 → 电池 → 允许后台活动\n'
-                    '\n'
-                    '另外把这个应用「锁定到最近任务列表」也能显著提高存活率（任务管理器里下拉小锁图标）。',
-                    style: TextStyle(fontSize: 12, height: 1.6),
-                  ),
-                ],
+            // ── Vendor-specific tips ──
+            Card(
+              color: cs.surfaceContainerHigh,
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('厂商小贴士',
+                        style: Theme.of(context).textTheme.titleSmall),
+                    const SizedBox(height: 8),
+                    const Text(
+                      '• vivo / iQOO：设置 → 电池 → 后台高耗电 → 允许 · 「Explore Journal」\n'
+                      '• 小米 / Redmi：设置 → 应用 → Explore Journal → 省电策略 → 无限制\n'
+                      '• OPPO / 一加：设置 → 电池 → 高耗电应用 → 允许\n'
+                      '• 华为 / 荣耀：设置 → 应用 → Explore Journal → 电池 → 允许后台活动\n'
+                      '• 三星：设置 → 电池 → 允许后台活动\n'
+                      '\n'
+                      '另外把这个应用「锁定到最近任务列表」也能显著提高存活率（任务管理器里下拉小锁图标）。',
+                      style: TextStyle(fontSize: 12, height: 1.6),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
+          ],
         ],
-      ),
+      )),
     );
   }
+
+  String _askLabel(Permission p, PermissionStatus? now) =>
+      now == PermissionStatus.granted
+          ? '已授予'
+          : _onlyInSettings(p, now)
+              ? '去设置'
+              : '授权';
 
   String _statusLabel(PermissionStatus? s) {
     if (s == null) return '检查中…';
@@ -311,7 +344,7 @@ class _PermissionsScreenState extends State<PermissionsScreen>
       case PermissionStatus.limited:
         return '部分授予';
       case PermissionStatus.permanentlyDenied:
-        return '已拒绝（去设置开）';
+        return '已拒绝';
       case PermissionStatus.provisional:
         return '临时';
     }
@@ -342,7 +375,7 @@ class _PermissionRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    // stateColor 同时当 11.5sp 的**正文色**用（下面那行状态文字），所以必须过
+    // stateColor 同时当 12sp 的**正文色**用（下面那行状态文字），所以必须过
     // 4.5:1 —— Colors.green 压在 surfaceContainerHigh 上亮色只有 2.3:1。
     final stateColor = isGood == true
         ? Theme.of(context).status.success
@@ -395,7 +428,7 @@ class _PermissionRow extends StatelessWidget {
                         const SizedBox(width: 4),
                         Text(status,
                             style: TextStyle(
-                                fontSize: 11.5,
+                                fontSize: 12,
                                 color: stateColor,
                                 fontWeight: FontWeight.w500)),
                       ],

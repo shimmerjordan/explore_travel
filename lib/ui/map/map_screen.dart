@@ -26,7 +26,7 @@ import 'native_file_image_io.dart';
 import '../../services/heat/heat3d_camera.dart';
 import '../../services/heat/heat_source.dart';
 import '../../services/heat/heat_tile_provider.dart';
-import '../../services/map/fog_tile_provider.dart';
+import '../../services/map/fog_tile_layer.dart';
 import '../../services/map/tile_providers.dart';
 import '../common/failure.dart';
 import '../common/format.dart' show fmtRelativeTime;
@@ -1360,7 +1360,10 @@ class _MapScreenState extends ConsumerState<MapScreen>
                 orElse: () => const <db_t.TrackLayer>[],
               ),
               onSelectActive: (id) =>
-                  ref.read(activeLayerIdProvider.notifier).state = id,
+                  ref.read(activeLayerProvider.notifier).select(ref
+                      .read(layersProvider)
+                      .requireValue
+                      .firstWhere((l) => l.id == id)),
               onToggleVisible: (l) async {
                 // copyWith preserves the per-layer style columns; building
                 // a fresh TrackLayer would null them out.
@@ -2239,7 +2242,7 @@ class _MapScreenState extends ConsumerState<MapScreen>
         layerId: layerId,
         width: radius * 2,
       );
-      await fog.revealPoint(
+      await fog.revealDisc(
         lat: wgs.latitude,
         lng: wgs.longitude,
         radiusMeters: radius,
@@ -2250,7 +2253,8 @@ class _MapScreenState extends ConsumerState<MapScreen>
       // Delete the actual track points under the brush — that's what the
       // render reads now — then clear the fog bitmap for stats. Without
       // the point delete the trail would just redraw on the next refresh.
-      await db.erasePointsAround(wgs.latitude, wgs.longitude, radius);
+      await db.erasePointsAround(wgs.latitude, wgs.longitude, radius,
+          layerId: layerId);
       await fog.erase(
         lat: wgs.latitude,
         lng: wgs.longitude,

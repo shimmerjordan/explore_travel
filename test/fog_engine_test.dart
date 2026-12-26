@@ -4,7 +4,9 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:explore_journal/data/db/database.dart';
+import 'package:explore_journal/services/fog/fog_cells.dart';
 import 'package:explore_journal/services/fog/fog_engine.dart';
+
 
 int _popcount(Uint8List b) {
   int n = 0;
@@ -142,26 +144,6 @@ void main() {
     });
   });
 
-  group('FogEngine.bboxAreaKm2', () {
-    test('a 1°×1° box near the equator is ~12,400 km²', () {
-      final area = FogEngine.bboxAreaKm2(0, 0, 1, 1);
-      expect(area, greaterThan(12000));
-      expect(area, lessThan(12500));
-    });
-
-    test('the same box shrinks toward the poles (Mercator narrowing)', () {
-      final equator = FogEngine.bboxAreaKm2(0, 0, 1, 1);
-      final high = FogEngine.bboxAreaKm2(60, 0, 61, 1);
-      expect(high, lessThan(equator));
-      expect(high, greaterThan(0));
-    });
-
-    test('argument order does not matter (uses absolute spans)', () {
-      expect(FogEngine.bboxAreaKm2(1, 1, 0, 0),
-          closeTo(FogEngine.bboxAreaKm2(0, 0, 1, 1), 1e-6));
-    });
-  });
-
   // ──────────────── DB-backed reveal / import behaviour ────────────────
   group('FogEngine reveal/erase/import (in-memory DB)', () {
     late AppDb db;
@@ -194,52 +176,35 @@ void main() {
       );
     }
 
-    test('revealSinglePixel lights exactly one cell, erase clears it',
+    /// 若干图层在同一个块上的并集位图；没有任何行时为 null。
+    Future<Uint8List?> union(int dbX, int dbY, List<int> layers) async {
+      final cells = FogCells();
+      for (final t in await db.fogTilesInRange(
+          layers, FogEngine.tileZoom, dbX, dbX, dbY, dbY)) {
+        cells.addBlock(t.tileX, t.tileY, t.bitmap);
+      }
+      return cells.blocks[FogCells.keyOf(dbX, dbY)];
+    }
+
+    test('revealPath lights exactly one cell for a lone fix, erase clears it',
         () async {
       const lat = 39.9075, lng = 116.39124;
       final lid = await newLayer('A');
       final loc = locate(lat, lng);
 
-      await fog.revealSinglePixel(lat: lat, lng: lng, layerId: lid);
-      final after = await fog.mergedBlockBitmap(loc.dbX, loc.dbY, [lid]);
+      await fog.revealPath([(lat, lng)], layerId: lid);
+      final after = await union(loc.dbX, loc.dbY, [lid]);
       expect(after, isNotNull);
       expect(FogEngine.isSet(after!, loc.px, loc.py), isTrue);
       expect(_popcount(after), 1, reason: 'recording must reveal ONE pixel');
 
-      await fog.eraseSinglePixel(lat: lat, lng: lng, layerId: lid);
-      final cleared = await fog.mergedBlockBitmap(loc.dbX, loc.dbY, [lid]);
+      await fog.erase(
+          lat: lat, lng: lng, radiusMeters: 5, layerId: lid);
+      final cleared = await union(loc.dbX, loc.dbY, [lid]);
       expect(cleared == null || _popcount(cleared) == 0, isTrue);
     });
 
-    test('revealed area inside a bbox is one positive sub-pixel², zero after erase',
-        () async {
-      const lat = 39.9075, lng = 116.39124;
-      final lid = await newLayer('A');
-      await fog.revealSinglePixel(lat: lat, lng: lng, layerId: lid);
-
-      final km2 = await fog.revealedAreaInBboxKm2(
-        [lid],
-        minLat: lat - 0.01,
-        minLng: lng - 0.01,
-        maxLat: lat + 0.01,
-        maxLng: lng + 0.01,
-      );
-      // One ~7–10 m pixel ⇒ well under 0.001 km² but strictly positive.
-      expect(km2, greaterThan(0));
-      expect(km2, lessThan(0.001));
-
-      await fog.eraseSinglePixel(lat: lat, lng: lng, layerId: lid);
-      final after = await fog.revealedAreaInBboxKm2(
-        [lid],
-        minLat: lat - 0.01,
-        minLng: lng - 0.01,
-        maxLat: lat + 0.01,
-        maxLng: lng + 0.01,
-      );
-      expect(after, 0);
-    });
-
-    test('importBlocks writes touched tiles and OR-merges bitmaps', () async {
+    test('importBlocks writes the incoming cells', () async {
       final lid = await newLayer('A');
       final bmp = Uint8List(FogEngine.bitmapBytes);
       FogEngine.setBit(bmp, 5, 6);
@@ -251,13 +216,13 @@ void main() {
 
       final dbX = 10 * FogEngine.tileWidth + 3;
       final dbY = 20 * FogEngine.tileWidth + 4;
-      final merged = await fog.mergedBlockBitmap(dbX, dbY, [lid]);
+      final merged = await union(dbX, dbY, [lid]);
       expect(merged, isNotNull);
       expect(FogEngine.isSet(merged!, 5, 6), isTrue);
       expect(_popcount(merged), 1);
     });
 
-    test('mergedBlockBitmap unions across multiple layers', () async {
+    test('layers stay separate; their union holds both', () async {
       final l1 = await newLayer('A');
       final l2 = await newLayer('B');
 
@@ -276,14 +241,14 @@ void main() {
       final dbX = 7 * FogEngine.tileWidth + 1;
       final dbY = 8 * FogEngine.tileWidth + 2;
 
-      final only1 = await fog.mergedBlockBitmap(dbX, dbY, [l1]);
+      final only1 = await union(dbX, dbY, [l1]);
       expect(FogEngine.isSet(only1!, 1, 1), isTrue);
       expect(FogEngine.isSet(only1, 2, 2), isFalse);
 
-      final union = await fog.mergedBlockBitmap(dbX, dbY, [l1, l2]);
-      expect(FogEngine.isSet(union!, 1, 1), isTrue);
-      expect(FogEngine.isSet(union, 2, 2), isTrue);
-      expect(_popcount(union), 2);
+      final both = await union(dbX, dbY, [l1, l2]);
+      expect(FogEngine.isSet(both!, 1, 1), isTrue);
+      expect(FogEngine.isSet(both, 2, 2), isTrue);
+      expect(_popcount(both), 2);
     });
 
     test('importBlocks is empty-safe', () async {

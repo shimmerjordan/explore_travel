@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show compute;
 import '../../core/geo_math.dart' as geo;
 import '../../data/db/database.dart';
+import '../location/track_link.dart';
+import 'fog_cells.dart';
 
 /// Fog of war engine — **Fog of World compatible**.
 ///
@@ -72,6 +74,17 @@ class FogEngine {
   /// Global pixel Y → latitude.
   static double globalYToLat(int gy) => geo.worldYToLat(gy / full);
 
+  /// 地图去哪儿能看到刚导入的 [cells]：足迹最密的那一片。
+  static ({double lat, double lng, double zoom})? focusOn(FogCells cells) =>
+      switch (cells.densest) {
+        (final x, final y) => (
+            lat: globalYToLat(y),
+            lng: globalXToLng(x),
+            zoom: 11
+          ),
+        null => null,
+      };
+
   /// Decompose a global pixel coordinate into (tile, block, pixel).
   static ({int tile, int block, int pixel}) decompose(int global) {
     final tile = global >> 13;   // / (128*64)
@@ -107,247 +120,144 @@ class FogEngine {
     bitmap[byteIdx] &= ~(1 << bit);
   }
 
-  // ─── DB key mapping ───
-  // We store each FOW block as one DB row:
-  //   tileX  = tileX * tileWidth + blockX   (unique block x in global grid)
-  //   tileY  = tileY * tileWidth + blockY
-  //   zoom   = tileZoom (sentinel=100)
+  // ─── 写入：录制 / 导入 / 手动编辑 ───
+  //
+  // 数据与世界迷雾同一语义：走过的路是**一格宽的线**，看上去有多粗只由渲染决定。
+  // 以前录制和导入都按 50 m 画笔把线膨胀成走廊再落库，于是导给世界迷雾的是一条条
+  // 粗带子，导出再导入还会越滚越粗。
 
-  static int _dbX(int tileX, int blockX) => tileX * tileWidth + blockX;
-  static int _dbY(int tileY, int blockY) => tileY * tileWidth + blockY;
-
-  // ─── Public API ───
-
-  /// Reveals exactly one FOW pixel at the given GPS position (WGS-84).
-  /// This is the correct behavior for automatic recording — each GPS sample
-  /// lights up a single ~9 m pixel, matching Fog of World behavior.
-  Future<void> revealSinglePixel({
-    required double lat,
-    required double lng,
-    required int layerId,
-  }) async {
-    _bumpRev();
-    final gx = lngToGlobalX(lng);
-    final gy = latToGlobalY(lat);
-    final dx = decompose(gx);
-    final dy = decompose(gy);
-    final dbX = _dbX(dx.tile, dx.block);
-    final dbY = _dbY(dy.tile, dy.block);
-
-    final existing = await db.getFogTile(dbX, dbY, tileZoom, layerId);
-    final bytes = existing == null
-        ? Uint8List(bitmapBytes)
-        : Uint8List.fromList(existing.bitmap);
-
-    if (isSet(bytes, dx.pixel, dy.pixel)) return; // already set
-
-    setBit(bytes, dx.pixel, dy.pixel);
-    final row = FogTile(
-      tileX: dbX,
-      tileY: dbY,
-      zoom: tileZoom,
-      layerId: layerId,
-      bitmap: bytes,
-      updatedAt: DateTime.now(),
-    );
-    await db.upsertFogTile(row.toCompanion(false));
-    _emitChanged([row]);
+  /// 录制时点亮一截：前后两个点连成的一格宽的直线，或者连不上的那一格。要不要连由调用方按
+  /// `TrackLink` 判断。
+  Future<void> revealPath(Iterable<(double lat, double lng)> path,
+      {required int layerId}) {
+    final cells = FogCells();
+    tracePath(cells, path);
+    return _reveal(cells, layerId);
   }
 
-  /// Erases exactly one FOW pixel at the given GPS position (WGS-84).
-  Future<void> eraseSinglePixel({
-    required double lat,
-    required double lng,
-    required int layerId,
-  }) async {
-    _bumpRev();
-    final gx = lngToGlobalX(lng);
-    final gy = latToGlobalY(lat);
-    final dx = decompose(gx);
-    final dy = decompose(gy);
-    final dbX = _dbX(dx.tile, dx.block);
-    final dbY = _dbY(dy.tile, dy.block);
-
-    // Record the sweep BEFORE the bail-outs: the erase must reach other
-    // devices even when this one has nothing lit here (their copy might).
-    final eraseMask = Uint8List(512);
-    setBit(eraseMask, dx.pixel, dy.pixel);
-    await db.recordFogErase(dbX, dbY, tileZoom, layerId, eraseMask);
-
-    final existing = await db.getFogTile(dbX, dbY, tileZoom, layerId);
-    if (existing == null) return;
-    final bytes = Uint8List.fromList(existing.bitmap);
-
-    if (!isSet(bytes, dx.pixel, dy.pixel)) return; // already clear
-
-    clearBit(bytes, dx.pixel, dy.pixel);
-    final row = FogTile(
-      tileX: dbX,
-      tileY: dbY,
-      zoom: tileZoom,
-      layerId: layerId,
-      bitmap: bytes,
-      updatedAt: DateTime.now(),
-    );
-    await db.upsertFogTile(row.toCompanion(false));
-    _emitChanged([row]);
-  }
-
-  /// Reveals fog in a circular area around a GPS position (WGS-84).
-  /// Used for manual pen/brush editing, NOT for automatic recording.
-  /// Reveal every FOW pixel along the straight line from (lat0,lng0) to
-  /// (lat1,lng1). Used by recording to connect successive GPS samples
-  /// when they're close enough that the user clearly walked from A to B
-  /// in one go — otherwise you get a dotted constellation instead of a
-  /// continuous trail.
-  ///
-  /// Sweep a disk of [radiusMeters] along the straight segment from
-  /// (lat0,lng0) to (lat1,lng1). This is the **ambient fog clear**, NOT
-  /// the visible trail — the visible trail is drawn as a real vector
-  /// polyline on top of the map. The disk-sweep just creates a wide,
-  /// soft corridor in the fog so the polyline rides inside cleared
-  /// territory instead of fighting raster aliasing along its edge.
-  ///
-  /// Caller must gate this on a freshness / max-gap check — see
-  /// [RecordingController]. We don't second-guess that here.
-  Future<void> revealLine({
-    required double lat0,
-    required double lng0,
-    required double lat1,
-    required double lng1,
-    required int layerId,
-    required double radiusMeters,
-  }) async {
-    _bumpRev();
-    final x0 = lngToGlobalX(lng0);
-    final y0 = latToGlobalY(lat0);
-    final x1 = lngToGlobalX(lng1);
-    final y1 = latToGlobalY(lat1);
-    final metersPerPixel = _metersPerPixelAt((lat0 + lat1) / 2);
-    final rPx = (radiusMeters / metersPerPixel).ceil().clamp(1, 1 << 20);
-    final segPx =
-        math.sqrt(math.pow(x1 - x0, 2) + math.pow(y1 - y0, 2)).toDouble();
-    // Step **per pixel** along the segment (not per half-radius). Each
-    // disk is small (rPx is often 3–10 px); half-radius stepping left
-    // visible scallops on diagonals where each disk's perimeter
-    // protrudes between centres. Per-pixel stepping means the corridor
-    // edge is a true Minkowski sum of disk + line, i.e. as smooth as
-    // raster gets at this resolution. Hard cap so a runaway long line
-    // (e.g. import bug producing a giant gap) can't queue 100k writes.
-    final steps = segPx.ceil().clamp(1, 8192);
-
-    final touched = _BlockEdits();
-    void addPixel(int gx, int gy) {
-      if (gx < 0 || gy < 0 || gx >= full || gy >= full) return;
-      touched.addPixel(gx, gy);
-    }
-
-    final rSq = rPx * rPx;
-    for (int s = 0; s <= steps; s++) {
-      final t = s / steps;
-      final cx = (x0 + (x1 - x0) * t).round();
-      final cy = (y0 + (y1 - y0) * t).round();
-      final xMin = (cx - rPx).clamp(0, full - 1).toInt();
-      final xMax = (cx + rPx).clamp(0, full - 1).toInt();
-      final yMin = (cy - rPx).clamp(0, full - 1).toInt();
-      final yMax = (cy + rPx).clamp(0, full - 1).toInt();
-      for (int gy = yMin; gy <= yMax; gy++) {
-        final dyP = gy - cy;
-        for (int gx = xMin; gx <= xMax; gx++) {
-          final dxP = gx - cx;
-          if (dxP * dxP + dyP * dyP <= rSq) addPixel(gx, gy);
-        }
+  /// 把一段连续的路画进 [cells]：相邻点连成一格宽的直线，隔得太远的断开。录制、导入、用
+  /// 历史轨迹重建迷雾都走这里，画出来逐格相同。
+  static void tracePath(FogCells cells, Iterable<(double lat, double lng)> path) {
+    (double, double)? prev;
+    var px = 0, py = 0;
+    for (final p in path) {
+      final x = lngToGlobalX(p.$2), y = latToGlobalY(p.$1);
+      if (prev != null &&
+          geo.haversineMeters(prev.$1, prev.$2, p.$1, p.$2) <=
+              TrackLink.maxGapMeters) {
+        cells.addLine(px, py, x, y);
+      } else {
+        cells.add(x, y);
       }
+      prev = p;
+      px = x;
+      py = y;
     }
-    await _flushReveal(touched, layerId);
   }
 
-  Future<void> revealPoint({
+  /// 手动补画：点亮一个实心圆。
+  Future<void> revealDisc({
     required double lat,
     required double lng,
     required double radiusMeters,
     required int layerId,
-  }) async {
-    _bumpRev();
-    final cx = lngToGlobalX(lng);
-    final cy = latToGlobalY(lat);
+  }) =>
+      _reveal(_disc(lat, lng, radiusMeters), layerId);
 
-    final metersPerPixel = _metersPerPixelAt(lat);
-    final rPx = (radiusMeters / metersPerPixel).ceil();
+  static FogCells _disc(double lat, double lng, double radiusMeters) =>
+      FogCells()
+        ..addDisc(lngToGlobalX(lng), latToGlobalY(lat),
+            (radiusMeters / metersPerPixelAt(lat)).ceil());
 
-    final xMin = (cx - rPx).clamp(0, full - 1);
-    final xMax = (cx + rPx).clamp(0, full - 1);
-    final yMin = (cy - rPx).clamp(0, full - 1);
-    final yMax = (cy + rPx).clamp(0, full - 1);
-
-    final rSq = rPx * rPx;
-
-    final touched = _BlockEdits();
-    for (int gy = yMin; gy <= yMax; gy++) {
-      final dy = gy - cy;
-      for (int gx = xMin; gx <= xMax; gx++) {
-        final dx = gx - cx;
-        if (dx * dx + dy * dy > rSq) continue;
-        touched.addPixel(gx, gy);
-      }
-    }
-    await _flushReveal(touched, layerId);
+  Future<void> _reveal(FogCells cells, int layerId) async {
+    _emitChanged(await mergeCells(cells, layerId));
   }
 
-  /// 把一次 reveal 触及的所有块一次性落盘：一条范围查询取出现有位图、内存里
-  /// OR 进新像素、**一个事务**批量 upsert。以前是逐块 `getFogTile` +
-  /// `upsertFogTile`，每块一次隐式事务 / fsync —— 高性能录制模式 1 s 一个点、
-  /// 每点触及 2–5 块，就是每秒 2–5 次 fsync，整段旅程持续不断。
+  /// 把 [cells] 并进图层，返回真正变了的行。
   ///
-  /// 位图没有变化的块（沿着走过的路再走一遍）直接跳过：不写库、不刷
-  /// `updatedAt`（否则同步 LWW 会把毫无变化的行当成"更新"到处传）、不发
-  /// delta（否则迷雾图层为此重烘一遍瓦片）。
-  Future<void> _flushReveal(_BlockEdits touched, int layerId) async {
-    if (touched.isEmpty) return;
-    final existing = await _existingBlocks(touched, layerId);
+  /// 位图没有新增格子的块直接跳过：不写库、不刷 `updatedAt`。重复走同一条路、
+  /// 重复导入同一份世界迷雾数据都不会让整片迷雾看起来「刚更新过」——否则云同步会
+  /// 把几万个毫无变化的块重新传一遍，擦除掩码也会因为时间戳变新而失效。
+  ///
+  /// 按世界迷雾瓦片分批读，一条范围查询最多盖 128×128 个块。
+  Future<List<FogTile>> mergeCells(FogCells cells, int layerId) async {
+    if (cells.isEmpty) return const [];
+    _bumpRev();
     final now = DateTime.now();
     final changed = <FogTile>[];
-    for (final edit in touched.values) {
-      final prev = existing[edit.key];
-      final bytes = prev == null
-          ? Uint8List(bitmapBytes)
-          : Uint8List.fromList(prev.bitmap);
-      var dirty = prev == null;
-      for (final (px, py) in edit.sets) {
-        if (!dirty && !isSet(bytes, px, py)) dirty = true;
-        setBit(bytes, px, py);
+    // 读出旧位图再写回并集，必须和别的写入互斥：录制与导入同时改一个块时，不包事务
+    // 就会有一方的格子被另一方的旧副本盖掉。
+    await db.transaction(() async {
+      for (final keys in cells.keysByTile().values) {
+        final existing = await _existingBlocks(keys, layerId);
+        final batch = <FogTile>[];
+        for (final key in keys) {
+          final add = cells.blocks[key]!;
+          final prev = existing[key]?.bitmap;
+          final bytes = Uint8List(bitmapBytes);
+          var fresh = 0;
+          for (var i = 0; i < bitmapBytes; i++) {
+            final old = prev == null || i >= prev.length ? 0 : prev[i];
+            bytes[i] = old | add[i];
+            fresh |= add[i] & ~old;
+          }
+          if (fresh != 0) batch.add(_row(key, layerId, bytes, now));
+        }
+        if (batch.isEmpty) continue;
+        await db.batchUpsertFogTiles(
+            batch.map((r) => r.toCompanion(false)).toList(growable: false));
+        changed.addAll(batch);
       }
-      if (!dirty) continue;
-      changed.add(FogTile(
-        tileX: edit.dbX,
-        tileY: edit.dbY,
-        zoom: tileZoom,
-        layerId: layerId,
-        bitmap: bytes,
-        updatedAt: now,
-      ));
-    }
-    if (changed.isEmpty) return;
-    await db.batchUpsertFogTiles(
-        changed.map((r) => r.toCompanion(false)).toList(growable: false));
-    _emitChanged(changed);
+    });
+    return changed;
   }
 
-  /// Current rows for every block in [touched], keyed like [_BlockEdit.key].
-  /// One bbox query on the (layer, zoom, x, y) index instead of N point reads;
-  /// blocks touched by a single reveal are spatially adjacent so the bbox is
-  /// tight and the extra rows it might include are few.
-  Future<Map<int, FogTile>> _existingBlocks(
-      _BlockEdits touched, int layerId) async {
-    final rows = await db.fogTilesInRange(
-      [layerId],
-      tileZoom,
-      touched.minX,
-      touched.maxX,
-      touched.minY,
-      touched.maxY,
-    );
-    return {for (final r in rows) _BlockEdit.keyOf(r.tileX, r.tileY): r};
+  /// 旧的云同步、备份和导入还按块写，等它们换掉再删。返回改了几块。
+  Future<int> importBlocks({
+    required int layerId,
+    required List<
+            ({
+              int tileX,
+              int tileY,
+              int blockX,
+              int blockY,
+              Uint8List bitmap
+            })>
+        blocks,
+  }) async {
+    final cells = FogCells();
+    for (final b in blocks) {
+      cells.addBlock(b.tileX * tileWidth + b.blockX,
+          b.tileY * tileWidth + b.blockY, b.bitmap);
+    }
+    return (await mergeCells(cells, layerId)).length;
+  }
+
+  static FogTile _row(
+          int key, int layerId, Uint8List bitmap, DateTime updatedAt) =>
+      FogTile(
+        tileX: FogCells.blockXOf(key),
+        tileY: FogCells.blockYOf(key),
+        zoom: tileZoom,
+        layerId: layerId,
+        bitmap: bitmap,
+        updatedAt: updatedAt,
+      );
+
+  /// [keys] 这些块在图层里的现有行。走 (layer, zoom, x, y) 索引的一条范围查询，
+  /// 调用方保证这些块同属一个瓦片，所以范围很小。
+  Future<Map<int, FogTile>> _existingBlocks(List<int> keys, int layerId) async {
+    var minX = 1 << 30, maxX = -1, minY = 1 << 30, maxY = -1;
+    for (final k in keys) {
+      final x = FogCells.blockXOf(k), y = FogCells.blockYOf(k);
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    final rows =
+        await db.fogTilesInRange([layerId], tileZoom, minX, maxX, minY, maxY);
+    return {for (final r in rows) FogCells.keyOf(r.tileX, r.tileY): r};
   }
 
   /// Erase fog around a point.
@@ -357,64 +267,38 @@ class FogEngine {
     required double radiusMeters,
     required int layerId,
   }) async {
+    final cells = _disc(lat, lng, radiusMeters);
+    if (cells.isEmpty) return;
     _bumpRev();
-    final cx = lngToGlobalX(lng);
-    final cy = latToGlobalY(lat);
-
-    final metersPerPixel = _metersPerPixelAt(lat);
-    final rPx = (radiusMeters / metersPerPixel).ceil();
-
-    final xMin = (cx - rPx).clamp(0, full - 1);
-    final xMax = (cx + rPx).clamp(0, full - 1);
-    final yMin = (cy - rPx).clamp(0, full - 1);
-    final yMax = (cy + rPx).clamp(0, full - 1);
-
-    final rSq = rPx * rPx;
-    final touched = _BlockEdits();
-    for (int gy = yMin; gy <= yMax; gy++) {
-      final dy = gy - cy;
-      for (int gx = xMin; gx <= xMax; gx++) {
-        final dx = gx - cx;
-        if (dx * dx + dy * dy > rSq) continue;
-        touched.addPixel(gx, gy);
-      }
-    }
-    if (touched.isEmpty) return;
-
-    final existing = await _existingBlocks(touched, layerId);
     final now = DateTime.now();
     final changed = <FogTile>[];
+    final gone = <int, Uint8List>{};
     // 掩码记录与位图更新放同一个事务：要么一起落盘，要么都不。
     await db.transaction(() async {
-      for (final edit in touched.values) {
-        // Record the full swept mask (not just locally-lit pixels): the erase
-        // must clear these pixels on other devices too, whose copies may hold
-        // bits this device never had.
-        final eraseMask = Uint8List(bitmapBytes);
-        for (final (px, py) in edit.sets) {
-          setBit(eraseMask, px, py);
+      for (final keys in cells.keysByTile().values) {
+        final existing = await _existingBlocks(keys, layerId);
+        for (final key in keys) {
+          final mask = cells.blocks[key]!;
+          // Record the full swept mask (not just locally-lit pixels): the
+          // erase must clear these pixels on other devices too, whose copies
+          // may hold bits this device never had.
+          await db.recordFogErase(FogCells.blockXOf(key), FogCells.blockYOf(key),
+              tileZoom, layerId, mask);
+          final prev = existing[key];
+          if (prev == null) continue;
+          final bytes = Uint8List.fromList(prev.bitmap);
+          final lost = Uint8List(bitmapBytes);
+          var dirty = 0;
+          for (var i = 0; i < bytes.length && i < mask.length; i++) {
+            dirty |= lost[i] = bytes[i] & mask[i];
+            bytes[i] &= ~mask[i];
+          }
+          if (dirty == 0) continue;
+          changed.add(_row(key, layerId, bytes, now));
+          gone[key] = lost;
         }
-        await db.recordFogErase(
-            edit.dbX, edit.dbY, tileZoom, layerId, eraseMask);
-
-        final prev = existing[edit.key];
-        if (prev == null) continue;
-        final bytes = Uint8List.fromList(prev.bitmap);
-        var dirty = false;
-        for (final (px, py) in edit.sets) {
-          if (!dirty && isSet(bytes, px, py)) dirty = true;
-          clearBit(bytes, px, py);
-        }
-        if (!dirty) continue;
-        changed.add(FogTile(
-          tileX: edit.dbX,
-          tileY: edit.dbY,
-          zoom: tileZoom,
-          layerId: layerId,
-          bitmap: bytes,
-          updatedAt: now,
-        ));
       }
+      await noteErased(db, gone);
       if (changed.isNotEmpty) {
         await db.batchUpsertFogTiles(
             changed.map((r) => r.toCompanion(false)).toList(growable: false));
@@ -423,23 +307,36 @@ class FogEngine {
     _emitChanged(changed);
   }
 
-  /// Returns a merged bitmap for a given FOW block across all given layers.
-  Future<Uint8List?> mergedBlockBitmap(
-      int dbX, int dbY, List<int> layerIds) async {
-    if (layerIds.isEmpty) return null;
-    Uint8List? merged;
-    for (final lid in layerIds) {
-      final t = await db.getFogTile(dbX, dbY, tileZoom, lid);
-      if (t == null) continue;
-      if (merged == null) {
-        merged = Uint8List.fromList(t.bitmap);
-      } else {
-        for (int i = 0; i < merged.length; i++) {
-          merged[i] |= t.bitmap[i];
-        }
-      }
+  /// [FogSyncBases] 里属于世界迷雾互通的两样：对到哪儿了（后面接文件夹的标识）；本机
+  /// 擦掉的亮格（一块一行，名字是块键），见 [noteErased]。
+  static const fowTarget = 'fow:', erasedTarget = 'fow-erased';
+
+  /// 本来亮着的格子被擦掉了，给世界迷雾互通留个底：两个应用常常同时录着，同一格它那边
+  /// 也有，下次带过来时不能让刚擦掉的又亮起来。[gone] 是块键 → 擦掉的格子。
+  ///
+  /// 擦除记录（[FogErases]）代替不了它：那里连扫过的暗处也算，照着它去挡会漏掉在世界迷雾
+  /// 里新走的路。没开互通就不记。
+  static Future<void> noteErased(AppDb db, Map<int, Uint8List> gone) async {
+    if (gone.isEmpty) return;
+    final linked = await db
+        .customSelect("SELECT 1 FROM fog_sync_bases "
+            "WHERE target LIKE '$fowTarget%' LIMIT 1")
+        .get();
+    if (linked.isEmpty) return;
+    for (final MapEntry(:key, value: bits) in gone.entries) {
+      final prev = await (db.select(db.fogSyncBases)
+            ..where((b) => b.target.equals(erasedTarget))
+            ..where((b) => b.name.equals('$key')))
+          .getSingleOrNull();
+      await db.into(db.fogSyncBases).insertOnConflictUpdate(
+          FogSyncBasesCompanion.insert(
+              target: erasedTarget,
+              name: '$key',
+              content: Uint8List.fromList([
+                for (var i = 0; i < bits.length; i++)
+                  bits[i] | (prev?.content[i] ?? 0),
+              ])));
     }
-    return merged;
   }
 
   /// Globally explored fraction of Earth's surface (incl. oceans).
@@ -455,36 +352,9 @@ class FogEngine {
   }
 
   /// Meters per global pixel at given latitude.
-  static double _metersPerPixelAt(double lat) {
+  static double metersPerPixelAt(double lat) {
     const earthCircumference = 40075016.686;
     return earthCircumference * math.cos(lat * math.pi / 180.0) / full;
-  }
-
-  /// Area in km² actually revealed *inside* the given lat/lng bbox.
-  /// Thin wrapper over [computeAggregates] — heavy lifting happens on a
-  /// background isolate with result caching.
-  Future<double> revealedAreaInBboxKm2(
-    List<int> layerIds, {
-    required double minLat,
-    required double minLng,
-    required double maxLat,
-    required double maxLng,
-  }) async {
-    final agg = await computeAggregates(layerIds, bboxes: {
-      '_': (minLat: minLat, minLng: minLng, maxLat: maxLat, maxLng: maxLng),
-    });
-    return agg.bboxes['_'] ?? 0;
-  }
-
-  /// Multi-bbox variant attributing each revealed pixel to exactly one
-  /// region (smallest containing bbox wins). Thin wrapper over
-  /// [computeAggregates].
-  Future<Map<String, double>> revealedAreaByRegionsKm2(
-    List<int> layerIds, {
-    required Map<String, ({double minLat, double minLng, double maxLat, double maxLng})> regions,
-  }) async {
-    final agg = await computeAggregates(layerIds, regions: regions);
-    return {for (final k in regions.keys) k: agg.regions[k] ?? 0};
   }
 
   // ─── Aggregates: one fetch, one background isolate, cached ──────────────
@@ -630,154 +500,6 @@ class FogEngine {
     final dLat = (maxLat - minLat).abs();
     final dLng = (maxLng - minLng).abs();
     return dLat * kmPerDegLat * dLng * kmPerDegLng;
-  }
-
-  // ─── FOW Import/Export helpers ───
-
-  /// Get all block bitmaps for a given tile (for export).
-  Future<Map<(int, int), Uint8List>> getBlocksForTile(
-      int tileX, int tileY, List<int> layerIds) async {
-    final result = <(int, int), Uint8List>{};
-    for (int by = 0; by < tileWidth; by++) {
-      for (int bx = 0; bx < tileWidth; bx++) {
-        final dbX = _dbX(tileX, bx);
-        final dbY = _dbY(tileY, by);
-        final merged = await mergedBlockBitmap(dbX, dbY, layerIds);
-        if (merged != null) {
-          result[(bx, by)] = merged;
-        }
-      }
-    }
-    return result;
-  }
-
-  /// Import a single block bitmap (from FOW file).
-  Future<void> importBlock({
-    required int tileX,
-    required int tileY,
-    required int blockX,
-    required int blockY,
-    required Uint8List bitmap,
-    required int layerId,
-  }) async {
-    _bumpRev();
-    final dbX = _dbX(tileX, blockX);
-    final dbY = _dbY(tileY, blockY);
-    final existing = await db.getFogTile(dbX, dbY, tileZoom, layerId);
-    final bytes = existing == null
-        ? Uint8List(bitmapBytes)
-        : Uint8List.fromList(existing.bitmap);
-
-    for (int i = 0; i < bitmapBytes; i++) {
-      bytes[i] |= bitmap[i];
-    }
-
-    await db.upsertFogTile(FogTilesCompanion.insert(
-      tileX: dbX,
-      tileY: dbY,
-      zoom: tileZoom,
-      layerId: layerId,
-      bitmap: bytes,
-      updatedAt: DateTime.now(),
-    ));
-  }
-
-  /// Bulk-import FOW blocks into [layerId] in ONE transaction.
-  ///
-  /// Reads the layer's existing tiles once, OR-merges every incoming block in
-  /// memory, then writes the lot with a single batched upsert. A full Fog of
-  /// World "Sync" folder is ~45k blocks; the per-block [importBlock] path fires
-  /// ~90k awaited DB round-trips (minutes of frozen spinner on a phone), which
-  /// is why FOW import looked broken. Returns the number of block-tiles written.
-  Future<int> importBlocks({
-    required int layerId,
-    required List<
-            ({
-              int tileX,
-              int tileY,
-              int blockX,
-              int blockY,
-              Uint8List bitmap
-            })>
-        blocks,
-  }) async {
-    _bumpRev();
-    if (blocks.isEmpty) return 0;
-
-    // One read for the whole layer, keyed by DB (x, y).
-    final tiles = <(int, int), Uint8List>{};
-    for (final t in await db.fogTilesForLayers([layerId], tileZoom)) {
-      tiles[(t.tileX, t.tileY)] = Uint8List.fromList(t.bitmap);
-    }
-
-    // OR-merge every incoming block in memory; track touched keys so we only
-    // rewrite tiles that actually changed.
-    final touched = <(int, int)>{};
-    for (final b in blocks) {
-      final key = (_dbX(b.tileX, b.blockX), _dbY(b.tileY, b.blockY));
-      touched.add(key);
-      final cur = tiles[key];
-      if (cur == null) {
-        tiles[key] = Uint8List.fromList(b.bitmap);
-      } else {
-        final n = math.min(cur.length, b.bitmap.length);
-        for (int i = 0; i < n; i++) {
-          cur[i] |= b.bitmap[i];
-        }
-      }
-    }
-
-    final now = DateTime.now();
-    final rows = [
-      for (final key in touched)
-        FogTilesCompanion.insert(
-          tileX: key.$1,
-          tileY: key.$2,
-          zoom: tileZoom,
-          layerId: layerId,
-          bitmap: tiles[key]!,
-          updatedAt: now,
-        ),
-    ];
-    await db.batchUpsertFogTiles(rows);
-    return touched.length;
-  }
-}
-
-/// One block's worth of pixel edits from a single reveal/erase sweep.
-class _BlockEdit {
-  /// Block-grid coordinates as stored in `fog_tiles.tile_x/tile_y`.
-  final int dbX, dbY;
-  final List<(int, int)> sets = [];
-  _BlockEdit(this.dbX, this.dbY);
-
-  int get key => keyOf(dbX, dbY);
-
-  /// dbX/dbY are < 2^16 (512 tiles × 128 blocks), so both fit one int.
-  static int keyOf(int dbX, int dbY) => (dbX << 16) | dbY;
-}
-
-/// Pixel edits of one sweep grouped by block, plus the block-grid bbox so the
-/// existing rows can be fetched with a single range query.
-class _BlockEdits {
-  final Map<int, _BlockEdit> _edits = {};
-  int minX = 1 << 30, maxX = -1, minY = 1 << 30, maxY = -1;
-
-  bool get isEmpty => _edits.isEmpty;
-  Iterable<_BlockEdit> get values => _edits.values;
-
-  void addPixel(int gx, int gy) {
-    final dx = FogEngine.decompose(gx);
-    final dy = FogEngine.decompose(gy);
-    final dbX = FogEngine._dbX(dx.tile, dx.block);
-    final dbY = FogEngine._dbY(dy.tile, dy.block);
-    final edit = _edits.putIfAbsent(
-        _BlockEdit.keyOf(dbX, dbY), () => _BlockEdit(dbX, dbY));
-    edit.sets.add((dx.pixel, dy.pixel));
-    if (dbX < minX) minX = dbX;
-    if (dbX > maxX) maxX = dbX;
-    if (dbY < minY) minY = dbY;
-    if (dbY > maxY) maxY = dbY;
   }
 }
 
@@ -963,7 +685,7 @@ Map<String, dynamic> _aggregateFog(Map<String, dynamic> args) {
     final blockLatN = FogEngine.globalYToLat(tileY * 64);
     final blockLatS = FogEngine.globalYToLat((tileY + 1) * 64);
     final centerLat = (blockLatN + blockLatS) / 2;
-    final mpp = FogEngine._metersPerPixelAt(centerLat);
+    final mpp = FogEngine.metersPerPixelAt(centerLat);
     final cellAreaM2 = mpp * mpp;
 
     // Popcount once per block — powers the global number, the fully-inside

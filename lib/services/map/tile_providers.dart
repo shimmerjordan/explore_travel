@@ -1,12 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_map/flutter_map.dart';
 import '../../models/models.dart';
 import 'cached_tile_provider.dart';
 
-/// Off-screen tile ring shared by the base map AND the fog layers. They must
-/// match: when the fog layer kept fewer tiles than the base map, a pinch or
-/// fast pan pruned the fog first and the exposed strip showed solid veil over
-/// still-visible imagery ("走过的路被雾吞掉又回来").
+/// Off-screen tile ring of the base map.
 ///
 /// 3/2 instead of the old 5/3: that ring made the working set ~6.6× the
 /// viewport (≈99 tiles decoded + laid out per layer), which is what panning
@@ -14,12 +14,37 @@ import 'cached_tile_provider.dart';
 const int kNativeTileKeepBuffer = 3;
 const int kNativeTilePanBuffer = 2;
 
-/// Tile updates are driven by MapEvents — one per gesture FRAME by default,
-/// each running a full load + prune pass. Throttling (with the trailing event
-/// preserved, so the final camera is always served) cuts that to ~12/s with
-/// no visible difference.
-final _baseTileUpdates =
-    TileUpdateTransformers.throttle(const Duration(milliseconds: 80));
+/// 地图动了以后什么时候去看该加载哪些瓦片。默认是动一次看一次，拖动时每帧都在看；这里
+/// 80 毫秒看一次，停下来的地方一定会看到。
+///
+/// 每次都等这一帧画完再看。瓦片一到齐，flutter_map 就照「现在的镜头」清掉用不着的，而它
+/// 手里的镜头要到重建时才换新。跳回刚看过的地方时，图都还在内存里，一开始加载就到齐了，
+/// 于是照着旧镜头把新地方的全清掉，整屏灰着，要再拖一下才出来。
+///
+/// 每个底图层各要一个：里面记着上一次的位置，共用会把一张地图的位置交给另一张。
+TileUpdateTransformer baseTileUpdates() {
+  TileUpdateEvent? latest;
+  var served = Duration.zero;
+
+  void afterFrame(EventSink<TileUpdateEvent> sink) => WidgetsBinding.instance
+    ..ensureVisualUpdate()
+    ..addPostFrameCallback((now) {
+      if (now - served < const Duration(milliseconds: 80)) {
+        return afterFrame(sink);
+      }
+      served = now;
+      final event = latest!;
+      latest = null;
+      sink.add(event);
+    });
+
+  return TileUpdateTransformer.fromHandlers(handleData: (event, sink) {
+    if (event.wasTriggeredByTap()) return;
+    final waiting = latest != null;
+    latest = event;
+    if (!waiting) afterFrame(sink);
+  });
+}
 
 /// Fallback when 奥维 is selected but no tile URL has been configured. Ovital
 /// has no public tile endpoint (see [MapProvider.ovital]), so the only honest
@@ -67,17 +92,11 @@ String? normalizeTileTemplate(String? raw) {
                 'https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
             subdomains: amapSubs
           ),
-        MapStyle.hybrid => (
-            url:
-                'https://webst0{s}.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}',
-            subdomains: amapSubs
-          ),
       };
     case MapProvider.google:
       final t = switch (style) {
         MapStyle.standard => 'm',
         MapStyle.satellite => 's',
-        MapStyle.hybrid => 'y',
       };
       return (
         url: 'https://mt{s}.google.com/vt/lyrs=$t&x={x}&y={y}&z={z}',
@@ -88,8 +107,6 @@ String? normalizeTileTemplate(String? raw) {
           switch (style) {
             MapStyle.standard => _kOsmStandardUrl,
             MapStyle.satellite =>
-              'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-            MapStyle.hybrid =>
               'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
           };
       return (url: url, subdomains: const []);
@@ -134,58 +151,60 @@ String rasterTileUrl({
   return url;
 }
 
-/// Returns a TileLayer for the requested provider + style.
-TileLayer buildTileLayer({
+/// 各页共用的底图层。
+Widget buildTileLayer({
   required MapProvider provider,
   required MapStyle style,
   String? amapKey,
   String? googleKey,
-  /// Optional override for the OSM raster URL. Useful from China where
-  /// tile.openstreetmap.org is often unreachable.
+
+  /// 自定义的 OSM 镜像地址，国内直连 tile.openstreetmap.org 常打不开。
   String? customOsmUrl,
-  /// 奥维 WEB 瓦片服务 template (AppSettings.ovitalTileUrl).
+
+  /// 奥维的地址模板（AppSettings.ovitalTileUrl）。
   String? ovitalUrl,
 }) {
-  final ua = kIsWeb ? '' : 'com.explorejournal.app';
-
-  TileLayer make(String url, {List<String> subdomains = const []}) =>
-      TileLayer(
-        urlTemplate: url,
-        subdomains: subdomains,
-        userAgentPackageName: ua,
-        // cached_network_image's web path throws "source image cannot be
-        // decoded" (EncodingError) for tiles, so on web use flutter_map's
-        // plain NetworkTileProvider (the browser HTTP-caches anyway). Native
-        // keeps the persistent on-disk CachedTileProvider.
-        tileProvider: kIsWeb ? NetworkTileProvider() : CachedTileProvider(),
-        // On web every extra tile is another canvaskit composite op per
-        // frame, so keep the working set small there.
-        keepBuffer: kIsWeb ? 1 : kNativeTileKeepBuffer,
-        panBuffer: kIsWeb ? 0 : kNativeTilePanBuffer,
-        tileUpdateTransformer: _baseTileUpdates,
-        // No fade-in: old-zoom tiles stay underneath until the new ones are
-        // decoded anyway, and the 100 ms alpha ramp over the beige backdrop
-        // (then multiplied by the dark veil) was the "缩放时底图闪一下". It
-        // also delayed pruning by duration+50 ms.
-        tileDisplay: const TileDisplay.instantaneous(),
-        // Explicit: these sources have no @2x tiles; leaving it unset makes
-        // flutter_map warn and guess.
-        retinaMode: false,
-        // A tile that failed (subdomain hiccup, brief offline) must be
-        // re-requested when it scrolls back in — the default keeps the error
-        // placeholder alive for the whole session, a permanent "hole" that
-        // reads as an unloaded block under the fog veil.
-        evictErrorTileStrategy: EvictErrorTileStrategy.notVisibleRespectMargin,
-        // 瓦片加载失败一律打日志——不然"整页灰"只能靠猜（问题排查用，
-        // 每瓦片一行，正常时零输出，保留无成本）。
-        errorTileCallback: (tile, error, _) =>
-            debugPrint('[TILE] ${tile.coordinates} failed: $error'),
-      );
-
   final t = rasterTileTemplate(
       provider: provider,
       style: style,
       customOsmUrl: customOsmUrl,
       ovitalUrl: ovitalUrl);
-  return make(t.url, subdomains: t.subdomains);
+  return ValueListenableBuilder<int>(
+    valueListenable: tileRetry,
+    builder: (_, round, __) => TileLayer(
+      key: ValueKey(round),
+      urlTemplate: t.url,
+      subdomains: t.subdomains,
+      userAgentPackageName: kIsWeb ? '' : 'com.explorejournal.app',
+      // cached_network_image's web path throws "source image cannot be
+      // decoded" (EncodingError) for tiles, so on web use flutter_map's
+      // plain NetworkTileProvider (the browser HTTP-caches anyway). Native
+      // keeps the persistent on-disk CachedTileProvider.
+      tileProvider: kIsWeb ? NetworkTileProvider() : CachedTileProvider(),
+      // On web every extra tile is another canvaskit composite op per
+      // frame, so keep the working set small there.
+      keepBuffer: kIsWeb ? 1 : kNativeTileKeepBuffer,
+      panBuffer: kIsWeb ? 0 : kNativeTilePanBuffer,
+      tileUpdateTransformer: baseTileUpdates(),
+      // No fade-in: old-zoom tiles stay underneath until the new ones are
+      // decoded anyway, and the 100 ms alpha ramp over the beige backdrop
+      // (then multiplied by the dark veil) was the "缩放时底图闪一下". It
+      // also delayed pruning by duration+50 ms.
+      tileDisplay: const TileDisplay.instantaneous(),
+      // Explicit: these sources have no @2x tiles; leaving it unset makes
+      // flutter_map warn and guess.
+      retinaMode: false,
+      // A tile that failed (subdomain hiccup, brief offline) must be
+      // re-requested when it scrolls back in — the default keeps the error
+      // placeholder alive for the whole session, a permanent "hole" that
+      // reads as an unloaded block under the fog veil.
+      evictErrorTileStrategy: EvictErrorTileStrategy.notVisibleRespectMargin,
+      // 失败一律打日志，不然“整页灰”只能靠猜；正常时零输出。
+      errorTileCallback: (tile, error, _) {
+        debugPrint('[TILE] ${tile.coordinates} failed: $error');
+        dropBrokenTile(tile.imageProvider);
+        tileRetry.onTileError();
+      },
+    ),
+  );
 }

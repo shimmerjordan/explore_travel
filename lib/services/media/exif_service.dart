@@ -1,105 +1,67 @@
 import 'dart:io';
 import 'package:exif/exif.dart';
+import 'package:flutter/foundation.dart';
 import 'package:permission_handler/permission_handler.dart';
 
-class ExifGps {
-  final double lat;
-  final double lng;
-  final DateTime? time;
-  ExifGps({required this.lat, required this.lng, this.time});
-}
-
-/// Everything EXIF can tell us about *where and when*: either half may be
-/// missing. A photo with a time but no GPS is the common case for shared /
-/// screenshot-cleaned images — and exactly the case the track interpolator
-/// can rescue, so [readGps] (which needs both) is no longer the only door.
+/// 照片里记着的拍摄时间和位置。别人发来的图常常只剩时间，那种可以拿当时的轨迹推算位置。
 class ExifMeta {
-  final double? lat;
-  final double? lng;
+  const ExifMeta({this.place, this.time});
+  final ({double lat, double lng})? place;
   final DateTime? time;
-  const ExifMeta({this.lat, this.lng, this.time});
-  bool get hasGps => lat != null && lng != null;
 }
 
-/// Reads GPS coordinates from a photo's EXIF metadata. Returns null if the
-/// file has no GPS tags or can't be parsed.
-class ExifService {
-  /// GPS and/or capture time — whichever the file carries. Null only when
-  /// the file has no EXIF at all (or can't be parsed).
-  static Future<ExifMeta?> readMeta(String path) async {
+abstract final class ExifService {
+  /// 安卓 10 起，没有这个权限，系统给出的照片里位置已经抹掉了。要在选照片**之前**问。
+  static Future<void> ensureLocationAccess() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    const location = Permission.accessMediaLocation;
+    // 安卓 14 起单独要它会被当场驳回，连问都不问，得和「照片」一起要。
+    if (!await location.isGranted) await [Permission.photos, location].request();
+  }
+
+  static Future<ExifMeta> read(String path) async {
     try {
-      final bytes = await File(path).readAsBytes();
-      final tags = await readExifFromBytes(bytes);
-      if (tags.isEmpty) return null;
-      final lat = _coord(tags['GPS GPSLatitude'], tags['GPS GPSLatitudeRef']);
+      final tags = await readExifFromFile(File(path));
+      final lat = _degrees(tags['GPS GPSLatitude'], tags['GPS GPSLatitudeRef']);
       final lng =
-          _coord(tags['GPS GPSLongitude'], tags['GPS GPSLongitudeRef']);
-      DateTime? time;
-      final dt = tags['EXIF DateTimeOriginal']?.printable ??
-          tags['Image DateTime']?.printable;
-      if (dt != null) {
-        try {
-          final iso = dt.replaceFirst(':', '-').replaceFirst(':', '-');
-          time = DateTime.tryParse(iso.replaceFirst(' ', 'T'));
-        } catch (_) {}
-      }
-      if (lat == null && lng == null && time == null) return null;
-      return ExifMeta(lat: lat, lng: lng, time: time);
-    } catch (_) {
-      return null;
+          _degrees(tags['GPS GPSLongitude'], tags['GPS GPSLongitudeRef']);
+      return ExifMeta(
+        // 没定到位的相机会写全零，不是真的在几内亚湾。
+        place: lat == null ||
+                lng == null ||
+                lat.abs() > 90 ||
+                lng.abs() > 180 ||
+                lat == 0 && lng == 0
+            ? null
+            : (lat: lat, lng: lng),
+        time: _time(tags['EXIF DateTimeOriginal'] ?? tags['Image DateTime']),
+      );
+    } catch (e) {
+      debugPrint('[EXIF] 读不出拍摄信息：$e');
+      return const ExifMeta();
     }
   }
 
-  /// Android 10+ strips the GPS EXIF from gallery photos unless
-  /// ACCESS_MEDIA_LOCATION is granted. Call once before a batch EXIF read so
-  /// [readGps] actually sees coordinates. No-op on non-Android platforms.
-  static Future<void> ensureLocationMetadataAccess() async {
-    if (!Platform.isAndroid) return;
-    final status = await Permission.accessMediaLocation.status;
-    if (!status.isGranted) await Permission.accessMediaLocation.request();
+  /// `2024:05:01 12:34:56`。没校过时的相机会写 1970 年或全零。
+  static DateTime? _time(IfdTag? tag) {
+    final m = RegExp(r'^(\d{4}):(\d\d):(\d\d) (\d\d:\d\d:\d\d)')
+        .firstMatch(tag?.printable ?? '');
+    if (m == null) return null;
+    final t = DateTime.tryParse('${m[1]}-${m[2]}-${m[3]}T${m[4]}');
+    return t != null && t.year > 1980 ? t : null;
   }
 
-  static Future<ExifGps?> readGps(String path) async {
-    try {
-      final bytes = await File(path).readAsBytes();
-      final tags = await readExifFromBytes(bytes);
-      if (tags.isEmpty) return null;
-
-      final lat = _coord(tags['GPS GPSLatitude'], tags['GPS GPSLatitudeRef']);
-      final lng =
-          _coord(tags['GPS GPSLongitude'], tags['GPS GPSLongitudeRef']);
-      if (lat == null || lng == null) return null;
-
-      DateTime? time;
-      final dt = tags['EXIF DateTimeOriginal']?.printable ??
-          tags['Image DateTime']?.printable;
-      if (dt != null) {
-        // Format: "2024:05:01 12:34:56"
-        try {
-          final iso = dt.replaceFirst(':', '-').replaceFirst(':', '-');
-          time = DateTime.tryParse(iso.replaceFirst(' ', 'T'));
-        } catch (_) {}
-      }
-      return ExifGps(lat: lat, lng: lng, time: time);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  static double? _coord(IfdTag? coord, IfdTag? ref) {
-    if (coord == null) return null;
-    final values = coord.values;
-    if (values.length < 3) return null;
-    double toD(dynamic v) {
-      if (v is Ratio) return v.numerator / v.denominator;
-      if (v is num) return v.toDouble();
-      return 0;
-    }
-
-    final list = values.toList();
-    final d = toD(list[0]) + toD(list[1]) / 60 + toD(list[2]) / 3600;
-    final r = ref?.printable.trim().toUpperCase();
-    if (r == 'S' || r == 'W') return -d;
-    return d;
+  static double? _degrees(IfdTag? tag, IfdTag? ref) {
+    final parts = tag?.values.toList() ?? const [];
+    if (parts.length < 3) return null;
+    double at(int i) => switch (parts[i]) {
+          final Ratio r => r.numerator / r.denominator,
+          final num n => n.toDouble(),
+          _ => double.nan,
+        };
+    final d = at(0) + at(1) / 60 + at(2) / 3600;
+    if (!d.isFinite) return null; // 分母是 0 的坏数据
+    final side = ref?.printable.trim().toUpperCase();
+    return side == 'S' || side == 'W' ? -d : d;
   }
 }

@@ -40,7 +40,31 @@ extension MapProviderX on MapProvider {
       };
 }
 
-enum MapStyle { standard, satellite, hybrid }
+enum MapStyle { standard, satellite }
+
+/// 迷雾的现成样式，照世界迷雾来：黑、白两色的标准浓度量自它的官方截图，「浓」按它
+/// 官网展示的用户截图估的。
+///
+/// 只存颜色与浓度（`AppSettings.fogColor` / `fogOpacity`），是哪种样式由它们推出来。
+enum FogStyle {
+  black('黑雾', 0xFF0B0B0B, 0.55),
+  blackThick('浓黑雾', 0xFF0B0B0B, 0.75),
+  white('白雾', 0xFFFFFFFF, 0.45),
+  whiteThick('浓白雾', 0xFFFFFFFF, 0.65);
+
+  final String label;
+  final int color;
+  final double opacity;
+  const FogStyle(this.label, this.color, this.opacity);
+
+  /// 这组颜色与浓度是哪种样式；哪种都对不上就是用户自己调的，返回 null。
+  static FogStyle? of(int color, double opacity) {
+    for (final s in values) {
+      if (s.color == color && (s.opacity - opacity).abs() < 1e-6) return s;
+    }
+    return null;
+  }
+}
 
 /// How peers reach each other.
 /// - lan:    Anything IP-routable between members — home Wi-Fi, ZeroTier,

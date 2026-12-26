@@ -126,18 +126,14 @@ void main() {
       final events = <List<FogTile>>[];
       final sub = fog.changes.listen(events.add);
 
-      await fog.revealLine(
-          lat0: 30.0, lng0: 104.0, lat1: 30.0, lng1: 104.002,
-          radiusMeters: 12, layerId: lid);
+      await fog.revealPath([(30.0, 104.0), (30.0, 104.002)], layerId: lid);
       await Future<void>.delayed(Duration.zero);
       final first = await db.fogTilesForLayers([lid], FogEngine.tileZoom);
       expect(first, isNotEmpty);
       expect(events.length, 1);
       expect(events.single.length, first.length);
 
-      await fog.revealLine(
-          lat0: 30.0, lng0: 104.0, lat1: 30.0, lng1: 104.002,
-          radiusMeters: 12, layerId: lid);
+      await fog.revealPath([(30.0, 104.0), (30.0, 104.002)], layerId: lid);
       await Future<void>.delayed(Duration.zero);
       final second = await db.fogTilesForLayers([lid], FogEngine.tileZoom);
       expect(events.length, 1, reason: '位图没变就不该再发 delta');
@@ -153,14 +149,13 @@ void main() {
     test('后一次 reveal 与前一次取并集，且事件里的位图与库中一致', () async {
       final lid = await newLayer();
       final fog = FogEngine(db);
-      await fog.revealPoint(lat: 30.0, lng: 104.0, radiusMeters: 15, layerId: lid);
+      await fog.revealPath([(30.0, 104.0)], layerId: lid);
       final before = await db.fogTilesForLayers([lid], FogEngine.tileZoom);
       final bitsBefore = before.fold(0, (n, t) => n + popcount(t.bitmap));
 
       final events = <FogTile>[];
       final sub = fog.changes.listen(events.addAll);
-      await fog.revealPoint(
-          lat: 30.0001, lng: 104.0001, radiusMeters: 15, layerId: lid);
+      await fog.revealPath([(30.0001, 104.0001)], layerId: lid);
       await Future<void>.delayed(Duration.zero);
       await sub.cancel();
 
@@ -185,7 +180,7 @@ void main() {
     test('erase 仍逐块记录擦除掩码并清位', () async {
       final lid = await newLayer();
       final fog = FogEngine(db);
-      await fog.revealPoint(lat: 30.0, lng: 104.0, radiusMeters: 20, layerId: lid);
+      await fog.revealPath([(30.0, 104.0)], layerId: lid);
       await fog.erase(lat: 30.0, lng: 104.0, radiusMeters: 40, layerId: lid);
       final tiles = await db.fogTilesForLayers([lid], FogEngine.tileZoom);
       expect(tiles.fold(0, (n, t) => n + popcount(t.bitmap)), 0);

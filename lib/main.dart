@@ -30,9 +30,10 @@ import 'ui/group_setup/group_diagnostics_screen.dart';
 import 'ui/leaderboard/leaderboard_screen.dart';
 import 'ui/about/about_screen.dart';
 import 'ui/permissions/permissions_screen.dart';
-import 'app/startup_maintenance.dart' show runStartupDbMaintenance;
+import 'app/startup_maintenance.dart'
+    show runStartupDbMaintenance, thinLegacyFog;
 import 'app/providers.dart'
-    show groupLifecycleProvider, dbProvider,
+    show groupLifecycleProvider, dbProvider, fogRefreshProvider,
         runInitialVisitDetection, visitEngineProvider, visitsRefreshProvider,
         settingsProvider;
 import 'services/vault/auth_controller.dart';
@@ -125,6 +126,9 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
   // Built ONCE (late final) so router rebuilds never drop the navigation stack.
   late final GoRouter _router = _makeRouter();
 
+  /// 不属于哪一页的提示（启动时的后台整理）从这里弹。
+  final _messenger = GlobalKey<ScaffoldMessengerState>();
+
   @override
   void initState() {
     super.initState();
@@ -145,8 +149,15 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
       // Self-heal a layer-less DB + log the row-count probe (see
       // runStartupDbMaintenance). Recreating an orphaned layer flips the
       // watchLayers() stream, so the map/trail/journal re-render on their own.
-      runStartupDbMaintenance(ref.read(dbProvider),
-          probe: kDebugMode || ref.read(settingsProvider).debugMode);
+      final db = ref.read(dbProvider);
+      runStartupDbMaintenance(db,
+              probe: kDebugMode || ref.read(settingsProvider).debugMode)
+          .then((_) => thinLegacyFog(db))
+          .then((note) {
+        if (note == null || !mounted) return;
+        ref.read(fogRefreshProvider.notifier).state++;
+        _messenger.currentState?.showSnackBar(SnackBar(content: Text(note)));
+      });
       // First-launch stay detection over the whole history — after the map
       // has had a few seconds to settle, and never on the read-only web view.
       // A cancellable Timer (not Future.delayed) so tearing the app down —
@@ -245,6 +256,7 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
     return kIsWeb
         ? MaterialApp.router(
             title: 'Explore Journal',
+            scaffoldMessengerKey: _messenger,
             theme: lightAppTheme,
             darkTheme: darkAppTheme,
             themeMode: _themeMode,
@@ -324,6 +336,7 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
     return platform.wrapWithForegroundTask(
       child: MaterialApp.router(
         title: 'Explore Journal',
+        scaffoldMessengerKey: _messenger,
         theme: lightAppTheme,
         darkTheme: darkAppTheme,
         themeMode: _themeMode,

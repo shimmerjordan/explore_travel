@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -6,13 +5,16 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:explore_journal/data/db/database.dart';
+import 'package:explore_journal/services/fog/fog_cells.dart';
 import 'package:explore_journal/services/fog/fog_engine.dart';
 import 'package:explore_journal/services/fog/fow_compat.dart';
 
-/// Verifies the Fog of World import pipeline: filename decode → zlib parse →
-/// batched [FogEngine.importBlocks]. The round-trip test is self-contained;
-/// the second test runs against a real extracted "Sync" folder when present
-/// (it's skipped in CI where the fixture is absent).
+import 'support/fog_compare.dart';
+
+FogCells _unzip(Uint8List zip) =>
+    parseFowInputs([(name: 'Sync.zip', bytes: zip)]).cells;
+
+/// 世界迷雾数据的解析与导出。用真实 Sync.zip 的往返核对见 fow_codec_test。
 void main() {
   late AppDb db;
   late FogEngine fog;
@@ -35,19 +37,15 @@ void main() {
     final a = await newLayer('A');
     // Reveal a handful of pixels in different FoW tiles (Beijing, Shanghai,
     // Chengdu) so the export spans multiple tiles/blocks.
-    await fog.revealSinglePixel(lat: 39.9042, lng: 116.4074, layerId: a);
-    await fog.revealSinglePixel(lat: 31.2304, lng: 121.4737, layerId: a);
-    await fog.revealSinglePixel(lat: 30.5728, lng: 104.0668, layerId: a);
+    await fog.revealPath([(39.9042, 116.4074)], layerId: a);
+    await fog.revealPath([(31.2304, 121.4737)], layerId: a);
+    await fog.revealPath([(30.5728, 104.0668)], layerId: a);
 
     final zip = await exportFowArchive(engine: fog, layerIds: [a]);
     expect(zip, isNotEmpty, reason: 'export should produce a non-empty zip');
 
-    final blocks = fowBlocksFromArchive(zip);
-    expect(blocks, isNotEmpty, reason: 'archive should parse into blocks');
-
     final b = await newLayer('B');
-    final written = await fog.importBlocks(layerId: b, blocks: blocks);
-    expect(written, greaterThan(0));
+    expect(await fog.mergeCells(_unzip(zip), b), isNotEmpty);
 
     // Layer B's fog must be byte-identical to layer A's (same tile keys + bitmaps).
     Future<Map<(int, int), String>> snapshot(int layer) async {
@@ -67,8 +65,8 @@ void main() {
   test('export lays out tiles under Sync/ exactly like a real Sync.zip',
       () async {
     final a = await newLayer('A');
-    await fog.revealSinglePixel(lat: 39.9042, lng: 116.4074, layerId: a);
-    await fog.revealSinglePixel(lat: 31.2304, lng: 121.4737, layerId: a);
+    await fog.revealPath([(39.9042, 116.4074)], layerId: a);
+    await fog.revealPath([(31.2304, 121.4737)], layerId: a);
 
     final zip = await exportFowArchive(engine: fog, layerIds: [a]);
     final archive = ZipDecoder().decodeBytes(zip);
@@ -78,104 +76,30 @@ void main() {
       expect(f.name, startsWith('Sync/'),
           reason: 'FoW expects every tile inside a top-level Sync/ folder');
       final base = f.name.split('/').last;
-      expect(looksLikeFowTileName(base), isTrue,
+      expect(fowTileNameOf(base), base,
           reason: '$base must be a valid obfuscated FoW tile name');
     }
   });
 
-  test('real Sync.zip: parse → rebuild → reparse keeps every explored bit',
-      () async {
-    // Point FOW_SYNC_ZIP at a real Fog of World Sync.zip to exercise this
-    // (skipped when unset so CI stays green). Verifies buildFowTile is a
-    // true inverse of parseFowTile on real-world data — the property the
-    // FOW 双向同步 depends on.
-    final path = Platform.environment['FOW_SYNC_ZIP'];
-    if (path == null || path.isEmpty || !File(path).existsSync()) {
-      markTestSkipped('FOW_SYNC_ZIP not set — skipping real-data roundtrip');
-      return;
-    }
-    final original = fowBlocksFromArchive(File(path).readAsBytesSync());
-    expect(original.length, greaterThan(10000),
-        reason: 'a real Sync.zip should decode tens of thousands of blocks');
-
-    // Union the parsed blocks per FOW tile (same grouping the exporter uses).
-    final grouped = <(int, int), Map<(int, int), Uint8List>>{};
-    for (final b in original) {
-      final blocks = grouped.putIfAbsent((b.tileX, b.tileY), () => {});
-      final existing = blocks[(b.blockX, b.blockY)];
-      if (existing == null) {
-        blocks[(b.blockX, b.blockY)] = Uint8List.fromList(b.bitmap);
-      } else {
-        for (var i = 0; i < existing.length; i++) {
-          existing[i] |= b.bitmap[i];
-        }
-      }
-    }
-
-    // Rebuild every tile file, then re-parse and compare bit-for-bit.
-    for (final e in grouped.entries) {
-      final (tx, ty) = e.key;
-      final rebuilt = buildFowTile(tx, ty, e.value);
-      final reparsed = parseFowTile(tileIdToFilename(ty * 512 + tx), rebuilt);
-      expect(reparsed.tileX, tx);
-      expect(reparsed.tileY, ty);
-      final byPos = {for (final b in reparsed.blocks) (b.bx, b.by): b.bitmap};
-      for (final blockEntry in e.value.entries) {
-        final back = byPos[blockEntry.key];
-        expect(back, isNotNull,
-            reason: 'tile($tx,$ty) block${blockEntry.key} lost in rebuild');
-        expect(back, equals(blockEntry.value),
-            reason: 'tile($tx,$ty) block${blockEntry.key} bitmap changed');
-      }
-    }
-    // ignore: avoid_print
-    print('REAL Sync.zip roundtrip: ${grouped.length} tiles, '
-        '${original.length} blocks — all bit-identical');
-  });
-
   test('importing the same FoW data twice is idempotent (OR-merge)', () async {
     final a = await newLayer('A');
-    await fog.revealSinglePixel(lat: 39.9042, lng: 116.4074, layerId: a);
+    await fog.revealPath([(39.9042, 116.4074)], layerId: a);
     final zip = await exportFowArchive(engine: fog, layerIds: [a]);
-    final blocks = fowBlocksFromArchive(zip);
-
     final b = await newLayer('B');
-    final first = await fog.importBlocks(layerId: b, blocks: blocks);
+    final first = await fog.mergeCells(_unzip(zip), b);
     final after1 = await db.fogTilesForLayers([b], FogEngine.tileZoom);
-    final second = await fog.importBlocks(layerId: b, blocks: blocks);
+    final second = await fog.mergeCells(_unzip(zip), b);
     final after2 = await db.fogTilesForLayers([b], FogEngine.tileZoom);
 
-    expect(second, equals(first), reason: 'same blocks touched both times');
+    expect(first, isNotEmpty);
+    expect(second, isEmpty, reason: '没有新增格子的块不算写入');
     expect(after2.length, equals(after1.length),
         reason: 're-import must not create extra tiles');
   });
 
-  test('progress parser matches the sync parser and reports completion',
-      () async {
-    final a = await newLayer('A');
-    await fog.revealSinglePixel(lat: 39.9042, lng: 116.4074, layerId: a);
-    await fog.revealSinglePixel(lat: 31.2304, lng: 121.4737, layerId: a);
-    final zip = await exportFowArchive(engine: fog, layerIds: [a]);
-
-    final sync = fowBlocksFromArchive(zip);
-    var lastDone = 0;
-    var lastTotal = 0;
-    final progressive = await fowBlocksFromArchiveProgress(
-      zip,
-      onProgress: (done, total) {
-        lastDone = done;
-        lastTotal = total;
-      },
-    );
-    expect(progressive.length, equals(sync.length));
-    expect(lastTotal, greaterThan(0));
-    expect(lastDone, equals(lastTotal),
-        reason: 'final progress callback should report completion');
-  });
-
   test('fogTilesInRange returns only tiles inside the window', () async {
     final a = await newLayer('A');
-    await fog.revealSinglePixel(lat: 39.9042, lng: 116.4074, layerId: a);
+    await fog.revealPath([(39.9042, 116.4074)], layerId: a);
     final all = await db.fogTilesForLayers([a], FogEngine.tileZoom);
     expect(all, isNotEmpty);
     final t = all.first;
@@ -189,48 +113,39 @@ void main() {
     expect(outOfWindow, isEmpty);
   });
 
-  test('parseFowInputs (isolate entrypoint) matches direct parsing', () async {
+  test('Sync.zip、散选的瓦片文件、快照目录解析结果相同，坏文件跳过并计数', () async {
     final a = await newLayer('A');
-    await fog.revealSinglePixel(lat: 39.9042, lng: 116.4074, layerId: a);
-    await fog.revealSinglePixel(lat: 31.2304, lng: 121.4737, layerId: a);
-    final zip = await exportFowArchive(engine: fog, layerIds: [a]);
-    final viaInputs = parseFowInputs([(name: 'Sync.zip', bytes: zip)]);
-    final direct = fowBlocksFromArchive(zip);
-    expect(viaInputs.length, equals(direct.length));
-    expect(viaInputs, isNotEmpty);
-  });
+    await fog.revealPath([(39.9042, 116.4074)], layerId: a);
+    await fog.revealPath([(31.2304, 121.4737)], layerId: a);
+    final files = buildFowFiles(await fogCellsOfLayers(fog, [a]));
+    expect(files.length, 2);
+    final fromZip = _unzip(await exportFowArchive(engine: fog, layerIds: [a]));
+    expect(fromZip.count, 2);
 
-  test('imports a real Fog of World Sync folder when one is provided',
-      () async {
-    // Point this at an extracted FoW "Sync" folder to exercise real data:
-    //   FOW_SYNC_DIR=/path/to/Sync flutter test test/fow_import_test.dart
-    // Skipped (no-op) when unset, so CI and other machines stay green.
-    final fixture = Platform.environment['FOW_SYNC_DIR'];
-    if (fixture == null || fixture.isEmpty) return;
-    final dir = Directory(fixture);
-    if (!dir.existsSync()) return;
+    final loose = parseFowInputs([
+      for (final e in files.entries) (name: e.key, bytes: e.value),
+      (name: 'readme.txt', bytes: Uint8List.fromList([1, 2, 3])),
+    ]);
+    expect(loose.tiles, 2);
+    expect(loose.damaged, 0);
+    expect(sameCells(loose.cells, fromZip), isTrue);
 
-    final layer = await newLayer('FOW');
-    final blocks = <FowBlockImport>[];
-    var files = 0;
-    for (final f in dir.listSync().whereType<File>()) {
-      final name = f.uri.pathSegments.last;
-      final parsed = fowBlocksFromFile(name, f.readAsBytesSync());
-      if (parsed.isNotEmpty) {
-        files++;
-        blocks.addAll(parsed);
-      }
+    final snapshot = Archive();
+    for (final e in files.entries) {
+      snapshot.addFile(ArchiveFile('Model/*/${e.key}', e.value.length, e.value));
     }
-    expect(files, greaterThan(100), reason: 'should parse the ~220 Sync files');
-    expect(blocks.length, greaterThan(10000),
-        reason: 'should decode tens of thousands of blocks');
-
-    final written = await fog.importBlocks(layerId: layer, blocks: blocks);
-    expect(written, greaterThan(1000));
-    final tiles = await db.fogTilesForLayers([layer], FogEngine.tileZoom);
-    expect(tiles, isNotEmpty);
-    // ignore: avoid_print
-    print('REAL FoW: $files files → ${blocks.length} blocks → '
-        '$written tile rows written');
+    // 截断的文件：绝不能当成「这里没走过」，也不能连累其他瓦片。
+    final cut = files.values.first.sublist(0, files.values.first.length ~/ 2);
+    snapshot.addFile(ArchiveFile(
+        'Model/*/${tileIdToFilename(200 * 512 + 100)}', cut.length, cut));
+    final fwss = parseFowInputs([
+      (
+        name: 'x.fwss',
+        bytes: Uint8List.fromList(ZipEncoder().encode(snapshot)!)
+      ),
+    ]);
+    expect(fwss.tiles, 3);
+    expect(fwss.damaged, 1);
+    expect(sameCells(fwss.cells, fromZip), isTrue);
   });
 }

@@ -1,5 +1,8 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:explore_journal/app/providers.dart';
 import 'package:explore_journal/core/prefs.dart';
 import 'package:explore_journal/models/models.dart';
 import 'package:explore_journal/services/geo/coord_converter.dart';
@@ -36,41 +39,41 @@ void main() {
     });
   });
 
-  group('buildTileLayer(ovital)', () {
+  group('rasterTileTemplate(ovital)', () {
     test('uses the configured template for every style', () {
       for (final style in MapStyle.values) {
-        final layer = buildTileLayer(
+        final t = rasterTileTemplate(
           provider: MapProvider.ovital,
           style: style,
           ovitalUrl: r'http://h:9999/getomap_202_{$z}_{$x}_{$y}_0_0.png',
         );
-        expect(layer.urlTemplate,
+        expect(t.url,
             'http://h:9999/getomap_202_{z}_{x}_{y}_0_0.png');
       }
     });
 
     test('falls back to OSM when nothing is configured', () {
-      final layer =
-          buildTileLayer(provider: MapProvider.ovital, style: MapStyle.standard);
-      expect(layer.urlTemplate, contains('openstreetmap.org'));
+      final t =
+          rasterTileTemplate(provider: MapProvider.ovital, style: MapStyle.standard);
+      expect(t.url, contains('openstreetmap.org'));
     });
 
     test('gives a {s} template a single-host subdomain pool', () {
-      final layer = buildTileLayer(
+      final t = rasterTileTemplate(
         provider: MapProvider.ovital,
         style: MapStyle.standard,
         ovitalUrl: 'http://{s}.h/{z}/{x}/{y}.png',
       );
-      expect(layer.subdomains, hasLength(1));
+      expect(t.subdomains, hasLength(1));
     });
 
     test('custom OSM url also accepts the Ovital spelling', () {
-      final layer = buildTileLayer(
+      final t = rasterTileTemplate(
         provider: MapProvider.osm,
         style: MapStyle.standard,
         customOsmUrl: r'https://mirror/{$z}/{$x}/{$y}.png',
       );
-      expect(layer.urlTemplate, 'https://mirror/{z}/{x}/{y}.png');
+      expect(t.url, 'https://mirror/{z}/{x}/{y}.png');
     });
   });
 
@@ -82,6 +85,29 @@ void main() {
       expect(CoordConverter.needsGcj02(MapProvider.ovital), isTrue);
       CoordConverter.ovitalUsesGcj02 = false;
       expect(CoordConverter.needsGcj02(MapProvider.ovital), isFalse);
+    });
+
+    test('没填地址时画的是 OSM，轨迹不能跟着偏；填好地址才按开关来', () async {
+      SharedPreferences.setMockInitialValues({});
+      final c = ProviderContainer();
+      addTearDown(c.dispose);
+      final settings = c.read(settingsProvider.notifier);
+      while (!c.read(settingsProvider).loaded) {
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      // 监听者拿到新设置时会立刻重画，坐标系必须已经换好。
+      final seen = <bool>[];
+      c.listen(settingsProvider,
+          (_, s) => seen.add(CoordConverter.needsGcj02(s.mapProvider)));
+      await settings
+          .update((s) => s.copyWith(mapProvider: MapProvider.ovital));
+      await settings
+          .update((s) => s.copyWith(ovitalTileUrl: 'http://h/tiles.png'));
+      await settings.update(
+          (s) => s.copyWith(ovitalTileUrl: r'http://h/{$z}/{$x}/{$y}.png'));
+      await settings.update((s) => s.copyWith(ovitalGcj02: false));
+      expect(seen, [false, false, true, false]);
     });
 
     test('other providers are unaffected by the toggle', () {

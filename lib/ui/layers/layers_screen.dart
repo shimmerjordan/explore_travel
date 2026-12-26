@@ -1,4 +1,7 @@
+import 'dart:io';
 import 'package:drift/drift.dart' show Value;
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/providers.dart';
@@ -15,7 +18,7 @@ class LayersScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final layersAsync = ref.watch(layersProvider);
-    final activeId = ref.watch(activeLayerIdProvider);
+    final activeId = ref.watch(effectiveActiveLayerIdProvider);
     final db = ref.read(dbProvider);
     final selected = <int>{};
 
@@ -144,8 +147,8 @@ class LayersScreen extends ConsumerWidget {
                           ],
                         ),
                         onTap: () => ref
-                            .read(activeLayerIdProvider.notifier)
-                            .state = l.id,
+                            .read(activeLayerProvider.notifier)
+                            .select(l),
                         onLongPress: () =>
                             _showEditDialog(context, db, l),
                       );
@@ -238,21 +241,18 @@ class LayersScreen extends ConsumerWidget {
       _showEditDialog(context, db, l);
       return;
     }
-    final pts = await db.pointsForLayer(l.id);
-    if (pts.isEmpty) {
+    final docs = await getApplicationDocumentsDirectory();
+    final dir = Directory(p.join(docs.path, 'exports'));
+    await dir.create(recursive: true);
+    final name = l.name.replaceAll(RegExp(r'[^\w一-龥-]'), '_');
+    final file = File(p.join(dir.path, '$name.$action'));
+    if (await exportTrack(db, l, file, kml: action == 'kml') == 0) {
       if (context.mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('该图层暂无轨迹点')));
       }
       return;
     }
-    final file = action == 'gpx'
-        ? await TrackExport.exportGpx(name: l.name, points: pts)
-        : await TrackExport.exportKml(
-            name: l.name,
-            points: pts,
-            colorHex: l.colorValue.toRadixString(16).padLeft(8, '0'),
-          );
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text('已导出：${file.path}'),

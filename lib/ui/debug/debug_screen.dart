@@ -1,16 +1,17 @@
-import 'dart:io';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart';
+import 'package:intl/intl.dart';
+
 import '../../app/providers.dart';
 import '../../services/debug/log_buffer.dart';
+import '../../services/fog/fog_cells.dart';
 import '../../services/fog/fog_engine.dart';
 import '../common/failure.dart';
+import '../common/share_file.dart';
 
-/// 调试面板（只在 debugMode 开启或 kDebugMode 下可见）。
-/// 入口：首页底部版本号点 10 次 → 切换 debugMode。
+/// 调试面板：日志，和各图层在库里的样子。「关于」页的版本号点 10 下打开，之后从设置页进。
 class DebugScreen extends ConsumerStatefulWidget {
   const DebugScreen({super.key});
   @override
@@ -18,308 +19,141 @@ class DebugScreen extends ConsumerStatefulWidget {
 }
 
 class _DebugScreenState extends ConsumerState<DebugScreen> {
-  late List<LogEntry> _entries;
   final _scroll = ScrollController();
-  bool _autoScroll = true;
-  String _filter = '';
+  bool _follow = true;
+  String _filter = '', _layers = '';
+  Timer? _later;
 
   @override
   void initState() {
     super.initState();
-    _entries = LogBuffer.snapshot();
-    LogBuffer.addListener(_onChange);
+    LogBuffer.addListener(_onLog);
   }
 
   @override
   void dispose() {
-    LogBuffer.removeListener(_onChange);
+    LogBuffer.removeListener(_onLog);
+    _later?.cancel();
+    _scroll.dispose();
     super.dispose();
   }
 
-  void _onChange() {
-    if (!mounted) return;
-    setState(() => _entries = LogBuffer.snapshot());
-    if (_autoScroll) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scroll.hasClients) {
-          _scroll.jumpTo(_scroll.position.maxScrollExtent);
-        }
+  /// 攒一会儿再刷：日志来得密，也可能正好在别的部件搭到一半时来，那时不能重建。
+  void _onLog() => _later ??= Timer(const Duration(milliseconds: 300), () {
+        _later = null;
+        setState(() {});
+        if (!_follow) return;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_scroll.hasClients) {
+            _scroll.jumpTo(_scroll.position.maxScrollExtent);
+          }
+        });
       });
+
+  /// 数一遍每个图层点亮了多少，看录下的有没有真的进库。
+  Future<void> _count() async {
+    final db = ref.read(dbProvider);
+    final active = ref.read(effectiveActiveLayerIdProvider);
+    final out = <String>[];
+    for (final l in await db.allLayers()) {
+      final tiles = await db.fogTilesForLayers([l.id], FogEngine.tileZoom);
+      final lit = tiles.fold(0, (n, t) => n + FogCells.popcount(t.bitmap));
+      out.add('#${l.id} ${l.name}'
+          '${l.id == active ? '（正在记录）' : ''}${l.visible ? '' : '（隐藏）'}'
+          '：${tiles.length} 块，亮 $lit 格');
+    }
+    if (mounted) setState(() => _layers = out.join('\n'));
+  }
+
+  Future<void> _export() async {
+    try {
+      final stamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
+      final file = await exportFile('explore_journal_log_$stamp.txt');
+      await file.writeAsString(LogBuffer.exportText());
+      if (mounted) await shareFile(context, file);
+    } catch (e, st) {
+      if (!mounted) return;
+      showFailure(context,
+          action: '导出日志', error: e, stack: st, onRetry: _export);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final s = ref.watch(settingsProvider);
-    final n = ref.read(settingsProvider.notifier);
-    final filtered = _filter.isEmpty
-        ? _entries
-        : _entries
-            .where((e) =>
-                e.message.toLowerCase().contains(_filter.toLowerCase()))
-            .toList();
+    final all = LogBuffer.snapshot();
+    final wanted = _filter.toLowerCase();
+    final shown = [
+      for (final e in all)
+        if (e.message.toLowerCase().contains(wanted)) e,
+    ];
+    const mono = TextStyle(fontSize: 12, fontFamily: 'monospace', height: 1.3);
     return Scaffold(
       appBar: AppBar(
-        title: const Text('调试面板',
-            style: TextStyle(fontWeight: FontWeight.w700)),
+        title: const Text('调试面板'),
         actions: [
           IconButton(
             icon: const Icon(Icons.share_outlined),
             tooltip: '导出日志',
-            onPressed: _entries.isEmpty ? null : _exportLogs,
+            onPressed: all.isEmpty ? null : _export,
           ),
           IconButton(
             icon: const Icon(Icons.delete_outline),
-            tooltip: '清空缓冲区',
-            onPressed: _entries.isEmpty
-                ? null
-                : () {
-                    LogBuffer.clear();
-                    _onChange();
-                  },
+            tooltip: '清空日志',
+            onPressed: all.isEmpty ? null : LogBuffer.clear,
           ),
         ],
       ),
-      body: Column(
+      body: ListView.builder(
+        controller: _scroll,
+        itemCount: shown.length + 1,
+        itemBuilder: (_, i) {
+          if (i == 0) return _head(all.length, shown.length, mono);
+          final e = shown[i - 1];
+          return Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+            child: SelectableText(
+                '${DateFormat('HH:mm:ss.SSS').format(e.time)}  ${e.message}',
+                style: mono),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _head(int all, int shown, TextStyle mono) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SwitchListTile(
-            secondary: const Icon(Icons.bug_report_outlined),
             title: const Text('调试模式'),
-            subtitle: const Text(
-                '开启后地图上的 sim 面板永久可见（release build 也是）'),
-            value: s.debugMode,
-            onChanged: (v) => n.update((p) => p.copyWith(debugMode: v)),
+            subtitle: const Text('地图上多一个模拟行走的面板，开始收日志'),
+            value: ref.watch(settingsProvider.select((s) => s.debugMode)),
+            onChanged: (on) => ref
+                .read(settingsProvider.notifier)
+                .update((p) => p.copyWith(debugMode: on)),
           ),
-          _FogDiagnostics(),
+          ListTile(
+            title: const Text('数一数各图层的迷雾'),
+            subtitle: _layers.isEmpty ? null : Text(_layers, style: mono),
+            trailing: const Icon(Icons.refresh_rounded),
+            onTap: _count,
+          ),
           SwitchListTile(
-            secondary: const Icon(Icons.vertical_align_bottom_rounded),
-            title: const Text('自动滚动到底部'),
-            value: _autoScroll,
-            onChanged: (v) => setState(() => _autoScroll = v),
+            title: const Text('来了新日志就滚到底'),
+            value: _follow,
+            onChanged: (on) => setState(() => _follow = on),
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
             child: TextField(
-              decoration: const InputDecoration(
-                isDense: true,
-                prefixIcon: Icon(Icons.filter_alt_outlined, size: 18),
-                hintText: '过滤（子串，大小写不敏感）',
-                border: OutlineInputBorder(),
+              decoration: InputDecoration(
+                prefixIcon: const Icon(Icons.filter_alt_outlined),
+                labelText: '只看包含这几个字的',
+                helperText: '共 $all 条，显示 $shown 条',
+                border: const OutlineInputBorder(),
               ),
               onChanged: (v) => setState(() => _filter = v),
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(
-              children: [
-                Text('共 ${_entries.length} 条 · 显示 ${filtered.length}',
-                    style: TextStyle(
-                        fontSize: 11,
-                        color: Theme.of(context).hintColor)),
-              ],
-            ),
-          ),
-          const Divider(height: 12),
-          Expanded(
-            child: filtered.isEmpty
-                ? const Center(child: Text('暂无日志'))
-                : ListView.builder(
-                    controller: _scroll,
-                    itemCount: filtered.length,
-                    itemBuilder: (_, i) {
-                      final e = filtered[i];
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 2),
-                        child: SelectableText(
-                          '${_fmtTime(e.time)}  ${e.message}',
-                          style: const TextStyle(
-                              fontSize: 11,
-                              fontFamily: 'monospace',
-                              height: 1.3),
-                        ),
-                      );
-                    },
-                  ),
-          ),
         ],
-      ),
-    );
-  }
-
-  String _fmtTime(DateTime t) {
-    String two(int x) => x.toString().padLeft(2, '0');
-    String three(int x) => x.toString().padLeft(3, '0');
-    return '${two(t.hour)}:${two(t.minute)}:${two(t.second)}.${three(t.millisecond)}';
-  }
-
-  Future<void> _exportLogs() async {
-    try {
-      final dir = await getTemporaryDirectory();
-      final ts = DateTime.now()
-          .toIso8601String()
-          .replaceAll(':', '-')
-          .split('.')
-          .first;
-      final f = File(p.join(dir.path, 'explore_journal_log_$ts.txt'));
-      await f.writeAsString(LogBuffer.exportText());
-      await Share.shareXFiles([XFile(f.path)],
-          subject: 'Explore Journal log');
-    } catch (e, st) {
-      if (!mounted) return;
-      showFailure(context,
-          action: '导出日志', error: e, stack: st, onRetry: _exportLogs);
-    }
-  }
-}
-
-/// Fog / recording snapshot + a one-shot "fire test reveal" button.
-/// Lets the user prove whether (a) recording is firing samples, (b) writes
-/// land in DB, (c) the renderer reads them back.
-class _FogDiagnostics extends ConsumerStatefulWidget {
-  @override
-  ConsumerState<_FogDiagnostics> createState() => _FogDiagnosticsState();
-}
-
-class _FogDiagnosticsState extends ConsumerState<_FogDiagnostics> {
-  int? _tiles;
-  int? _bits;
-  String? _lastAction;
-
-  Future<void> _refresh() async {
-    final db = ref.read(dbProvider);
-    final layers = await db.allLayers();
-    final layerIds =
-        layers.where((l) => l.visible).map((l) => l.id).toList();
-    final rows = await db.fogTilesForLayers(layerIds, FogEngine.tileZoom);
-    int bits = 0;
-    for (final r in rows) {
-      for (final byte in r.bitmap) {
-        var v = byte;
-        while (v != 0) {
-          v &= v - 1;
-          bits++;
-        }
-      }
-    }
-    if (!mounted) return;
-    setState(() {
-      _tiles = rows.length;
-      _bits = bits;
-    });
-  }
-
-  Future<void> _fireTestReveal() async {
-    final pos = ref.read(currentDisplayPositionProvider);
-    if (pos == null) {
-      setState(() => _lastAction = '失败：当前没有位置 — 先在地图等定位');
-      return;
-    }
-    final fog = ref.read(fogEngineProvider);
-    final settings = ref.read(settingsProvider);
-    final layerId = ref.read(effectiveActiveLayerIdProvider);
-    try {
-      // 100m radius — big enough to be visible at any reasonable zoom.
-      await fog.revealPoint(
-        lat: pos.lat,
-        lng: pos.lng,
-        radiusMeters: 100,
-        layerId: layerId,
       );
-      ref.read(fogRefreshProvider.notifier).state++;
-      setState(() => _lastAction =
-          '✓ 在 (${pos.lat.toStringAsFixed(5)}, ${pos.lng.toStringAsFixed(5)}) layer=$layerId 写入 100m 半径'
-          '\n  → 回地图看应该立刻有一圈清除');
-      await _refresh();
-    } catch (e, st) {
-      setState(() => _lastAction = '✗ 写入失败：$e');
-      debugPrint('[Debug] revealPoint failed: $e\n$st');
-    }
-    // Touch settings so the analyzer doesn't whine; harmless.
-    settings.toString();
-  }
-
-  Future<void> _listLayers() async {
-    final db = ref.read(dbProvider);
-    final layers = await db.allLayers();
-    final active = ref.read(activeLayerIdProvider);
-    final lines = layers
-        .map((l) =>
-            '  id=${l.id} ${l == layers.first ? '★' : ' '} name="${l.name}" visible=${l.visible}${l.id == active ? ' (active)' : ''}')
-        .join('\n');
-    setState(() => _lastAction = '图层（active=$active）：\n$lines');
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Container(
-      margin: const EdgeInsets.all(12),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: cs.outline.withValues(alpha: 0.2)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(children: [
-            Icon(Icons.cloud_outlined, size: 16, color: cs.primary),
-            const SizedBox(width: 6),
-            const Text('迷雾 / 录制诊断',
-                style: TextStyle(fontWeight: FontWeight.w600)),
-            const Spacer(),
-            IconButton(
-              icon: const Icon(Icons.refresh, size: 18),
-              tooltip: '刷新',
-              onPressed: _refresh,
-            ),
-          ]),
-          const SizedBox(height: 4),
-          Text(
-            _tiles == null
-                ? '未刷新'
-                : 'fog_tile 行数：$_tiles · 已亮像素：$_bits',
-            style: const TextStyle(
-                fontFamily: 'monospace', fontSize: 12),
-          ),
-          const SizedBox(height: 8),
-          Wrap(spacing: 8, runSpacing: 6, children: [
-            OutlinedButton.icon(
-              icon: const Icon(Icons.list_alt, size: 16),
-              label: const Text('看图层状态'),
-              onPressed: _listLayers,
-            ),
-            OutlinedButton.icon(
-              icon: const Icon(Icons.flare_outlined, size: 16),
-              label: const Text('在当前位置写一个 100m 测试点'),
-              onPressed: _fireTestReveal,
-            ),
-          ]),
-          if (_lastAction != null) ...[
-            const SizedBox(height: 8),
-            SelectableText(
-              _lastAction!,
-              style: const TextStyle(
-                  fontFamily: 'monospace',
-                  fontSize: 11,
-                  height: 1.4),
-            ),
-          ],
-          const SizedBox(height: 6),
-          Text(
-            '提示：录制时每个 GPS 采样只点亮 1 个 ~9m 像素（仿世界迷雾）。'
-            '在 zoom < 15 时一个像素是亚像素的，看不到；放大到 17+ 才能看到单点。'
-            '想看连续轨迹得多走几步累积。',
-            style: TextStyle(
-                fontSize: 11,
-                color: cs.onSurfaceVariant,
-                height: 1.4),
-          ),
-        ],
-      ),
-    );
-  }
 }

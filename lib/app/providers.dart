@@ -37,8 +37,10 @@ import '../services/geo/learned_regions.dart';
 import '../services/leaderboard/leaderboard_service.dart';
 import '../services/leaderboard/leaderboard_sync.dart';
 import '../services/visits/visit_engine.dart';
+import 'device_controller.dart' show deviceProvider;
 import 'package:shared_preferences/shared_preferences.dart';
 
+export 'device_controller.dart' show deviceProvider;
 final prefsStoreProvider = Provider((_) => PrefsStore());
 
 /// Read-only "memory / 回忆" mode. ON for web (the web build is a viewer, not a
@@ -135,7 +137,8 @@ final dbProvider = Provider<AppDb>((ref) {
 final fogEngineProvider =
     Provider<FogEngine>((ref) => FogEngine(ref.watch(dbProvider)));
 
-final locationServiceProvider = Provider((ref) => LocationService());
+final locationServiceProvider = Provider((ref) =>
+    LocationService(isGcj02: () => ref.read(deviceProvider).gpsIsGcj02));
 
 final aiServiceProvider = Provider((ref) => AiService());
 
@@ -608,37 +611,46 @@ class GroupLifecycle with WidgetsBindingObserver {
 
 final layersProvider = StreamProvider((ref) => ref.watch(dbProvider).watchLayers());
 
-/// Raw stored value — defaults to 1 (id of the auto-created default layer
-/// on a fresh DB). Callers should normally read [effectiveActiveLayerId]
-/// instead, which auto-corrects when the stored value points at a
-/// nonexistent / hidden layer.
-final activeLayerIdProvider = StateProvider<int>((ref) => 1);
+/// 选中的图层（uuid），没选过是 null。要知道往哪层写，读 [effectiveActiveLayerIdProvider]。
+final activeLayerProvider =
+    StateNotifierProvider<ActiveLayerNotifier, String?>(
+        ActiveLayerNotifier.new);
 
-/// The "real" active layer id used by recording + manual reveal. If the
-/// stored [activeLayerIdProvider] points at a layer that:
-///   * doesn't exist (e.g. user deleted it, or had a stale default from
-///     before they created their own layer), OR
-///   * exists but is currently invisible (so its fog wouldn't render),
-/// this provider falls back to the first **visible** layer's id. This
-/// fixes a long-standing bug where recording was silently writing to
-/// layer id=1 while only layer id=10 was actually visible — the fog
-/// existed in DB but never appeared.
+/// 选择存在这台设备自己的键下，不进会同步的 `AppSettings`：车机录进「自驾」，手机照旧录它
+/// 自己的。
+class ActiveLayerNotifier extends StateNotifier<String?> {
+  ActiveLayerNotifier(this._ref) : super(null) {
+    ready = _load();
+  }
+  final Ref _ref;
+
+  static const kActiveLayer = 'device.active_layer';
+
+  /// 图层和上次的选择都读出来了。写轨迹之前先等它：没读完时只能当作默认图层。
+  late final Future<void> ready;
+
+  Future<void> _load() async {
+    await _ref.read(layersProvider.future);
+    final p = await SharedPreferences.getInstance();
+    if (mounted) state ??= p.getString(kActiveLayer);
+  }
+
+  Future<void> select(TrackLayer layer) async {
+    state = layer.uuid;
+    final p = await SharedPreferences.getInstance();
+    await p.setString(kActiveLayer, layer.uuid);
+  }
+}
+
+/// 新内容记到哪个图层：选中的那层；它没了，或者藏起来了（记了也看不见），就用第一个看得见的。
 final effectiveActiveLayerIdProvider = Provider<int>((ref) {
-  final raw = ref.watch(activeLayerIdProvider);
-  final layersAsync = ref.watch(layersProvider);
-  // Explicit type — otherwise the orElse callback's return type is `dynamic`,
-  // which makes `layers.firstWhere(... orElse: () => layers.first)` blow up
-  // at runtime with "() => dynamic is not a subtype of (() => TrackLayer)?".
-  final List<TrackLayer> layers = layersAsync.maybeWhen(
-    data: (rows) => rows,
-    orElse: () => const <TrackLayer>[],
-  );
-  if (layers.isEmpty) return raw;
-  if (layers.any((l) => l.id == raw && l.visible)) return raw;
-  // Prefer first visible; if none visible, first existing.
-  final firstVisible =
-      layers.firstWhere((l) => l.visible, orElse: () => layers.first);
-  return firstVisible.id;
+  final chosen = ref.watch(activeLayerProvider) ?? kDefaultLayerUuid;
+  final layers = ref.watch(layersProvider).valueOrNull ?? const <TrackLayer>[];
+  final shown = layers.where((l) => l.visible);
+  final layer = shown.where((l) => l.uuid == chosen).firstOrNull ??
+      shown.firstOrNull ??
+      layers.firstOrNull;
+  return layer?.id ?? 1;
 });
 
 /// Counter that bumps whenever fog tiles are written; used to invalidate cache.

@@ -1,9 +1,16 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 import '../../models/models.dart';
+import '../device/device_bridge.dart';
+import 'car_track.dart';
+import 'gps_fix.dart';
+import 'recorder_log.dart';
 import 'sample_buffer.dart';
 
 /// Cross-isolate, persisted flag: were we recording when the process last
@@ -28,8 +35,41 @@ const String kStopRecordingButtonId = 'stop_recording';
 /// 靠 `cmd` 键区分：样本没有 `cmd`，命令没有 lat/lng）。
 const String kStoppedFromNotification = 'stopped_from_notification';
 
+/// 录制服务起来了。多半是界面自己叫起来的；车机上也可能是原生的定时检查拉起来的，界面开着
+/// 也不知道，得告诉它一声。
+const String kServiceStarted = 'service_started';
+
+/// 界面来问录制近况时的命令名，答复也用它，见 [BackgroundLocation.status]。
+const String _kStatus = 'status';
+
 class _LocationTaskHandler extends TaskHandler {
-  StreamSubscription<Position>? _sub;
+  StreamSubscription<Object>? _sub;
+
+  /// 车机走自己的一套：直接读 GPS，点先过 [CarTrack]。手机上为空。
+  CarTrack? _car;
+  GpsFix? _lastFix;
+
+  /// 收到的原始定位数、记下来的点数，给设备信息页看。
+  int _fixes = 0, _written = 0;
+
+  /// 录了多久、距上一个车机定位多久。不看系统钟：车机刚上电时它常停在旧日期，校时一跳就
+  /// 差出几年。
+  final Stopwatch _running = Stopwatch()..start(),
+      _sinceFix = Stopwatch()..start();
+
+  /// [onStart] 走完了没有。在那之前还不知道是不是车机，也不知道该不该录。
+  bool _ready = false;
+
+  /// 已经记过「丢星」、还没等到恢复。
+  bool _lost = false;
+
+  /// 服务开着，却一个点也拿不到的原因，写在通知上。来了定位就清掉。
+  String? _problem;
+  static const _noPermission = '没有定位权限，点开应用重新允许';
+  static const _switchedOff = '系统的定位开关关着，打开就接着记';
+
+  /// 录着的时候被改成了大概位置：点照样来，误差一两公里，一段也画不出来。
+  bool _rough = false;
   RecordingMode _mode = RecordingMode.balanced;
 
   /// When we last forwarded a fix. The repeat-event watchdog uses this to
@@ -53,8 +93,10 @@ class _LocationTaskHandler extends TaskHandler {
   /// churn cancel/subscribe every 9 s heartbeat.
   DateTime _lastResub = DateTime.fromMillisecondsSinceEpoch(0);
 
-  /// Last time we refreshed the notification line (最后定位 HH:mm).
+  /// Last time we refreshed the notification line (最后定位 HH:mm), and the
+  /// problem it showed.
   DateTime _lastNotifUpdate = DateTime.fromMillisecondsSinceEpoch(0);
+  String? _shownProblem;
 
   /// Stationary detection. `distanceFilter` silences the passive stream
   /// when the user stops moving, which the stall watchdog then read as a
@@ -81,16 +123,32 @@ class _LocationTaskHandler extends TaskHandler {
         await FlutterForegroundTask.getData<bool>(key: _kRecordingFlagKey) ??
             false;
     if (starter != TaskStarter.developer && !wasRecording) {
-      await FlutterForegroundTask.stopService();
-      return;
+      // 车机上由开机广播或定时检查拉起来的：开关开着、这次用车没手动停过就开始记。
+      if (!await DeviceBridge.mayAutoRecord()) {
+        await FlutterForegroundTask.stopService();
+        return;
+      }
+      await FlutterForegroundTask.saveData(
+          key: _kRecordingFlagKey, value: true);
     }
+    RecorderLog.add(starter == TaskStarter.developer ? '开始记录' : '自动恢复记录');
     // Recover the mode the UI last pushed, so a service auto-restarted by
     // the OS keeps the user's chosen accuracy.
     final saved = await FlutterForegroundTask.getData<int>(key: 'rec_mode');
     if (saved != null && saved >= 0 && saved < RecordingMode.values.length) {
       _mode = RecordingMode.values[saved];
     }
-    await _startStream();
+    await _startStream(reload: true);
+    _ready = true;
+    FlutterForegroundTask.sendDataToMain({'cmd': kServiceStarted});
+  }
+
+  Future<void> _loadDevice() async {
+    final p = await SharedPreferences.getInstance();
+    await p.reload(); // 界面在另一个 isolate 里改的
+    _car = p.getBool('device.car') == true
+        ? CarTrack(gcj02: p.getBool('device.gcj02') == true)
+        : null;
   }
 
   LocationSettings _settings() {
@@ -128,6 +186,7 @@ class _LocationTaskHandler extends TaskHandler {
   /// logic in FogLayer — that's how far-apart points got joined by a long
   /// false line.
   void _emit(Position pos) {
+    _problem = null;
     _lastFixAt = DateTime.now();
     _stallPolls = 0;
     final prev = _lastMovedPos;
@@ -138,30 +197,105 @@ class _LocationTaskHandler extends TaskHandler {
       _lastMovedPos = pos;
       _lastMovedAt = _lastFixAt;
     }
-    final sample = <String, dynamic>{
+    _fixes++;
+    _record({
       'lat': pos.latitude,
       'lng': pos.longitude,
       'accuracy': pos.accuracy,
       'altitude': pos.altitude,
       'speed': pos.speed,
       'timeMs': pos.timestamp.millisecondsSinceEpoch,
-    };
-    // Live update for the UI when the app is open…
-    FlutterForegroundTask.sendDataToMain(sample);
-    // …and a durable copy so a fix taken while the main isolate is
-    // suspended (screen off) or absent (boot-resumed service) survives to
-    // be ingested into the DB next time the app runs.
-    SampleBuffer.append(sample);
+    });
   }
 
-  Future<void> _startStream() async {
+  void _record(Map<String, dynamic> sample) {
+    _written++;
+    // 点的身份从这里就定下：界面实时收到的和文件里留的是同一个点，入库后用户擦掉了它，
+    // 再收文件时才认得出来。
+    sample['uuid'] = const Uuid().v4();
+    // 先落盘，再告诉界面。界面没开着、没跟上时都从文件里补，它去收的时候，已经听说过的点
+    // 必须都在里面。
+    SampleBuffer.append(sample)
+        .then((_) => FlutterForegroundTask.sendDataToMain(sample));
+  }
+
+  void _onCarFix(CarTrack car, GpsFix fix) {
+    _problem = null;
+    if (_lost || _fixes == 0) {
+      RecorderLog.add('${_fixes == 0 ? '首次定位' : '重新定位'}，'
+          '等了 ${_sinceFix.elapsed.inSeconds} 秒');
+      _lost = false;
+    }
+    _sinceFix.reset();
+    _fixes++;
+    _lastFix = fix;
+    _lastFixAt = DateTime.now();
+    final slept = car.sleeps;
+    final points = car.add(fix);
+    points.forEach(_record);
+    if (points.isEmpty) {
+      if (car.placed(fix) case final at?) {
+        FlutterForegroundTask.sendDataToMain({
+          'live': true,
+          'lat': at.lat,
+          'lng': at.lng,
+          'accuracy': at.accuracy,
+          'timeMs': at.timeMs,
+        });
+      }
+    }
+    if (car.sleeps > slept) RecorderLog.add('车机睡醒，另起一段');
+  }
+
+  Future<void> _starting = Future.value();
+
+  /// （重新）订阅定位。排队执行：服务刚起来时 [onStart] 和界面发来的档位几乎同时到，两边
+  /// 各订一次就会同时开着两路定位，而且有一路再也没人能关。
+  Future<void> _startStream({bool reload = false}) =>
+      _starting = _starting.then((_) async {
+        if (reload) await _loadDevice();
+        await _subscribe();
+      }).catchError((Object e) {
+        // 一次没订上不能堵住后面的，心跳会再试。
+        RecorderLog.add('打不开定位：$e');
+      });
+
+  Future<void> _subscribe() async {
     await _sub?.cancel();
+    _sub = null;
+    _problem = null;
+    final car = _car;
+    if (car != null) {
+      _sub = gpsFixes(onSwitch: (on) => _problem = on ? null : _switchedOff)
+          .listen((fix) => _onCarFix(car, fix), onError: (Object e) {
+        _problem = switch (e) {
+          PlatformException(code: 'permission') => _noPermission,
+          PlatformException(code: 'missing') => '这台设备没有 GPS',
+          _ => '读不到 GPS：$e',
+        };
+        // 放掉这一路，下次心跳重试：权限给回来了马上接着记。
+        _sub?.cancel();
+        _sub = null;
+      }, cancelOnError: true);
+      return;
+    }
+    try {
+      _rough = await Geolocator.getLocationAccuracy() ==
+          LocationAccuracyStatus.reduced;
+    } catch (_) {
+      // 没有权限时问不出来，下面订阅会报。
+    }
     _sub = Geolocator.getPositionStream(locationSettings: _settings()).listen(
       _emit,
       // A stream error (provider hiccup, transient GMS failure) used to
       // kill recording permanently because nothing resubscribed. Now we
       // tear down and let the next repeat-event watchdog bring it back.
       onError: (Object e) {
+        _problem = switch (e) {
+          PermissionDeniedException() => _noPermission,
+          LocationServiceDisabledException() => _switchedOff,
+          _ => null,
+        };
         _sub?.cancel();
         _sub = null;
       },
@@ -181,7 +315,16 @@ class _LocationTaskHandler extends TaskHandler {
   /// passive stream has gone quiet for too long.
   @override
   void onRepeatEvent(DateTime timestamp) {
-    if (_sub == null) _startStream();
+    if (_sub == null) _startStream(reload: true);
+    if (_car case final car?) {
+      // 车机不做下面的主动补定位：没有网络定位可退，GPS 自己会恢复，断流由 GpsSource 看着。
+      if (!_lost && _fixes > 0 && _sinceFix.elapsed.inSeconds >= 60) {
+        _lost = true;
+        RecorderLog.add('一分钟没有定位');
+      }
+      _refreshNotification(car.parked ? ' · 停车中' : '');
+      return;
+    }
     // Stall threshold: a couple of expected intervals, with a floor so we
     // don't hammer GPS in high-performance mode. If the stream is healthy
     // and the user is moving, this never fires (the stream keeps _lastFixAt
@@ -203,21 +346,33 @@ class _LocationTaskHandler extends TaskHandler {
         _startStream();
       }
     }
-    // 通知行显示最后定位时间 —— 锁屏丢定位从"玄学"变成一眼可诊断：
-    // 下拉通知就知道后台最后一次定位是什么时候。每分钟刷一次。
-    if (now.difference(_lastNotifUpdate) >= const Duration(minutes: 1)) {
-      _lastNotifUpdate = now;
-      final fix = _lastFixAt.millisecondsSinceEpoch == 0
-          ? '等待定位…'
-          : '最后定位 ${_lastFixAt.hour.toString().padLeft(2, '0')}:'
-              '${_lastFixAt.minute.toString().padLeft(2, '0')}';
-      FlutterForegroundTask.updateService(
-        notificationTitle: 'Explore Journal 正在记录',
-        notificationText:
-            '${_mode.label} 模式 · $fix${_forceLm ? ' · GPS 直连' : ''}'
-            '${stationary ? ' · 静止省电' : ''}',
-      );
+    _refreshNotification(
+        '${_forceLm ? ' · GPS 直连' : ''}${stationary ? ' · 静止省电' : ''}');
+  }
+
+  /// 通知行显示最后定位时间 —— 锁屏丢定位从"玄学"变成一眼可诊断：
+  /// 下拉通知就知道后台最后一次定位是什么时候。每分钟刷一次；记不了了、又能记了，马上改。
+  void _refreshNotification(String suffix) {
+    final problem =
+        _problem ?? (_rough ? '只给了大概位置，画不出轨迹。点开应用，改成确切的' : null);
+    final now = DateTime.now();
+    if (problem != _shownProblem) {
+      RecorderLog.add(problem == null ? '又能记了' : '记不了了：$problem');
+    } else if (now.difference(_lastNotifUpdate) < const Duration(minutes: 1)) {
+      return;
     }
+    _shownProblem = problem;
+    _lastNotifUpdate = now;
+    final fix = _lastFixAt.millisecondsSinceEpoch == 0
+        ? '等待定位…'
+        : '最后定位 ${_lastFixAt.hour.toString().padLeft(2, '0')}:'
+            '${_lastFixAt.minute.toString().padLeft(2, '0')}';
+    FlutterForegroundTask.updateService(
+      notificationTitle:
+          problem == null ? 'Explore Journal 正在记录' : '轨迹没有在记了',
+      notificationText: problem ??
+          '${_car == null ? '${_mode.label} 模式 · ' : ''}$fix$suffix',
+    );
   }
 
   /// 通知上的按钮。**跑在后台 isolate 里**——这里拿不到 Riverpod 容器，
@@ -236,6 +391,7 @@ class _LocationTaskHandler extends TaskHandler {
     await FlutterForegroundTask.saveData(
         key: _kRecordingFlagKey, value: false);
     FlutterForegroundTask.sendDataToMain({'cmd': kStoppedFromNotification});
+    await DeviceBridge.markStopped();
     await _sub?.cancel();
     _sub = null;
     await FlutterForegroundTask.stopService();
@@ -292,23 +448,45 @@ class _LocationTaskHandler extends TaskHandler {
 
   @override
   void onReceiveData(Object data) {
-    if (data is Map && data['cmd'] == 'setMode') {
-      final idx = data['mode'] as int?;
-      if (idx != null) {
+    if (data is! Map) return;
+    switch (data['cmd']) {
+      case 'setMode':
+        final idx = data['mode'] as int?;
+        if (idx == null) return;
         _mode = RecordingMode.values[idx];
         // Persist so an OS-restarted service recovers the right mode.
         FlutterForegroundTask.saveData(key: 'rec_mode', value: idx);
-        _startStream();
-      }
+        // 车机固定一秒一个点，换档位用不着重开 GPS（一重开就要重新找星）。
+        if (_ready && _car == null) _startStream();
+      case 'reload':
+        if (_ready) _startStream(reload: true);
+      case _kStatus:
+        final car = _car, fix = _lastFix;
+        FlutterForegroundTask.sendDataToMain({
+          'cmd': _kStatus,
+          'runningMs': _running.elapsedMilliseconds,
+          'source': car != null
+              ? 'GPS 直读，每秒一次'
+              : '系统定位${_forceLm ? '（GPS 直连）' : ''}，${_mode.label}档',
+          'fixes': _fixes,
+          'written': _written,
+          if (_lastFixAt.millisecondsSinceEpoch > 0)
+            'lastFixMs': _lastFixAt.millisecondsSinceEpoch,
+          if (fix != null) ...{
+            'satellites': fix.satellites,
+            'accuracy': fix.accuracy,
+            'hasSpeed': fix.speed != null,
+            'hasHeading': fix.heading != null,
+            'clockSkewMs': fix.systemBootMs - (fix.timeMs - fix.elapsedMs),
+          },
+          if (car != null) ...{
+            'sleeps': car.sleeps,
+            'rejected': car.rejected,
+            'parked': car.parked,
+          },
+        });
     }
   }
-
-  @override
-  void onNotificationPressed() {
-    FlutterForegroundTask.launchApp('/map');
-  }
-  @override
-  void onNotificationDismissed() {}
 }
 
 /// UI-side helper that manages the foreground service lifecycle.
@@ -326,7 +504,7 @@ class BackgroundLocation {
       defaultTargetPlatform == TargetPlatform.android ||
       defaultTargetPlatform == TargetPlatform.iOS;
 
-  static void init() {
+  static void init({bool car = false}) {
     if (_initialized || !supported) return;
     _initialized = true;
     FlutterForegroundTask.init(
@@ -341,7 +519,11 @@ class BackgroundLocation {
         showNotification: true,
         playSound: false,
       ),
-      foregroundTaskOptions: ForegroundTaskOptions(
+      foregroundTaskOptions: _taskOptions(car),
+    );
+  }
+
+  static ForegroundTaskOptions _taskOptions(bool car) => ForegroundTaskOptions(
         // Heartbeat for the keep-alive watchdog in onRepeatEvent. 9 s is
         // frequent enough to revive a stalled stream / pull a fresh fix
         // soon after a Doze cycle, without waking GPS too often itself.
@@ -356,32 +538,32 @@ class BackgroundLocation {
         // Hold a partial wakelock so onRepeatEvent + the GPS callbacks keep
         // firing while the screen is off — without this the foreground
         // service stays alive but its CPU work is deferred during Doze.
-        allowWakeLock: true,
+        // 车机上绝不能拿：熄火后它会拦着主机睡觉，把蓄电池耗光。
+        allowWakeLock: !car,
         // No Wi-Fi lock: GPS recording needs no network, and holding the
         // radio out of its power-save state all night was pure drain.
         allowWifiLock: false,
-      ),
-    );
-  }
+      );
 
-  static Future<bool> requestPermissions() async {
-    if (!supported) return false;
-    final notif = await FlutterForegroundTask.checkNotificationPermission();
-    if (notif != NotificationPermission.granted) {
-      await FlutterForegroundTask.requestNotificationPermission();
-    }
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      if (!await FlutterForegroundTask.isIgnoringBatteryOptimizations) {
-        await FlutterForegroundTask.requestIgnoreBatteryOptimization();
+  /// 不给通知权限也照样能记，所以要不到、系统里根本没有这个页面，都不能拦着录制开始。省电
+  /// 白名单不在这里要：头一次录制时会领着去权限页，那里说得清为什么。
+  static Future<void> _askToNotify() async {
+    try {
+      final notif = await FlutterForegroundTask.checkNotificationPermission();
+      if (notif != NotificationPermission.granted) {
+        await FlutterForegroundTask.requestNotificationPermission();
       }
+    } catch (e) {
+      debugPrint('[Recording] permission prompt unavailable: $e');
     }
-    return true;
   }
 
-  static Future<void> start(RecordingMode mode) async {
+  /// [resuming] 是接着上一段录，不是用户刚点的，不弹窗问东西：没人答就一直接不上。
+  static Future<void> start(RecordingMode mode,
+      {bool car = false, bool resuming = false}) async {
     if (!supported) return;
-    init();
-    await requestPermissions();
+    init(car: car);
+    if (!car && !resuming) await _askToNotify(); // 车机没有这个权限可要
     // Persist BEFORE startService so the service's onStart sees a true flag
     // (and so a later OS restart knows to resume).
     await FlutterForegroundTask.saveData(
@@ -397,6 +579,7 @@ class BackgroundLocation {
       await FlutterForegroundTask.updateService(
         notificationTitle: 'Explore Journal 正在记录',
         notificationText: '${mode.label} 模式 · 点击返回应用',
+        notificationIcon: _notificationIcon,
         notificationButtons: _notificationButtons,
       );
       return;
@@ -404,6 +587,7 @@ class BackgroundLocation {
     await FlutterForegroundTask.startService(
       notificationTitle: 'Explore Journal 正在记录',
       notificationText: '${mode.label} 模式 · 点击返回应用',
+      notificationIcon: _notificationIcon,
       notificationButtons: _notificationButtons,
       callback: backgroundCallback,
     );
@@ -421,14 +605,53 @@ class BackgroundLocation {
     NotificationButton(id: kStopRecordingButtonId, text: '停止记录'),
   ];
 
+  /// 清单里登记的那个小图标。不指定就用应用图标，它是一整块方的，在状态栏上只剩一个白方块。
+  static const _notificationIcon =
+      NotificationIcon(metaDataName: 'com.explorejournal.RECORD_ICON');
+
   static Future<void> stop() async {
     if (!supported) return;
     // Clear the flag first so an OS restart racing with our stop won't
     // resume a recording the user just ended.
     await FlutterForegroundTask.saveData(
         key: _kRecordingFlagKey, value: false);
+    await DeviceBridge.markStopped();
     if (await FlutterForegroundTask.isRunningService) {
       await FlutterForegroundTask.stopService();
+    }
+    await RecorderLog.add('停止记录');
+  }
+
+  /// 改当车机或手机用。唤醒锁和定位方式都是服务起步时定的，正在录就带着新选项重起一次。
+  static Future<void> switchDevice({required bool car}) async {
+    if (!await isServiceRunning()) return;
+    await FlutterForegroundTask.updateService(
+        foregroundTaskOptions: _taskOptions(car));
+    await FlutterForegroundTask.restartService();
+  }
+
+  /// 坐标系的设置变了，让正在跑的录制重新读一遍。
+  static void reload() {
+    if (supported) FlutterForegroundTask.sendDataToTask({'cmd': 'reload'});
+  }
+
+  /// 问录制服务近况。没在录、或者两秒没回话时为空。
+  static Future<Map<String, dynamic>?> status() async {
+    if (!await isServiceRunning()) return null;
+    final reply = Completer<Map<String, dynamic>?>();
+    void onData(Object data) {
+      if (data is Map && data['cmd'] == _kStatus && !reply.isCompleted) {
+        reply.complete({for (final e in data.entries) '${e.key}': e.value});
+      }
+    }
+
+    FlutterForegroundTask.addTaskDataCallback(onData);
+    try {
+      FlutterForegroundTask.sendDataToTask({'cmd': _kStatus});
+      return await reply.future
+          .timeout(const Duration(seconds: 2), onTimeout: () => null);
+    } finally {
+      FlutterForegroundTask.removeTaskDataCallback(onData);
     }
   }
 

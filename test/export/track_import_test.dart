@@ -1,20 +1,27 @@
 import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:io';
 
 import 'package:archive/archive.dart';
-import 'package:flutter_test/flutter_test.dart';
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/services/export/track_import.dart';
+import 'package:explore_journal/services/fog/fog_cells.dart';
+import 'package:explore_journal/services/fog/fog_engine.dart';
+import 'package:explore_journal/services/location/point_filter.dart';
+import 'package:explore_journal/services/location/track_link.dart';
+import 'package:flutter_test/flutter_test.dart';
 
-/// 解析被搬进 compute() 之后的对等性守卫：同一份 GPX 走「小文件原地解析」和
-/// 「大文件 isolate 解析」两条路，点、分段、时间戳必须逐一相同；KML / KMZ /
-/// GeoJSON / 嗅探路径也要还在。
-void main() {
-  const gpx = '''<?xml version="1.0" encoding="UTF-8"?>
+import '../support/imported.dart';
+
+const _gpx = '''<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata><time>2020-01-01T00:00:00Z</time></metadata>
   <trk><name>morning</name>
     <trkseg>
       <trkpt lat="30.0001" lon="104.0001"><ele>500.5</ele><time>2026-08-20T01:00:00Z</time></trkpt>
-      <trkpt lat="30.0002" lon="104.0002"><ele>501</ele><time>2026-08-20T01:00:10Z</time></trkpt>
+      <trkpt lat="30.0002" lon="104.0002"><ele>501</ele><time>2026-08-20T01:00:10Z</time>
+        <extensions><speed>1.2</speed></extensions></trkpt>
       <trkpt lat="bad" lon="104.0003"></trkpt>
     </trkseg>
     <trkseg>
@@ -23,119 +30,306 @@ void main() {
   </trk>
   <rte>
     <rtept lat="31.0" lon="105.0"></rtept>
-    <rtept lat="31.1" lon="105.1"></rtept>
+    <rtept lat="31.1" lon="105.1"/>
   </rte>
 </gpx>''';
 
-  Uint8List bytesOf(String s) => Uint8List.fromList(utf8.encode(s));
+void main() {
+  final tmp = Directory.systemTemp.createTempSync('ej_import_');
+  tearDownAll(() => tmp.deleteSync(recursive: true));
 
-  void expectSamePoints(
-      List<List<ImportedPoint>> a, List<List<ImportedPoint>> b) {
-    expect(b.length, a.length, reason: 'segment count');
-    for (var s = 0; s < a.length; s++) {
-      expect(b[s].length, a[s].length, reason: 'segment $s length');
-      for (var i = 0; i < a[s].length; i++) {
-        expect(b[s][i].lat, a[s][i].lat);
-        expect(b[s][i].lng, a[s][i].lng);
-        expect(b[s][i].altitude, a[s][i].altitude);
-        expect(b[s][i].time, a[s][i].time);
+  Future<List<List<Fix>>> read(Object content) async =>
+      segmentsOf(await parseTrack(tmp, content));
+
+  group('读文件', () {
+    test('GPX：每个 trkseg 和 rte 一段，坐标坏了的点跳过', () async {
+      final t = await parseTrack(tmp, _gpx, 'morning.gpx');
+      expect(t.name, 'morning');
+      expect(t.pointCount, 5);
+      expect(segmentsOf(t), [
+        [
+          (
+            lat: 30.0001,
+            lng: 104.0001,
+            altitude: 500.5,
+            time: DateTime.utc(2026, 8, 20, 1)
+          ),
+          (
+            lat: 30.0002,
+            lng: 104.0002,
+            altitude: 501.0,
+            time: DateTime.utc(2026, 8, 20, 1, 0, 10)
+          ),
+        ],
+        [
+          (
+            lat: 30.1,
+            lng: 104.1,
+            altitude: null,
+            time: DateTime.utc(2026, 8, 20, 2)
+          ),
+        ],
+        [
+          (lat: 31.0, lng: 105.0, altitude: null, time: null),
+          (lat: 31.1, lng: 105.1, altitude: null, time: null),
+        ],
+      ]);
+    });
+
+    test('带命名空间前缀、带 BOM 的 GPX 一样读', () async {
+      final plain = await read(_gpx);
+      final prefixed = _gpx
+          .replaceAllMapped(
+              RegExp(r'<(/?)(gpx|trk|trkseg|trkpt|ele|time|rte|rtept)\b'),
+              (m) => '<${m[1]}g:${m[2]}')
+          .replaceFirst('xmlns=', 'xmlns:g=');
+      expect(await read(prefixed), plain);
+      expect(await read([0xEF, 0xBB, 0xBF, ...utf8.encode(_gpx)]), plain);
+    });
+
+    test('几兆的文件一块一块读进来，一个点也不错', () async {
+      final b = StringBuffer(
+          '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>成都</name><trkseg>');
+      final want = <Fix>[
+        for (var i = 0; i < 30000; i++)
+          (
+            lat: 30 + i * 1e-5,
+            lng: 104 + i * 1e-5,
+            altitude: i % 7 == 0 ? null : i % 100 / 1,
+            time: DateTime.utc(2026, 8, 20).add(Duration(seconds: i))
+          )
+      ];
+      for (final p in want) {
+        b.write('<trkpt lat="${p.lat}" lon="${p.lng}">'
+            '${p.altitude == null ? '' : '<ele>${p.altitude}</ele>'}'
+            '<time>${p.time!.toIso8601String()}</time></trkpt>');
       }
-    }
-  }
+      b.write('</trkseg></trk></gpx>');
+      expect(b.length, greaterThan(2 << 20));
+      expect((await read('$b')).single, want);
+    });
 
-  test('GPX: trkseg runs + rte become segments, bad points skipped', () async {
-    final t = await TrackImport.parseBytes('morning', '.gpx', bytesOf(gpx));
-    expect(t.name, 'morning');
-    expect(t.segments.length, 3);
-    expect(t.segments[0].length, 2); // the lat="bad" point is dropped
-    expect(t.segments[0][0].lat, 30.0001);
-    expect(t.segments[0][0].lng, 104.0001);
-    expect(t.segments[0][0].altitude, 500.5);
-    expect(t.segments[0][0].time, DateTime.utc(2026, 8, 20, 1));
-    expect(t.segments[1].single.time, DateTime.utc(2026, 8, 20, 2));
-    expect(t.segments[1].single.altitude, isNull);
-    expect(t.segments[2].length, 2);
-    expect(t.segments[2][1].time, isNull);
-    expect(t.pointCount, 5);
-  });
-
-  test('isolate path (big file) parses identically to the inline path',
-      () async {
-    // Repeat the segment until the file is comfortably past the threshold.
-    final sb = StringBuffer(
-        '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>');
-    var i = 0;
-    while (sb.length < TrackImport.kIsolateParseThreshold * 2) {
-      final t = DateTime.utc(2026, 8, 20).add(Duration(seconds: i));
-      sb.write('<trkpt lat="${30 + i * 1e-5}" lon="${104 + i * 1e-5}">'
-          '<ele>${i % 100}</ele><time>${t.toIso8601String()}</time></trkpt>');
-      i++;
-    }
-    sb.write('</trkseg></trk></gpx>');
-    final bytes = bytesOf(sb.toString());
-    expect(bytes.length, greaterThan(TrackImport.kIsolateParseThreshold));
-
-    final viaIsolate = await TrackImport.parseBytes('big', '.gpx', bytes);
-    final inline = TrackImport.parseTrackSegments(<Object>['.gpx', bytes]);
-    expect(viaIsolate.pointCount, i);
-    expectSamePoints(inline, viaIsolate.segments);
-  });
-
-  test('KML LineString / gx:Track / Point', () async {
-    const kml = '''<?xml version="1.0"?>
+    test('KML：LineString、gx:Track、Point 各一段，多边形的边不算路', () async {
+      const kml = '''<?xml version="1.0"?>
 <kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">
 <Document>
   <Placemark><LineString><coordinates>
     104.0,30.0,10 104.1,30.1,20
   </coordinates></LineString></Placemark>
+  <Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>
+    1,1 2,2 3,3 1,1
+  </coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>
   <Placemark><gx:Track>
     <when>2026-08-20T01:00:00Z</when><when>2026-08-20T01:01:00Z</when>
     <gx:coord>105 31 5</gx:coord><gx:coord>105.1 31.1</gx:coord>
   </gx:Track></Placemark>
   <Placemark><Point><coordinates>106,32</coordinates></Point></Placemark>
 </Document></kml>''';
-    final t = await TrackImport.parseBytes('k', '.kml', bytesOf(kml));
-    expect(t.segments.length, 3);
-    expect(t.segments[0][0].lat, 30.0);
-    expect(t.segments[0][0].lng, 104.0);
-    expect(t.segments[0][0].altitude, 10);
-    expect(t.segments[1][0].time, DateTime.utc(2026, 8, 20, 1));
-    expect(t.segments[1][1].altitude, isNull);
-    expect(t.segments[2].single.lat, 32);
+      expect(await read(kml), [
+        [
+          (lat: 30.0, lng: 104.0, altitude: 10.0, time: null),
+          (lat: 30.1, lng: 104.1, altitude: 20.0, time: null),
+        ],
+        [
+          (
+            lat: 31.0,
+            lng: 105.0,
+            altitude: 5.0,
+            time: DateTime.utc(2026, 8, 20, 1)
+          ),
+          (
+            lat: 31.1,
+            lng: 105.1,
+            altitude: null,
+            time: DateTime.utc(2026, 8, 20, 1, 1)
+          ),
+        ],
+        [(lat: 32.0, lng: 106.0, altitude: null, time: null)],
+      ]);
+    });
+
+    test('一条线的坐标比一次读进来的还长，断开处的数字不会被切成两半', () async {
+      final want = [
+        for (var i = 0; i < 20000; i++) (30 + i * 1e-6, 104.123456 + i * 1e-6)
+      ];
+      final kml = '<kml><LineString><coordinates>'
+          '${want.map((p) => '${p.$2},${p.$1}').join('\n')}'
+          '</coordinates></LineString></kml>';
+      final got = (await read(kml)).single;
+      expect([for (final p in got) (p.lat, p.lng)], want);
+    });
+
+    test('KMZ：读里面的 doc.kml', () async {
+      const kml =
+          '<kml><Placemark><LineString><coordinates>104,30 104.1,30.1</coordinates></LineString></Placemark></kml>';
+      const other =
+          '<kml><Point><coordinates>1,1</coordinates></Point></kml>';
+      final archive = Archive()
+        ..addFile(ArchiveFile('other.kml', other.length, utf8.encode(other)))
+        ..addFile(ArchiveFile('doc.kml', kml.length, utf8.encode(kml)));
+      expect((await read(ZipEncoder().encode(archive)!)).single.length, 2);
+    });
+
+    test('GeoJSON 各种几何，套几层都认', () async {
+      const json = '''{"type":"FeatureCollection","features":[
+        {"type":"Feature","geometry":{"type":"LineString","coordinates":[[104,30,1],[104.1,30.1]]}},
+        {"type":"Feature","geometry":{"type":"GeometryCollection","geometries":[
+          {"type":"MultiPoint","coordinates":[[105,31]]},
+          {"type":"MultiLineString","coordinates":[[[1,2],[3,4]],[[5,6]]]}]}},
+        {"type":"Feature","geometry":null},
+        {"type":"Feature","geometry":{"type":"Point","coordinates":[106,32]}}
+      ]}''';
+      expect([
+        for (final s in await read(json)) [for (final p in s) (p.lat, p.lng)]
+      ], [
+        [(30, 104), (30.1, 104.1)],
+        [(31, 105)],
+        [(2, 1), (4, 3)],
+        [(6, 5)],
+        [(32, 106)],
+      ]);
+      expect((await read(json)).first.first.altitude, 1);
+    });
+
+    test('不是轨迹文件的说认不出；是网页的一个点也没有', () async {
+      await expectLater(read('nothing to see here'),
+          throwsA(isA<FormatException>()));
+      expect((await parseTrack(tmp, '<html><p>404</p></html>')).pointCount, 0);
+    });
   });
 
-  test('KMZ: the doc.kml inside the zip is parsed', () async {
-    const kml =
-        '<kml><Placemark><LineString><coordinates>104,30 104.1,30.1</coordinates></LineString></Placemark></kml>';
-    final archive = Archive()
-      ..addFile(ArchiveFile('other.txt', 5, utf8.encode('hello')))
-      ..addFile(ArchiveFile('doc.kml', kml.length, utf8.encode(kml)));
-    final zip = Uint8List.fromList(ZipEncoder().encode(archive)!);
-    final t = await TrackImport.parseBytes('z', '.kmz', zip);
-    expect(t.segments.single.length, 2);
-    // Sniffed (no extension) too: a zip starts with "PK".
-    final sniffed = await TrackImport.parseBytes('z', '', zip);
-    expect(sniffed.segments.single.length, 2);
-  });
+  group('写进图层', () {
+    late AppDb db;
+    late int layer;
+    setUp(() async {
+      db = AppDb.forTesting(NativeDatabase.memory());
+      layer = await db.insertLayer(TrackLayersCompanion.insert(
+          name: 'a', colorValue: 1, createdAt: DateTime.now()));
+    });
+    tearDown(() => db.close());
 
-  test('GeoJSON FeatureCollection + sniffing by leading brace', () async {
-    const gj = '''{"type":"FeatureCollection","features":[
-      {"type":"Feature","geometry":{"type":"LineString","coordinates":[[104,30,1],[104.1,30.1]]}},
-      {"type":"Feature","geometry":{"type":"MultiPoint","coordinates":[[105,31]]}}
-    ]}''';
-    final t = await TrackImport.parseBytes('g', '.geojson', bytesOf(gj));
-    expect(t.segments.length, 2);
-    expect(t.segments[0][0].altitude, 1);
-    expect(t.segments[1].single.lng, 105);
-    final sniffed = await TrackImport.parseBytes('g', '', bytesOf(gj));
-    expect(sniffed.pointCount, 3);
-  });
+    Future<({int inserted, int duplicates, int dropped})> counts(
+        ImportedTrack track) async {
+      final r = await TrackImport.ingest(db, track, layer);
+      return (
+        inserted: r.inserted,
+        duplicates: r.duplicates,
+        dropped: r.dropped
+      );
+    }
 
-  test('sniffing finds <gpx> / <kml> without an extension; garbage throws',
-      () async {
-    expect((await TrackImport.parseBytes('x', '', bytesOf(gpx))).pointCount, 5);
-    expect(
-        () => TrackImport.parseBytes('x', '', bytesOf('nothing to see here')),
-        throwsA(isA<FormatException>()));
+    test('几千个点分批写：路不断，再导一次全是本来就有的', () async {
+      // 一格宽的一条直路，断在哪一批的接头上都看得出来。
+      const n = 7001;
+      final track = TrackBuilder();
+      final start = DateTime.utc(2026, 8, 20);
+      for (var i = 0; i < n; i++) {
+        track.add(30, 104 + i * 3e-4,
+            altitude: 500, time: start.add(Duration(seconds: i * 2)));
+      }
+      final built = track.build('t');
+      expect(await counts(built),
+          (inserted: n, duplicates: 0, dropped: 0));
+
+      final want = FogCells()
+        ..addLine(FogEngine.lngToGlobalX(104), FogEngine.latToGlobalY(30),
+            FogEngine.lngToGlobalX(104 + (n - 1) * 3e-4),
+            FogEngine.latToGlobalY(30));
+      final tiles = await db.fogTilesForLayers([layer], FogEngine.tileZoom);
+      expect({
+        for (final t in tiles)
+          FogCells.keyOf(t.tileX, t.tileY): base64Encode(t.bitmap)
+      }, {
+        for (final e in want.blocks.entries) e.key: base64Encode(e.value)
+      });
+      final points = await db.cleanPoints([layer]);
+      expect(points.map((p) => p.altitude).toSet(), {500});
+      expect(points.last.time.toUtc(),
+          start.add(const Duration(seconds: (n - 1) * 2)));
+
+      expect(await counts(built),
+          (inserted: 0, duplicates: n, dropped: 0));
+    });
+
+    test('一个文件里几条轨迹时间重着：各是各的，不串成一条', () async {
+      String trk(double lng) => '<trk><trkseg>${[
+            for (var i = 0; i < 20; i++)
+              '<trkpt lat="${30 + i * 1e-4}" lon="$lng">'
+                  '<time>2026-08-20T01:00:${'$i'.padLeft(2, '0')}Z</time></trkpt>'
+          ].join()}</trkseg><trkseg><trkpt lat="30.01" lon="$lng">'
+          '<time>2026-08-20T01:05:00Z</time></trkpt></trkseg></trk>';
+      final tmp = Directory.systemTemp.createTempSync('ej_two_tracks_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final file = '<gpx>${trk(104)}${trk(104.01)}</gpx>';
+      final track = await parseTrack(tmp, file);
+      expect(track.sources.toSet(), hasLength(2));
+      expect(track.sources, [
+        track.sources.first, track.sources.first,
+        track.sources.last, track.sources.last, //
+      ], reason: '一条轨迹里分几段，还是同一路');
+      expect((await parseTrack(tmp, file)).sources, track.sources,
+          reason: '换台设备、再导一次，也认得是同一路');
+
+      await TrackImport.ingest(db, track, layer);
+      final runs = TrackLink.runs(
+          await db.cleanPoints([layer]),
+          (p) => (
+                lat: p.lat,
+                lng: p.lng,
+                tMs: p.time.millisecondsSinceEpoch,
+                flags: p.flags,
+                accuracy: p.accuracy,
+              ));
+      expect(runs.map((r) => r.length), unorderedEquals([20, 20, 1, 1]));
+      expect(runs.map((r) => r.map((p) => p.lng).toSet().length),
+          everyElement(1));
+    });
+
+    test('坐标不成立的不要；瞬移过去的留在库里但不画', () async {
+      final t0 = DateTime.utc(2026, 8, 20);
+      final track = (TrackBuilder()
+            ..add(30, 104, time: t0)
+            ..add(0, 0, time: t0.add(const Duration(seconds: 1)))
+            ..add(91, 104, time: t0.add(const Duration(seconds: 2)))
+            ..add(40, 110, time: t0.add(const Duration(seconds: 3)))
+            ..add(30.0001, 104, time: t0.add(const Duration(seconds: 4))))
+          .build('t');
+      expect(await counts(track),
+          (inserted: 3, duplicates: 0, dropped: 2));
+      expect((await db.cleanPoints([layer])).map((p) => p.lat), [30, 30.0001]);
+      expect([
+        for (final p in await db.pointsForLayer(layer))
+          if (p.flags & PointFlags.anomaly != 0) p.lat
+      ], [40]);
+
+      final at = (await TrackImport.ingest(db, track, layer)).focus!;
+      expect((at.lat - 30).abs() + (at.lng - 104).abs(), lessThan(0.02),
+          reason: '地图要带到走过的地方，坏掉的坐标不算');
+    });
+
+    test('跨好几年的几张照片，只跟那几秒上的点比', () async {
+      final days = [for (var y = 2021; y < 2027; y++) DateTime.utc(y, 5, 1)];
+      await db.insertPoints([
+        for (final d in days)
+          TrackPointsCompanion.insert(
+              lat: 30, lng: 104, time: d, layerId: layer,
+              accuracy: const Value(5)),
+      ]);
+      final secs = {
+        for (final d in days.take(3)) d.millisecondsSinceEpoch ~/ 1000
+      };
+      expect(await db.pointDedupKeys(layer, secs),
+          {for (final s in secs) AppDb.pointDedupKey(s, 30, 104)});
+      expect(await db.pointDedupKeys(layer + 1, secs), isEmpty);
+
+      final photos = TrackBuilder();
+      for (final d in days) {
+        photos
+          ..cut()
+          ..add(30, d.year == 2021 ? 104 : 105, time: d);
+      }
+      expect(await counts(photos.build('照片')),
+          (inserted: 5, duplicates: 1, dropped: 0));
+    });
   });
 }

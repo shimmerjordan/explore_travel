@@ -5,6 +5,10 @@ import '../services/backup/backup_service.dart' show kVaultSecretKeys;
 import '../services/security/secure_credentials.dart';
 import 'settings_file.dart';
 
+/// 轨迹粗细的档数与默认档，见 [AppSettings.trailLevel]。
+const int kTrailLevels = 5;
+const int kDefaultTrailLevel = 2;
+
 class AppSettings {
   /// True once the persisted prefs have actually been read from disk.
   /// The provider starts from `const AppSettings()` and loads async — style
@@ -14,10 +18,14 @@ class AppSettings {
   final MapProvider mapProvider;
   final MapStyle mapStyle;
   final RecordingMode recordingMode;
-  final int fogColor; // ARGB
+  final int fogColor; // ARGB，出厂是 [FogStyle.black]
   final double fogOpacity; // 0..1
   final double fogPenRadius; // meters — manual erase/add brush radius
   final double trailWidth; // meters — visible recorded path/point size
+
+  /// 轨迹粗细档位 0..4（2 = 与世界迷雾默认一致）。只影响显示，数据永远是一格宽的
+  /// 线，随时可改、对所有历史轨迹立即生效。
+  final int trailLevel;
   final bool allowMapRotation; // two-finger rotation gesture (default off)
   final String? amapApiKey;
   final String? googleMapKey;
@@ -288,10 +296,11 @@ class AppSettings {
     this.mapProvider = MapProvider.amap,
     this.mapStyle = MapStyle.standard,
     this.recordingMode = RecordingMode.balanced,
-    this.fogColor = 0xFF101820,
-    this.fogOpacity = 0.78,
     this.fogPenRadius = 50,
     this.trailWidth = 14,
+    this.fogColor = 0xFF0B0B0B,
+    this.fogOpacity = 0.55,
+    this.trailLevel = kDefaultTrailLevel,
     this.allowMapRotation = false,
     this.amapApiKey,
     this.googleMapKey,
@@ -405,6 +414,7 @@ class AppSettings {
     double? fogOpacity,
     double? fogPenRadius,
     double? trailWidth,
+    int? trailLevel,
     bool? allowMapRotation,
     String? amapApiKey,
     String? googleMapKey,
@@ -516,6 +526,7 @@ class AppSettings {
         fogOpacity: fogOpacity ?? this.fogOpacity,
         fogPenRadius: fogPenRadius ?? this.fogPenRadius,
         trailWidth: trailWidth ?? this.trailWidth,
+        trailLevel: trailLevel ?? this.trailLevel,
         allowMapRotation: allowMapRotation ?? this.allowMapRotation,
         amapApiKey: amapApiKey ?? this.amapApiKey,
         googleMapKey: googleMapKey ?? this.googleMapKey,
@@ -642,6 +653,7 @@ class AppSettings {
         'fogOpacity': fogOpacity,
         'fogPenRadius': fogPenRadius,
         'trailWidth': trailWidth,
+        'trailLevel': trailLevel,
         'allowMapRotation': allowMapRotation,
         'amapApiKey': amapApiKey,
         'googleMapKey': googleMapKey,
@@ -775,17 +787,28 @@ class AppSettings {
     return fallback;
   }
 
+  /// 存下来的迷雾颜色与浓度正是 2026 年底以前的出厂值，说明用户从没调过：跟着换成
+  /// 现在的出厂样式。动过其中任何一项的原样保留。
+  static bool _factoryFog(Map<String, dynamic> j) =>
+      j['fogColor'] == 0xFF101820 && j['fogOpacity'] == 0.78;
+
   factory AppSettings.fromJson(Map<String, dynamic> j) => AppSettings(
         mapProvider:
             _enumAt(MapProvider.values, j['mapProvider'], MapProvider.amap),
         mapStyle: _enumAt(MapStyle.values, j['mapStyle'], MapStyle.standard),
         recordingMode: _enumAt(
             RecordingMode.values, j['recordingMode'], RecordingMode.balanced),
-        fogColor: _intIn(j['fogColor'], 0, 0xFFFFFFFF, 0xFF101820),
-        fogOpacity: _dblIn(j['fogOpacity'], 0, 1, 0.78),
         fogPenRadius: _dblIn(j['fogPenRadius'], 1, 1000, 50),
         trailWidth: _dblIn(j['trailWidth'], 1, 1000, 14),
         googleMapKey: _str(j['googleMapKey']),
+        fogColor: _factoryFog(j)
+            ? FogStyle.black.color
+            : _intIn(j['fogColor'], 0, 0xFFFFFFFF, FogStyle.black.color),
+        fogOpacity: _factoryFog(j)
+            ? FogStyle.black.opacity
+            : _dblIn(j['fogOpacity'], 0, 1, FogStyle.black.opacity),
+        trailLevel: _intIn(j['trailLevel'], 0, 99, kDefaultTrailLevel)
+            .clamp(0, kTrailLevels - 1),
         allowMapRotation: _flag(j['allowMapRotation'], false),
         amapApiKey: _str(j['amapApiKey']),
         customOsmTileUrl: _str(j['customOsmTileUrl']),

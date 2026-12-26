@@ -1005,7 +1005,6 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     final fogImportFocus = ref.read(fogImportFocusProvider.notifier);
     // Expand imported cells into the same penRadius corridors native recording
     // paints, so FOW data looks/behaves like in-app data (not FoW's thin cells).
-    final penRadius = ref.read(settingsProvider).fogPenRadius;
 
     // Same picker as "从本地 zip 导入" (reaches OneDrive). Pick the single
     // Sync.zip for the fast path, or multi-select the loose Sync files.
@@ -1060,7 +1059,6 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
         res.files,
         fog: fog,
         layerId: layerId,
-        penRadiusMeters: penRadius,
         fogRefresh: fogRefresh,
         fogImportFocus: fogImportFocus,
         onPhase: (p) => phase.value = p,
@@ -1094,7 +1092,6 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     List<PlatformFile> files, {
     required FogEngine fog,
     required int layerId,
-    required double penRadiusMeters,
     required StateController<int> fogRefresh,
     required StateController<LatLng?> fogImportFocus,
     required void Function(String) onPhase,
@@ -1108,41 +1105,26 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     }
     if (inputs.isEmpty) return '没有读到所选文件的内容';
 
-    onPhase('正在解析迷雾数据并生成走廊…（${inputs.length} 个文件）');
-    // Parse + expand to penRadius corridors off the UI isolate — ~45k blocks
-    // (and their dilation) would otherwise freeze the app for seconds.
-    final blocks = await compute(
-      parseAndExpandFowInputs,
-      (inputs: inputs, penRadiusMeters: penRadiusMeters),
-    );
-    if (blocks.isEmpty) {
+    onPhase('正在解析迷雾数据…（${inputs.length} 个文件）');
+    final parsed = await compute(parseFowInputs, inputs);
+    final cells = parsed.cells..addAll(parsed.fat);
+    if (cells.isEmpty) {
       return '没有读到 FOW 数据。请选世界迷雾（Fog of World）的 Sync.zip，'
           '或多选 Sync 文件夹里的文件';
     }
 
-    onPhase('正在写入 ${blocks.length} 个迷雾块…');
-    final written = await fog.importBlocks(layerId: layerId, blocks: blocks);
-    // DIAG: which layer the FOW fog landed on. If this layer isn't in the map's
-    // visibleLayerIds (see [FOG] reload log), the import writes fine but nothing
-    // renders — the "清除后再导入就没了" symptom.
-    debugPrint('[FOW] import → activeLayer=$layerId '
-        'blocks=${blocks.length} written=$written');
+    onPhase('正在写入 ${cells.blocks.length} 个迷雾块…');
+    final written = (await fog.mergeCells(cells, layerId)).length;
     fogRefresh.state++;
 
-    // Fly the map to the centre of the imported fog (FoW has no track lines,
-    // so cleared fog far from the user is otherwise easy to miss).
-    var sx = 0.0, sy = 0.0;
-    for (final b in blocks) {
-      sx += (b.tileX * FogEngine.tileWidth + b.blockX) * FogEngine.bitmapWidth;
-      sy += (b.tileY * FogEngine.tileWidth + b.blockY) * FogEngine.bitmapWidth;
+    // Fly the map to the imported fog (FoW has no track lines, so cleared fog
+    // far from the user is otherwise easy to miss).
+    if (FogEngine.focusOn(cells) case final at?) {
+      fogImportFocus.state = LatLng(at.lat, at.lng);
     }
-    fogImportFocus.state = LatLng(
-      FogEngine.globalYToLat((sy / blocks.length).round()),
-      FogEngine.globalXToLng((sx / blocks.length).round()),
-    );
 
     return '已点亮 $written 块迷雾（来自 ${inputs.length} 个文件），'
-        '并已按 ${penRadiusMeters.toStringAsFixed(0)}m 笔刷扩成与原生记录一致的走廊。\n'
+        '与自己录的一样粗细。\n'
         '注意：FOW 数据只含迷雾、不含轨迹线——已为你跳转到点亮的区域，'
         '在深色迷雾下最明显。';
   }

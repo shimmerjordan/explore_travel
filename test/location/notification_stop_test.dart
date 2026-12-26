@@ -1,19 +1,24 @@
 
+import 'dart:io';
+
+import 'package:drift/native.dart';
+import 'package:explore_journal/app/providers.dart';
 import 'package:explore_journal/app/recording_controller.dart';
+import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/services/location/background_task.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 通知栏「停止记录」这条路的主 isolate 一侧。
-///
-/// 后台那一半（`onNotificationButtonPressed` → 清标志位 → 发命令 → 停服）跑在
-/// 前台服务的 isolate 里，widget test 起不来那套平台通道，所以这里测的是**能
-/// 测的那半**：命令到达主 isolate 之后，收尾是否与手动停止一致、是否幂等、
-/// 是否会在没在录制时误触发。后台那半靠真机验证。
+/// 通知栏「停止记录」这条路的主 isolate 一侧：命令到达之后，收尾是否与手动停止一致、
+/// 是否幂等、是否会在没在录制时误触发。后台那一半在 `recorder_notice_test.dart`。
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  final docs = Directory.systemTemp.createTempSync('ej_stop_');
+  tearDownAll(() => docs.deleteSync(recursive: true));
 
   // stop() 会经过前台服务、定位插件与 path_provider 三条平台通道；单测里没有
   // 平台实现，不 mock 就会在 `isRunningService` 上抛，收尾停在半路。
@@ -21,7 +26,7 @@ void main() {
     'flutter_foreground_task/methods': (c) =>
         c.method == 'isRunningService' ? false : null,
     'flutter.baseflow.com/geolocator': (_) => null,
-    'plugins.flutter.io/path_provider': (_) => '/tmp/ej-test',
+    'plugins.flutter.io/path_provider': (_) => docs.path,
   };
 
   setUp(() {
@@ -43,7 +48,9 @@ void main() {
   });
 
   ProviderContainer makeContainer() {
-    final c = ProviderContainer();
+    final db = AppDb.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final c = ProviderContainer(overrides: [dbProvider.overrideWithValue(db)]);
     addTearDown(c.dispose);
     return c;
   }
@@ -85,7 +92,7 @@ void main() {
 
     ctrl.handleBackgroundCommand(kStoppedFromNotification);
     // stop() 是异步的（要拆订阅、清缓冲），给它跑完。
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await _stopped(c);
 
     expect(c.read(recordingActiveProvider), isFalse);
   });
@@ -96,11 +103,11 @@ void main() {
     c.read(recordingActiveProvider.notifier).state = true;
 
     // 两条路同时进来。stop() 里的 _stopping 闸门应该让第二次直接返回，
-    // 否则 detectRecent 会被算两遍。
+    // 否则收尾会跑两遍。
     final manual = ctrl.stop();
     ctrl.handleBackgroundCommand(kStoppedFromNotification);
     await manual;
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await _stopped(c);
 
     expect(c.read(recordingActiveProvider), isFalse);
   });
@@ -113,7 +120,7 @@ void main() {
     ctrl.handleBackgroundCommand(kStoppedFromNotification);
     ctrl.handleBackgroundCommand(kStoppedFromNotification);
     ctrl.handleBackgroundCommand(kStoppedFromNotification);
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await _stopped(c);
 
     expect(c.read(recordingActiveProvider), isFalse);
   });
@@ -154,6 +161,7 @@ void main() {
       // 走收尾，而不是把 recordingActive 置 true。
       await ctrl.start();
       await Future<void>.delayed(const Duration(milliseconds: 80));
+      await _stopped(c);
       expect(c.read(recordingActiveProvider), isFalse,
           reason: '接线尾部看到停止意图就该收尾，而不是宣称正在记录');
     });
@@ -184,27 +192,29 @@ void main() {
     });
   });
 
-  group('listen 的命令分流', () {
-    test('带 cmd 的 Map 走 onCommand，不当成位置样本', () async {
-      // BackgroundLocation.listen 直接挂平台回调，测不了；这里把分流规则本身
-      // 复刻一遍当契约测试——`_enqueueSample` 会静默丢掉没有 lat/lng 的 Map，
-      // 所以命令**必须**在到达样本回调之前就被分出去。
-      final samples = <Map<String, dynamic>>[];
-      final commands = <String>[];
-      void route(Map<String, dynamic> m) {
-        final cmd = m['cmd'];
-        if (cmd is String) {
-          commands.add(cmd);
-          return;
-        }
-        samples.add(m);
-      }
-
-      route({'cmd': kStoppedFromNotification});
-      route({'lat': 31.1, 'lng': 121.4, 'timeMs': 1});
-      route({'cmd': 42}); // 非字符串 cmd 不算命令
-      expect(commands, [kStoppedFromNotification]);
-      expect(samples.length, 2);
-    });
+  test('带 cmd 的走 onCommand，不当成位置样本', () async {
+    // 收位置样本的那一侧会静默丢掉没有经纬度的，命令得在那之前分出去。
+    FlutterForegroundTask.initCommunicationPort();
+    final samples = <Map<String, dynamic>>[];
+    final commands = <String>[];
+    final sub =
+        BackgroundLocation.listen(samples.add, onCommand: commands.add);
+    FlutterForegroundTask.sendDataToMain({'cmd': kStoppedFromNotification});
+    FlutterForegroundTask.sendDataToMain(
+        {'lat': 31.1, 'lng': 121.4, 'timeMs': 1});
+    FlutterForegroundTask.sendDataToMain({'cmd': 42}); // 不是字符串，不算命令
+    for (var i = 0; i < 100 && samples.length < 2; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await sub.cancel();
+    expect(commands, [kStoppedFromNotification]);
+    expect(samples, hasLength(2));
   });
+}
+
+/// 收尾是异步的，要写几次盘；机器忙的时候定死几十毫秒不够。
+Future<void> _stopped(ProviderContainer c) async {
+  for (var i = 0; i < 100 && c.read(recordingActiveProvider); i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
 }

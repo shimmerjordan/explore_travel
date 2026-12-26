@@ -78,6 +78,9 @@ class VisitEngine {
   /// Holds the run queue for the WHOLE walk (not per month) so an incremental
   /// [detectRecent] cannot slip in between two months and mint a place the
   /// shared in-memory place list below would never hear about.
+  /// 从上次认到的地方往后补。新的到访识别换上来之前，先整段重认。
+  Future<void> catchUp() => detectAll();
+
   Future<int> detectAll({void Function(double progress)? onProgress}) =>
       _serialised(() async {
         final span = await db.pointTimeSpan();

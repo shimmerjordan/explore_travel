@@ -3,12 +3,17 @@ import '../../models/models.dart';
 
 const String kStopRecordingButtonId = 'stop_recording';
 const String kStoppedFromNotification = 'stopped_from_notification';
+const String kServiceStarted = 'service_started';
 
 /// Stub for web — background location is not available on web.
 class BackgroundLocation {
-  static void init() {}
-  static Future<void> start(RecordingMode mode) async {}
+  static void init({bool car = false}) {}
+  static Future<void> start(RecordingMode mode,
+      {bool car = false, bool resuming = false}) async {}
   static Future<void> stop() async {}
+  static Future<void> switchDevice({required bool car}) async {}
+  static void reload() {}
+  static Future<Map<String, dynamic>?> status() async => null;
   static Future<bool> wasRecording() async => false;
   static Future<bool> isServiceRunning() async => false;
   static StreamSubscription<Map<String, dynamic>> listen(

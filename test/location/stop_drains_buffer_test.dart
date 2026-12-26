@@ -11,12 +11,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 对抗审查抓到的那个数据丢失缺陷的回归测试。
-///
-/// 缺陷：`stop()` 直接 `SampleBuffer.clear()` 截断缓冲文件。以前唯一的停止入口
-/// 是界面按钮，用户按到它必然先把应用切回前台，`resumed` 已经排空过一轮；通知
-/// 按钮把这个隐含前置条件拿掉了，于是**只存在于缓冲里**的样本（队列闸门丢弃的、
-/// 写库失败的）被连文件一起删掉，永久丢失。
+/// 停止记录时，**只存在于缓冲里**的样本（队列闸门丢弃的、写库失败的）必须先入库。
+/// 从通知上停止时应用没有切回前台过，没有别的时机替它收。
 ///
 /// 真机上很难构造「只在缓冲里、不在库里」的样本——主 isolate 活着时样本是实时
 /// 入库的，缓冲里那几条都是重复项。所以这条用真实的缓冲文件 + 内存库来钉：
@@ -99,7 +95,16 @@ void main() {
     container
         .read(recordingControllerProvider)
         .handleBackgroundCommand(kStoppedFromNotification);
-    await Future<void>.delayed(const Duration(milliseconds: 300));
+    // 收尾在后台进行，缓冲文件没了才算做完；机器忙的时候要等上好一会儿。
+    final taken = File('${buffer.path}.taken');
+    for (var i = 0; i < 200; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      if (!buffer.existsSync() &&
+          !taken.existsSync() &&
+          !container.read(recordingActiveProvider)) {
+        break;
+      }
+    }
 
     final after = await db.select(db.trackPoints).get();
     expect(after.length, greaterThan(before.length),
@@ -107,8 +112,9 @@ void main() {
     expect(after.map((p) => p.lat.toStringAsFixed(2)).toSet(),
         containsAll(<String>{'31.11', '31.12'}));
 
-    // 排空之后文件才该被清空。
-    expect(await buffer.readAsString(), isEmpty);
+    // 入库之后文件才该消失。
+    expect(await buffer.exists(), isFalse);
+    expect(await taken.exists(), isFalse);
     expect(container.read(recordingActiveProvider), isFalse);
   });
 }

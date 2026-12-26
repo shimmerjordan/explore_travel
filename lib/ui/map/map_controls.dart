@@ -231,7 +231,7 @@ class _LayerChip extends StatelessWidget {
       builder: (sheetCtx) => Consumer(
         builder: (ctx, ref, _) {
           final liveLayers = ref.watch(layersProvider).value ?? layers;
-          final liveActive = ref.watch(activeLayerIdProvider);
+          final liveActive = ref.watch(effectiveActiveLayerIdProvider);
           return SafeArea(
             child: Column(
               mainAxisSize: MainAxisSize.min,

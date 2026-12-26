@@ -54,17 +54,18 @@ class PointFilter {
     }
     if (prev == null) return PointVerdict.keep;
 
-    final dt = cur.timeMs - prev.timeMs;
+    // 时间按整秒算，和库里存的一样：录的时候、从库里接着往下判的时候、导出再导入的时候，
+    // 结论才一致。
+    final dt = (cur.timeMs ~/ 1000 - prev.timeMs ~/ 1000).abs();
     final dist = haversineMeters(prev.lat, prev.lng, cur.lat, cur.lng);
-    if (dt.abs() < 1000) {
+    if (dt == 0) {
       // 同一秒：位移超过 1 km 只能是瞬移。
       return dist > sameStampJumpMeters
           ? PointVerdict.anomaly
           : PointVerdict.keep;
     }
-    if (dt.abs() <= speedWindowMs) {
-      final v = dist / (dt.abs() / 1000.0);
-      if (v > maxSpeedMps) return PointVerdict.anomaly;
+    if (dt * 1000 <= speedWindowMs && dist / dt > maxSpeedMps) {
+      return PointVerdict.anomaly;
     }
     return PointVerdict.keep;
   }
@@ -77,4 +78,14 @@ class PointFilter {
 /// `track_points.flags` 位定义。
 abstract final class PointFlags {
   static const int anomaly = 1;
+
+  /// 不能和上一个点连起来：车机睡醒，或者重新找到位置时已经不在原处。点本身是好的。
+  static const int segmentStart = 2;
+
+  /// 第 8 位起的 16 位说这个点是哪一路的：哪台设备录的（`AppDb.deviceTag`），或者是从文件里
+  /// 哪条轨迹来的，跟着点一起同步。手机和车机一起出门，同步后同一个图层里两路点按时间交错
+  /// 着，靠它分开，线才不会来回折。0 是旧版本录的，不知道。
+  static int ofSource(int source) => source << 8;
+  static int sourceOf(int flags) => flags >> 8 & maxSource;
+  static const int maxSource = 0xFFFF;
 }

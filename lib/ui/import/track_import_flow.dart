@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:drift/drift.dart' show Value;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,91 +9,100 @@ import '../../data/db/database.dart';
 import '../../services/export/track_import.dart';
 import '../../services/media/exif_service.dart';
 import '../common/failure.dart';
+import '../common/progress.dart';
+import '../journal/pick_photos.dart';
 
-/// Shared entry points for importing track points + revealing fog, reused by
-/// both the layers screen and the home/map screen so the flow (pick → choose
-/// target layer → ingest with progress) lives in exactly one place.
+/// 把轨迹文件或照片写进图层：读出来，问放进哪个图层，写进去。
 class TrackImportFlow {
   const TrackImportFlow._();
 
-  /// Pick a track file (GPX / KML / KMZ / GeoJSON — including Fog of World,
-  /// Strava, Garmin exports) and import it into a chosen layer.
+  /// 选一个轨迹文件导入。
   static Future<void> fromFile(BuildContext context, WidgetRef ref) async {
-    final picked = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: const ['gpx', 'kml', 'kmz', 'geojson', 'json'],
-    );
+    final picked = await FilePicker.platform.pickFiles();
     final path = picked?.files.single.path;
-    if (path == null) return;
-
-    ImportedTrack track;
-    try {
-      track = await TrackImport.parseFile(File(path));
-    } catch (e, st) {
-      // 不给「重试」：同一个文件再解析一次结果一样，得换个文件。
-      if (context.mounted) {
-        showFailure(context, action: '解析', error: e, stack: st);
-      }
-      return;
+    if (path == null || !context.mounted) return;
+    if (!await fromFiles(context, ref, [File(path)]) && context.mounted) {
+      _snack(context, '认不出这个文件。能导入的有 GPX、KML、KMZ 和 GeoJSON');
     }
-    if (track.isEmpty) {
-      if (context.mounted) _snack(context, '文件中没有可导入的轨迹点');
-      return;
-    }
-    if (!context.mounted) return;
-    await _chooseTargetAndIngest(context, ref, track);
   }
 
-  /// Pick multiple local photos and light up the trail at each photo's EXIF
-  /// GPS location. Each photo becomes a discrete revealed point (no line
-  /// connecting them — photos aren't a walked path). Photos without GPS are
-  /// skipped.
-  static Future<void> fromPhotos(BuildContext context, WidgetRef ref) async {
-    final files = await ImagePicker().pickMultiImage();
-    if (files.isEmpty || !context.mounted) return;
-    await ExifService.ensureLocationMetadataAccess();
-
-    final pts = <ImportedPoint>[];
-    var noGps = 0;
-    for (final f in files) {
-      final gps = await ExifService.readGps(f.path);
-      if (gps == null) {
-        noGps++;
-        continue;
+  /// 一个都认不出来就返回 false，由选文件的那头说清能导入什么。
+  static Future<bool> fromFiles(
+      BuildContext context, WidgetRef ref, List<File> files) async {
+    final tracks = <ImportedTrack>[];
+    await withProgress(context, '正在读取', (report) async {
+      for (final (i, file) in files.indexed) {
+        if (files.length > 1) report(i, files.length);
+        try {
+          tracks.add(await TrackImport.parseFile(file));
+        } on FormatException catch (e) {
+          debugPrint('[导入] 不是轨迹文件: $e');
+        }
       }
-      pts.add(ImportedPoint(gps.lat, gps.lng, time: gps.time));
+    });
+    if (tracks.isEmpty) return false;
+    if (!context.mounted) return true;
+    if (tracks.every((t) => t.pointCount == 0)) {
+      _snack(context, '文件里没有可导入的轨迹');
+      return true;
     }
+    final unknown = files.length - tracks.length;
+    await _chooseTargetAndIngest(context, ref, tracks,
+        extraNote: unknown > 0 ? '（$unknown 个文件认不出，已跳过）' : null);
+    return true;
+  }
+
+  /// 照片里带着位置的，在那里点亮一下。照片之间不连线：那不是走过的路。
+  static Future<void> fromPhotos(BuildContext context, WidgetRef ref) async {
+    final files = await pickPhotos(context, ImageSource.gallery, many: true);
+    if (files.isEmpty || !context.mounted) return;
+
+    final pts = await withProgress(context, '正在读取照片', (report) async {
+      final found = <({double lat, double lng, DateTime? time})>[];
+      for (final (i, path) in files.indexed) {
+        report(i, files.length);
+        final meta = await ExifService.read(path);
+        if (meta.place case final at?) {
+          found.add((lat: at.lat, lng: at.lng, time: meta.time));
+        }
+      }
+      return found;
+    });
+    final noGps = files.length - pts.length;
     if (pts.isEmpty) {
       if (context.mounted) {
-        _snack(context, '选中的 ${files.length} 张照片都没有 GPS 定位信息');
+        _snack(context, '选中的 ${files.length} 张照片里都没有位置');
       }
       return;
     }
-    // Order by capture time when available, then make each photo its own
-    // single-point segment so ingest reveals a point per photo (no lines).
     pts.sort((a, b) => (a.time ?? DateTime(0)).compareTo(b.time ?? DateTime(0)));
-    final track = ImportedTrack('照片定位', [for (final p in pts) [p]]);
+    final track = TrackBuilder();
+    for (final p in pts) {
+      track
+        ..cut()
+        ..add(p.lat, p.lng, time: p.time);
+    }
     if (!context.mounted) return;
-    await _chooseTargetAndIngest(context, ref, track,
-        extraNote: noGps > 0 ? '（$noGps 张无定位已跳过）' : null);
+    await _chooseTargetAndIngest(context, ref, [track.build('照片定位')],
+        extraNote: noGps > 0 ? '（$noGps 张没有位置，已跳过）' : null);
   }
 
-  /// Shared tail of both import paths: ask for a target layer, then write
-  /// points + reveal fog with a progress dialog.
   static Future<void> _chooseTargetAndIngest(
-      BuildContext context, WidgetRef ref, ImportedTrack track,
+      BuildContext context, WidgetRef ref, List<ImportedTrack> tracks,
       {String? extraNote}) async {
     final db = ref.read(dbProvider);
     final layers = await db.allLayers();
     if (!context.mounted) return;
 
+    final name = tracks.first.name;
+    final total = tracks.fold(0, (n, t) => n + t.pointCount);
     final target = await showDialog<_ImportTarget>(
       context: context,
       builder: (_) => _ImportTargetDialog(
-        suggestedName: track.name,
-        pointCount: track.pointCount,
+        suggestedName: name,
+        pointCount: total,
         layers: layers,
-        activeLayerId: ref.read(activeLayerIdProvider),
+        activeLayerId: ref.read(effectiveActiveLayerIdProvider),
       ),
     );
     if (target == null || !context.mounted) return;
@@ -104,88 +112,53 @@ class TrackImportFlow {
     if (target.existingLayerId != null) {
       layerId = target.existingLayerId!;
     } else {
+      // 颜色只给列表里的色点和回放的线用。地图上不涂色，和自己录的、从世界迷雾来的一个样。
       final color = Colors
           .primaries[DateTime.now().millisecond % Colors.primaries.length];
       layerId = await db.insertLayer(TrackLayersCompanion.insert(
-        name: target.newName.isEmpty ? track.name : target.newName,
+        name: target.newName.isEmpty ? name : target.newName,
         colorValue: color.toARGB32(),
         createdAt: DateTime.now(),
-        pathColor: Value(color.toARGB32()),
-        pathOpacity: const Value(0.6),
       ));
     }
 
-    final settings = ref.read(settingsProvider);
-    final fog = ref.read(fogEngineProvider);
-    double? destWidth;
-    for (final l in await db.allLayers()) {
-      if (l.id == layerId) {
-        destWidth = l.pathWidth;
-        break;
-      }
-    }
-    final pointWidth = destWidth ?? settings.trailWidth;
-
-    // Progress dialog (fog reveal on a long track can take a few seconds).
-    final progress = ValueNotifier<double>(0);
     if (!context.mounted) return;
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => AlertDialog(
-        content: ValueListenableBuilder<double>(
-          valueListenable: progress,
-          builder: (_, v, __) => Row(
-            children: [
-              const SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(strokeWidth: 2.5)),
-              const SizedBox(width: 16),
-              Text('正在导入… ${(v * 100).toStringAsFixed(0)}%'),
-            ],
-          ),
-        ),
-      ),
-    );
-
-    var result =
-        const IngestResult(inserted: 0, duplicates: 0, dropped: 0);
+    var inserted = 0, duplicates = 0, dropped = 0, before = 0;
     Object? error;
-    try {
-      result = await TrackImport.ingest(
-        track: track,
-        layerId: layerId,
-        db: db,
-        fog: fog,
-        pointWidth: pointWidth,
-        penRadius: settings.fogPenRadius,
-        onProgress: (p) => progress.value = p,
-      );
-    } catch (e) {
-      error = e;
-    }
-    progress.dispose();
+    await withProgress(context, '正在导入', (report) async {
+      try {
+        for (final t in tracks) {
+          final done = await TrackImport.ingest(db, t, layerId,
+              onProgress: (n) => report(before + n, total));
+          before += t.pointCount;
+          inserted += done.inserted;
+          duplicates += done.duplicates;
+          dropped += done.dropped;
+          if (done.focus case final f?) {
+            ref.read(mapFocusProvider.notifier).state = f;
+          }
+        }
+        await db.setLayerVisible(layerId, true);
+      } catch (e) {
+        error = e;
+      }
+    });
     ref.read(fogRefreshProvider.notifier).state++;
-    // Imported history may contain stays — detect over exactly its span.
-    if (result.inserted > 0 && result.from != null && result.to != null) {
-      unawaited(
-          ref.read(visitEngineProvider).detectRange(result.from!, result.to!));
-    }
+    // 半路出错的，前面的也已经写进去了。
+    unawaited(ref.read(visitEngineProvider).catchUp());
 
     if (!context.mounted) return;
-    Navigator.of(context).pop(); // dismiss progress dialog
     if (error != null) {
-      // 也不给「重试」：这条路可能已经新建过图层，再走一遍会多建一个。
+      // 不给「重试」：这条路可能已经新建过图层，再走一遍会多建一个。
       showFailure(context, action: '导入', error: error);
       return;
     }
     final notes = <String>[
-      if (result.duplicates > 0) '跳过 ${result.duplicates} 个重复点',
-      if (result.dropped > 0) '丢弃 ${result.dropped} 个无效定位',
+      if (duplicates > 0) '$duplicates 个本来就有',
+      if (dropped > 0) '$dropped 个坐标不对，没有要',
     ];
     final suffix = notes.isEmpty ? '' : '（${notes.join('，')}）';
-    _snack(context, '已点亮 ${result.inserted} 个轨迹点$suffix${extraNote ?? ''}');
+    _snack(context, '导入了 $inserted 个轨迹点$suffix${extraNote ?? ''}');
   }
 
   static void _snack(BuildContext context, String msg) =>
@@ -245,7 +218,7 @@ class _ImportTargetDialogState extends State<_ImportTargetDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('解析到 ${widget.pointCount} 个轨迹点',
+            Text('里面有 ${widget.pointCount} 个轨迹点',
                 style: Theme.of(context).textTheme.bodySmall),
             const SizedBox(height: 12),
             RadioListTile<bool>(

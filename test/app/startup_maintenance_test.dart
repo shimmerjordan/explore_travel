@@ -71,6 +71,34 @@ void main() {
     expect(after, contains(777));
   });
 
+  test('机器建的、没有到访指着的地点清掉；删掉的到访还能找回，它的地点留着', () async {
+    Future<int> place(String name, int source) =>
+        db.insertPlace(PlacesCompanion.insert(
+            name: name,
+            lat: 30,
+            lng: 104,
+            source: Value(source),
+            createdAt: DateTime(2026)));
+    await place('没人去', 0);
+    await place('起过名', 1);
+    final kept = await place('到访删了', 0);
+    await db.insertVisits([
+      VisitsCompanion.insert(
+          placeId: Value(kept),
+          layerId: 1,
+          startedAt: DateTime(2026, 8, 1, 8),
+          endedAt: DateTime(2026, 8, 1, 9),
+          lat: 30,
+          lng: 104,
+          radius: 50,
+          pointCount: 10,
+          deletedAt: Value(DateTime(2026, 8, 2)),
+          createdAt: DateTime(2026)),
+    ]);
+    await runStartupDbMaintenance(db, probe: false);
+    expect((await db.allPlaces()).map((p) => p.name), ['起过名', '到访删了']);
+  });
+
   test('过期的队友轨迹在启动时被清理', () async {
     final prefs = await SharedPreferences.getInstance();
     await db.into(db.peerLocations).insert(PeerLocationsCompanion.insert(
