@@ -343,10 +343,10 @@ void main() {
           reason: '未选中的模块必须被忽略');
     });
 
-    test('C4 完全空的 files → 抛 FormatException（不是备份）', () async {
+    test('C4 完全空的 files → 说清不是备份', () async {
       await expectLater(
         svc.importFromFiles(<String, List<int>>{}, modules: {'journal'}),
-        throwsA(isA<FormatException>()),
+        throwsStateError,
       );
     });
   });

@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import '../../core/pbkdf2.dart';
+
 /// The credential half of a backup, sealed under a password the user chooses
 /// at export time.
 ///
@@ -218,12 +220,8 @@ class BackupCredentials {
     String password,
     List<int> salt,
     int iterations,
-  ) =>
-      Pbkdf2(macAlgorithm: Hmac.sha256(), iterations: iterations, bits: 256)
-          .deriveKey(
-        secretKey: SecretKey(utf8.encode(password)),
-        nonce: salt,
-      );
+  ) async =>
+      SecretKey(await passwordKey(utf8.encode(password), salt, iterations));
 
   static final _rng = Random.secure();
 

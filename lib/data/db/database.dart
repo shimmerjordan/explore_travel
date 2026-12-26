@@ -1511,8 +1511,6 @@ class AppDb extends _$AppDb {
         (b) => b.insertAll(tombstones, rows, mode: InsertMode.insertOrReplace));
   }
 
-  Future<List<Tombstone>> allTombstones() => select(tombstones).get();
-
   /// Tombstoned uuids of one logical table — the import skip-set.
   Future<Set<String>> tombstonedUuids(String tbl) async {
     final rows =

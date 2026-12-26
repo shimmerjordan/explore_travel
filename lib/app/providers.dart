@@ -26,7 +26,6 @@ import '../services/group/p2p_crypto.dart';
 import '../services/webdav/webdav_service.dart';
 import '../services/sync/sync_storage.dart';
 import '../services/sync/onedrive_service.dart';
-import '../services/sync/github_sync_storage.dart';
 import '../services/sync/webdav_sync_storage.dart';
 import '../services/vault/config_sync_controller.dart';
 import '../services/imghost/upload_queue.dart';
@@ -240,40 +239,22 @@ final backupServiceProvider = Provider<BackupService>((ref) => BackupService(
       leaderboard: ref.read(leaderboardServiceProvider),
     ));
 
+/// 只跟着账号那三项变。每次同步完都会重读设置，跟着整份设置重建的话，下次又要重新握手、
+/// 重新问一遍怎么认证，高延迟的网络上白等一两秒。
 final webdavServiceProvider = Provider<WebDavService>((ref) {
-  final s = ref.watch(settingsProvider);
-  final svc = WebDavService();
-  svc.configure(s);
-  return svc;
+  ref.watch(settingsProvider
+      .select((s) => (s.webdavUrl, s.webdavUser, s.webdavPass)));
+  return WebDavService()
+    ..configure(ref.read(settingsProvider),
+        through: kIsWeb ? Uri.base.resolve('/proxy/dav') : null);
 });
 
-/// The active sync transport for [SyncEngine], chosen by
-/// [AppSettings.syncBackend]. OneDrive is the default so existing installs and
-/// mobile are unchanged.
-///
-/// On web the credential (e.g. a GitHub PAT) lives only in memory — it comes
-/// from the config the console hands out at login and is NEVER persisted (see
-/// [PrefsStore] web hygiene). So GitHub is a valid web transport (its API sends
-/// CORS headers). Direct WebDAV from a browser is usually CORS-blocked and will
-/// fail at call time (the login flow treats sync failures as non-fatal,
-/// local-first); routing it through the console's proxy is future work.
-///
-/// `default` is not decoration: [AppSettings.syncBackend] is a free-form string
-/// read straight out of persisted JSON, so an install left holding a value this
-/// build no longer knows lands here and syncs against OneDrive instead of
-/// throwing.
-final syncStorageProvider = Provider<SyncStorage>((ref) {
-  final s = ref.watch(settingsProvider);
-  switch (s.syncBackend) {
-    case SyncBackend.github:
-      return GithubSyncStorage.fromSettings(s);
-    case SyncBackend.webdav:
-      return WebdavSyncStorage(ref.watch(webdavServiceProvider));
-    case SyncBackend.onedrive:
-    default:
-      return ref.watch(oneDriveServiceProvider);
-  }
-});
+/// 云同步传到哪儿，在备份页选。认不出的值（旧版 App 留下的）当作 OneDrive。
+final syncStorageProvider = Provider<SyncStorage>((ref) =>
+    ref.watch(settingsProvider.select((s) => s.syncBackend)) ==
+            SyncBackend.webdav
+        ? WebdavSyncStorage(ref.watch(webdavServiceProvider).client)
+        : ref.watch(oneDriveStorageProvider));
 
 /// App-scoped controller for the console's settings config (login / push /
 /// pull). Long-lived so its session token + debounce survive navigation.

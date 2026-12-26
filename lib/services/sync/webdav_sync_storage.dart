@@ -1,70 +1,50 @@
-import 'dart:typed_data';
+import 'package:crypto/crypto.dart' show md5;
+import 'package:dio/dio.dart' show CancelToken;
 
-import 'package:dio/dio.dart' show CancelToken, DioException;
-import 'package:webdav_client/webdav_client.dart' as wd;
-
-import '../webdav/webdav_service.dart';
+import '../webdav/dav_client.dart';
+import '../webdav/webdav_service.dart' show WebDavService;
 import 'sync_storage.dart';
 
-/// [SyncStorage] over a generic WebDAV server, addressing shards as files
-/// under [WebDavService.syncRoot] (`/explore_journal/Sync/<rel>`).
-///
-/// Uses the byte-level `write` / `read` / `remove` methods of the underlying
-/// `webdav_client` (all dio-based and `CancelToken`-aware), so unlike the
-/// legacy zip backup there's no temp-file round-trip. Native only on the
-/// direct path — most WebDAV servers send no CORS headers, so the browser
-/// reaches them through the NAS proxy instead (a later phase).
+/// WebDAV 目录当作同步存储。[root] 是服务器上的目录：自家云在
+/// `/explore_journal/Sync`，与世界迷雾互通时指向它的 Sync 文件夹。
 class WebdavSyncStorage implements SyncStorage {
-  final WebDavService _dav;
-  WebdavSyncStorage(this._dav);
+  /// 自家云在服务器上的位置。
+  static const defaultRoot = '/explore_journal/Sync';
 
-  String _full(String rel) => '${WebDavService.syncRoot}/$rel';
+  final DavClient? _client;
+  final String root;
+  WebdavSyncStorage(this._client, {this.root = defaultRoot});
 
-  /// Parent directory of [_full]`(rel)`, for [wd.Client.mkdirAll].
-  String _parentDir(String full) {
-    final i = full.lastIndexOf('/');
-    return i <= 0 ? '/' : full.substring(0, i);
-  }
+  DavClient get _dav =>
+      _client ?? (throw StateError(WebDavService.notReady));
 
-  wd.Client get _client {
-    final c = _dav.rawClient;
-    if (c == null) throw StateError('WebDAV 未配置');
-    return c;
+  String _full(String rel) => rel.isEmpty ? root : '$root/$rel';
+
+  @override
+  String get id {
+    final c = _dav;
+    return 'webdav:${md5.convert('${c.base}|${c.user}|$root'.codeUnits)}';
   }
 
   @override
-  Future<void> putSyncFile(String rel, List<int> bytes,
-      {CancelToken? cancelToken}) async {
-    final full = _full(rel);
-    // Ensure the (possibly nested) parent exists. mkdirAll is idempotent;
-    // swallow its errors EXCEPT a cancellation, which must propagate.
-    try {
-      await _client.mkdirAll(_parentDir(full), cancelToken);
-    } catch (e) {
-      if (e is DioException && CancelToken.isCancel(e)) rethrow;
-    }
-    await _client.write(full, Uint8List.fromList(bytes),
-        cancelToken: cancelToken);
-  }
+  Future<String> putSyncFile(String rel, List<int> bytes,
+          {String? ifMatch, bool ifAbsent = false, CancelToken? cancelToken}) =>
+      _dav.put(_full(rel), bytes,
+          ifMatch: ifMatch, ifAbsent: ifAbsent, cancelToken: cancelToken);
 
   @override
-  Future<Uint8List?> getSyncFile(String rel, {CancelToken? cancelToken}) async {
-    try {
-      final data = await _client.read(_full(rel), cancelToken: cancelToken);
-      return Uint8List.fromList(data);
-    } on DioException catch (e) {
-      if (e.response?.statusCode == 404) return null;
-      rethrow;
-    }
-  }
+  Future<SyncFile?> getSyncFile(String rel,
+          {String? knownTag, CancelToken? cancelToken}) =>
+      _dav.get(_full(rel), knownTag: knownTag, cancelToken: cancelToken);
 
   @override
-  Future<void> deleteSyncFile(String rel, {CancelToken? cancelToken}) async {
-    try {
-      await _client.remove(_full(rel), cancelToken);
-    } on DioException catch (e) {
-      if (e.response?.statusCode == 404) return; // idempotent
-      rethrow;
-    }
+  Future<void> deleteSyncFile(String rel, {CancelToken? cancelToken}) =>
+      _dav.delete(_full(rel), cancelToken: cancelToken);
+
+  @override
+  Future<SyncListing?> listSyncDir(String dir,
+      {String? cursor, CancelToken? cancelToken}) async {
+    final entries = await _dav.list(_full(dir), cancelToken: cancelToken);
+    return entries == null ? null : SyncListing(entries);
   }
 }

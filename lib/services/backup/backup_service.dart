@@ -1,27 +1,36 @@
 import 'dart:convert';
-import 'dart:io';
-import 'package:archive/archive.dart';
-import 'package:drift/drift.dart'
-    show Value, Variable, UpdateKind, InsertMode;
+import 'dart:io' show File, FileSystemException;
+import 'dart:math' show max, min;
+import 'package:crypto/crypto.dart' show md5, sha256;
+import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'backup_credentials.dart';
+import 'backup_zip.dart';
 import '../../core/app_version.dart';
+import '../../core/journal_content.dart';
+import '../../core/prefs.dart' show PrefsStore;
+import '../../core/settings_file.dart';
 import '../../data/db/database.dart';
-import '../fog/fow_compat.dart'
-    show tileIdToFilename, buildFowTile, fowBlocksFromFile,
-        looksLikeFowTileName;
+import '../fog/fog_cells.dart';
+import '../fog/fog_engine.dart';
+import '../fog/fog_merge.dart';
+import '../fog/fog_migration.dart';
+import '../fog/fow_compat.dart';
 import '../leaderboard/leaderboard_model.dart';
 import '../../core/geo_math.dart' show haversineMeters;
 import '../leaderboard/leaderboard_service.dart';
+import '../media/journal_media_store.dart';
+
+/// (done, total, label) progress callback for export/import module steps.
+typedef BackupProgress = void Function(int done, int total, String label);
 
 /// Modular chunked zip backup. Schema v2.
 ///
 /// Why chunked instead of one big JSON: per-tile fog (à la Fog of World),
-/// per-month track points, per-peer chat let us:
+/// per-week track points, per-peer chat let us:
 ///   * support incremental sync later (compare file hashes per chunk)
 ///   * keep individual files small enough to diff / fix by hand
 ///   * avoid pinning a multi-MB JSON in RAM on import
@@ -32,25 +41,25 @@ import '../leaderboard/leaderboard_service.dart';
 /// journal/entries.jsonl                one entry per line (+updatedAt)
 /// layers/layers.json                   (+id for layerId remapping, +updatedAt)
 /// song_favorites/favorites.jsonl
-/// track_points/<yyyy-mm>.jsonl         chunked by month
+/// track_points/<yyyy-mm-k>.jsonl       chunked by week (k-th of the month)
 /// chat_messages/<peerId>.jsonl         chunked by peer
 /// planner_history/<sessionId>.json
 /// settings/app_settings.json           (+settings/meta.json updatedAt)
 /// fow/<layerUuid>/<obfuscatedName>     NATIVE Fog of World tile files —
 ///                                      drop them straight into a FoW Sync
 ///                                      folder (and vice versa: FoW tiles
-///                                      copied here import on the next sync)
-/// fog/index.json                       v2: per-block updatedAt sidecar
+///                                      copied here import as well)
 /// fog/erases.jsonl                     erase masks（迷雾增量减）
 /// imghost_uploads/registry.json
 /// geocode/cell_cache.json
 /// geocode/learned_regions.json
 /// ```
-/// v2 archives carried fog as `fog/<layerId>/<x>_<y>_<zoom>.bin`; import
-/// still reads that layout, export no longer writes it.
-/// (done, total, label) progress callback for export/import module steps.
-typedef BackupProgress = void Function(int done, int total, String label);
-
+/// v2 archives carried fog as `fog/<layerId>/<x>_<y>_<zoom>.bin`, and both v2
+/// and v3 used to add per-block timestamps in `fog/index.json`; import still
+/// reads all of that, export no longer writes it.
+///
+/// 内容相同的两台设备导出的字节也必须相同：云同步靠比对内容判断要不要传。所以行按
+/// 固定顺序排，时间一律写 UTC，图层编号由 uuid 算出来（见 [archiveLayerId]）。
 class BackupService {
   final AppDb db;
   /// Optional — when set, the leaderboard module is auto-included on export
@@ -61,7 +70,7 @@ class BackupService {
 
   static const archiveVersion = 3;
 
-  /// Module keys understood by [exportToArchive] / [importFromArchive].
+  /// 备份与同步认得的模块。
   static const allModules = <String>[
     'journal',
     'layers',
@@ -86,22 +95,33 @@ class BackupService {
   /// propagate (skipping them would resurrect erased data on every merge).
   static const requiredModules = <String>{'leaderboard', 'tombstones'};
 
+  /// 存在数据库外面的（SharedPreferences、排行榜自己的文件）。它们可能单独丢掉，所以「现在
+  /// 没有了」不说明是用户删的。
+  static const outsideDb = <String>{
+    'planner_history',
+    'settings',
+    'imghost_uploads',
+    'geocode_cache',
+    'learned_regions',
+    'leaderboard',
+  };
+
   static const moduleLabels = <String, String>{
     'journal': '旅行手账',
     'layers': '图层',
-    'fog_tiles': '迷雾瓦片（探索进度）',
+    'fog_tiles': '点亮的迷雾',
     'song_favorites': '歌曲收藏',
     'track_points': '轨迹点',
     'visits': '到访地点',
     'trips': '合并记录',
     'chat_messages': '聊天记录',
     'planner_history': 'AI 规划记录',
-    'settings': '应用设置',
+    'settings': '设置',
     'imghost_uploads': '图床上传记录',
-    'geocode_cache': '地理编码缓存',
-    'learned_regions': '学习到的行政区',
-    'leaderboard': '排行榜（自动包含）',
-    'tombstones': '删除记录（自动包含）',
+    'geocode_cache': '查过的地名',
+    'learned_regions': '去过的省市',
+    'leaderboard': '排行榜',
+    'tombstones': '删除记录',
   };
 
   /// Logical tables whose deletes are tombstoned + applied on import.
@@ -115,85 +135,68 @@ class BackupService {
     'merged_trips',
   ];
 
-  /// Wipe one module's LOCAL data (DB rows or prefs entry). Used by the
-  /// per-module "清除本机数据" buttons on the backup screen.
-  ///
-  /// This is a LOCAL clear, NOT a propagated delete: it does NOT record
-  /// tombstones. Two reasons — (1) the button literally says "本地数据", so a
-  /// later pull SHOULD restore from the cloud (users hit "清空后再从 OneDrive
-  /// 拉取" and expect their data back; tombstones silently blocked every row);
-  /// (2) tombstoning the whole table turns "I reset my local copy" into
-  /// "delete everything everywhere forever". Deliberate single-item deletes
-  /// (deleteLayer / deleteJournalById / …) still tombstone — those SHOULD
-  /// propagate. Returns a short human-readable summary of what was cleared.
-  Future<String> clearModule(String key) async {
+  /// 清掉这台设备上的一类内容。不留删除记录：这不是要所有设备都删，下次同步还会从云端
+  /// 拿回来。真要删某一篇、某一层，走各自的删除，那才会传到别的设备。
+  Future<void> clearModule(String key) async {
+    await _forgetSync();
     switch (key) {
       case 'journal':
         await db.delete(db.journalEntries).go();
-        return '已清除本机手账';
       case 'layers':
-        // Re-home ALL content onto ONE fresh default layer — a genuine clean
-        // slate. Deleting layers alone springs them back via the startup
-        // self-heal (content still references their ids), which is why the
-        // clear "没有清空全部".
+        // 内容都归到一个新的默认图层：只删图层的话，启动时又会照着内容里的编号补回来。
         await db.resetContentToDefaultLayer();
-        return '已清除本机图层（内容已归入单一默认图层）';
       case 'fog_tiles':
         await db.delete(db.fogTiles).go();
         await db.delete(db.fogErases).go();
-        return '已清除本机迷雾';
       case 'track_points':
         await db.delete(db.trackPoints).go();
-        return '已清除本机轨迹点';
       case 'visits':
         await db.delete(db.visits).go();
         await db.delete(db.places).go();
-        return '已清除本机到访地点（可从轨迹重新识别）';
       case 'trips':
         await db.delete(db.mergedTrips).go();
-        return '已清除本机合并记录（原始轨迹段不受影响）';
       case 'chat_messages':
         await db.delete(db.chatMessages).go();
-        return '已清除本机聊天记录';
       case 'song_favorites':
         await db.delete(db.songFavorites).go();
-        return '已清除本机歌曲收藏';
-      case 'planner_history':
-        await (await SharedPreferences.getInstance())
-            .remove('planner_history_v1');
-        return '已清除本机 AI 规划记录';
-      case 'imghost_uploads':
-        await (await SharedPreferences.getInstance())
-            .remove('img_host_uploads_v1');
-        return '已清除本机图床上传记录';
-      case 'geocode_cache':
-        await (await SharedPreferences.getInstance())
-            .remove('geocode_cell_cache_v1');
-        return '已清除本机地理编码缓存';
-      case 'learned_regions':
-        await (await SharedPreferences.getInstance())
-            .remove('learned_regions_v1');
-        return '已清除本机学习到的行政区';
       case 'settings':
-        // Never wipe credentials via this button — only the non-secret prefs.
-        final prefs = await SharedPreferences.getInstance();
-        final raw = prefs.getString('app_settings_v1');
-        if (raw != null) {
-          final j = jsonDecode(raw) as Map<String, dynamic>;
-          for (final k in j.keys.toList()) {
-            if (!kVaultSecretKeys.contains(k)) j.remove(k);
-          }
-          await prefs.setString('app_settings_v1', jsonEncode(j));
-        }
-        return '已重置本机应用设置（保留登录凭据）';
-      case 'leaderboard':
-        return '排行榜为社区共享数据，未提供本机清除';
-      case 'tombstones':
-        await db.delete(db.tombstones).go();
-        return '已清除本机删除记录';
+        await (await SettingsFile.open()).reset();
       default:
-        return '未知模块：$key';
+        final stored = const {
+          'planner_history': 'planner_history_v1',
+          'imghost_uploads': 'img_host_uploads_v1',
+          'geocode_cache': 'geocode_cell_cache_v1',
+          'learned_regions': 'learned_regions_v1',
+        }[key];
+        if (stored == null) throw ArgumentError.value(key, 'key');
+        await (await SharedPreferences.getInstance()).remove(stored);
     }
+  }
+
+  /// 清掉这台设备上的密码和登录。云端加了密的那份原样留着，别的设备还要用：下次同步会
+  /// 重新取来、照原样传回去，而不是当成这台把密码都删了。
+  Future<void> clearSecrets() async {
+    await _forgetSync();
+    await PrefsStore.forgetSecrets();
+  }
+
+  /// 这台丢过设置或密码（见 [SettingsFile.kLost]）的话，同步前先当作从没同步过。
+  Future<void> recoverLost() async {
+    final p = await SharedPreferences.getInstance();
+    if (!p.containsKey(SettingsFile.kLost)) return;
+    await _forgetSync();
+    await p.remove(SettingsFile.kLost);
+  }
+
+  /// 忘掉所有云端的同步进度：本机的数据整个换掉、清掉之后，「上次同步过」就不成立了，
+  /// 下次同步要当作头一次，从云端把内容重新并进来，而不是把本机没有的当成删掉的。
+  Future<void> _forgetSync() async {
+    await db.delete(db.fogSyncBases).go();
+    await (db.delete(db.localMeta)
+          ..where((m) =>
+              m.key.like('sync_seen:%') |
+              m.key.isIn([_sealedKey, _cloudSealedKey])))
+        .go();
   }
 
   // ─── Export ─────────────────────────────────────────────────────────────
@@ -203,66 +206,86 @@ class BackupService {
   /// `_kIsolatePackThreshold` 同一思路）。
   static const int _kIsolateEncodeThreshold = 256 << 10;
 
-  /// Build the zip in memory and return its raw bytes.
-  ///
-  /// JSON 序列化和 deflate 都是纯 CPU，放进同一个 isolate 一次做完 —— 本地导出
-  /// 只付一次 isolate 往返，UI 在几十万轨迹点的导出期间不再卡死。
-  Future<Uint8List> exportToArchive(Set<String> selected,
+  /// 导出成一个 zip 文件。轨迹一周一周地写：几年的点全攒在内存里再压缩，手机也受不了。
+  Future<void> exportToFile(File file, Set<String> modules,
       {BackupProgress? onProgress, String? credentialsPassword}) async {
-    final (specs, total) = await _collectExport(selected,
-        onProgress: onProgress, credentialsPassword: credentialsPassword);
-    onProgress?.call(total, total, '序列化并压缩…');
-    final bytes = (!kIsWeb && _estimateSpecBytes(specs) > _kIsolateEncodeThreshold)
-        ? await compute(_encodeAndZip, specs)
-        : _encodeAndZip(specs);
-    onProgress?.call(total, total, '导出完成');
-    return bytes;
+    final zip = ZipWriter(file.path);
+    try {
+      await zip.add(await exportToFiles(modules,
+          trackWeeks: const {},
+          credentialsPassword: credentialsPassword,
+          onProgress: onProgress));
+      if (modules.contains('journal')) {
+        final photos = await _localPhotos();
+        for (final (i, MapEntry(key: name, value: path))
+            in photos.entries.indexed) {
+          onProgress?.call(i, photos.length, '导出手账照片…');
+          final Uint8List bytes;
+          try {
+            bytes = await File(path).readAsBytes();
+          } on FileSystemException catch (e) {
+            debugPrint('[BackupService] 照片读不出来，没带上: $e');
+            continue;
+          }
+          await zip.add({'$_photosDir/$name': bytes}, pack: false);
+        }
+      }
+      if (!modules.contains('track_points')) return;
+      final weeks = (await trackWeekSignatures()).keys.toList()..sort();
+      for (final (i, week) in weeks.indexed) {
+        onProgress?.call(i, weeks.length, '导出${moduleLabels['track_points']}…');
+        await zip.add(await exportToFiles({'track_points'},
+            forSync: true, trackWeeks: {week}));
+      }
+    } finally {
+      zip.close();
+    }
   }
 
-  /// Build the archive's entries as a plain path → bytes map, WITHOUT zipping.
-  /// This is the sync engine's entry point: it regroups the entries into shard
-  /// zips itself, so producing (and then re-inflating) one big zip here was
-  /// pure wasted CPU — the single biggest cause of the sync dialog sitting at
-  /// "0% 导出本地数据". [onProgress] ticks once per module so the UI can move.
+  /// 备份里放照片的文件夹。
+  static const _photosDir = 'journal_media';
+
+  /// 手账里只存在这台设备上的照片：文件名 → 在哪儿。传到图床的，手账里有地址就够了；云同步
+  /// 也不带，照片太大。
+  Future<Map<String, String>> _localPhotos() async {
+    final out = <String, String>{};
+    for (final e in await db.journalWithLocalImages()) {
+      for (final src in journalImages(e.mediaPaths, e.richContent)) {
+        if (isRemoteImage(src)) continue;
+        if (await JournalMediaStore.find(src) case final path?) {
+          out[p.basename(src)] = path;
+        }
+      }
+    }
+    return out;
+  }
+
+  /// 导出成「路径 → 内容」。[onProgress] 每个模块报一次。
   ///
   /// 各模块只在这里查库、把行转成普通 Map；真正的 jsonEncode / utf8 / FOW 瓦片
   /// 打包在 [_encodeEntries] 里做，产物够大就丢进 isolate。
   Future<Map<String, List<int>>> exportToFiles(
     Set<String> selected, {
     BackupProgress? onProgress,
-    // Sync-path knobs (see SyncEngine._buildLocalShards):
-    //  * deterministic — omit `exportedAt` so identical data always produces
-    //    byte-identical output. With the timestamp in, meta.zip's MD5 changed
-    //    on EVERY export, so every syncUp re-uploaded it and every syncDown
-    //    re-fetched + re-merged it even when nothing had changed.
-    //  * includeManifest/forceRequired/manifestModules — let the sync engine
-    //    export one shard-group at a time (manifest only rides in the meta
-    //    group) while the manifest still lists the FULL selected module set.
-    bool deterministic = false,
-    bool includeManifest = true,
-    bool forceRequired = true,
-    List<String>? manifestModules,
     // Non-null (and non-empty) means "seal the credentials into this archive
     // under this password". Two sources: a human typing one into the backup
-    // dialog, or — on the unattended sync path — `syncCredentialsPassphrase`
-    // from the settings themselves, which is how credentials roam between the
-    // user's own devices without anyone typing anything per sync. Null means the
-    // archive carries no credentials at all (the settings blob still has every
-    // secret scrubbed). See BackupCredentials for the threat model.
+    // dialog, or — on the sync path — `syncCredentialsPassphrase` from the
+    // settings themselves, which is how credentials roam between the user's own
+    // devices without anyone typing anything per sync. Null means the archive
+    // carries no credentials at all (the settings blob still has every secret
+    // scrubbed). See BackupCredentials for the threat model.
     String? credentialsPassword,
-    // True only for the unattended sync path — see the settings module below.
-    // Callers whose password came from a human leave this false.
-    bool credentialsAreForSync = false,
+    // 云同步用：不写带时间的清单，不硬塞必选模块，凭据里去掉同步口令本身。
+    bool forSync = false,
+    // 只导出这几周的轨迹，见 [trackWeekSignatures]；null = 全部。
+    Set<String>? trackWeeks,
   }) async {
     final (specs, total) = await _collectExport(
       selected,
       onProgress: onProgress,
-      deterministic: deterministic,
-      includeManifest: includeManifest,
-      forceRequired: forceRequired,
-      manifestModules: manifestModules,
       credentialsPassword: credentialsPassword,
-      credentialsAreForSync: credentialsAreForSync,
+      forSync: forSync,
+      trackWeeks: trackWeeks,
     );
     onProgress?.call(total, total, '序列化 JSON…');
     final out = (!kIsWeb && _estimateSpecBytes(specs) > _kIsolateEncodeThreshold)
@@ -279,16 +302,20 @@ class BackupService {
   Future<(List<List<Object?>>, int)> _collectExport(
     Set<String> selected, {
     BackupProgress? onProgress,
-    bool deterministic = false,
-    bool includeManifest = true,
-    bool forceRequired = true,
-    List<String>? manifestModules,
     String? credentialsPassword,
-    bool credentialsAreForSync = false,
+    bool forSync = false,
+    Set<String>? trackWeeks,
   }) async {
     // Force the required modules — caller can't opt out.
-    final modules =
-        forceRequired ? {...selected, ...requiredModules} : {...selected};
+    final modules = forSync ? selected : {...selected, ...requiredModules};
+    if (modules.contains('fog_tiles')) await FogMigration.ensureThin(db);
+    // 图层没了、里面的东西还没安置好的（上次搬到一半存储满了），先安置：图层号只在这台设备
+    // 上有意义，带着它导出去，别处会放进不相干的图层。安置不了就不导。
+    if (trackWeeks == null) await db.ensureLayersForContent();
+    final layerIds = {
+      for (final l in await db.allLayers())
+        if (l.uuid.isNotEmpty) l.id: archiveLayerId(l.uuid),
+    };
     final specs = <List<Object?>>[];
     final total = modules.where(allModules.contains).length;
     var done = 0;
@@ -315,41 +342,44 @@ class BackupService {
     }
 
     // Manifest first so reads can short-circuit on version mismatch.
-    if (includeManifest) {
+    if (!forSync) {
       addJson('manifest.json', {
         'version': archiveVersion,
-        if (!deterministic) 'exportedAt': DateTime.now().toIso8601String(),
+        'exportedAt': _utc(DateTime.now()),
         'appVersion': kAppVersion,
-        'modules': [...(manifestModules ?? modules)]..sort(),
+        'modules': modules.toList()..sort(),
       });
     }
 
     if (modules.contains('journal')) {
       await step('journal');
-      final rows = await db.select(db.journalEntries).get();
-      debugPrint('[BackupService] export journal — ${rows.length} entries '
-          '(${rows.where((r) => r.uuid.isEmpty).length} with empty uuid)');
+      final rows = await (db.select(db.journalEntries)
+            ..orderBy([(r) => OrderingTerm(expression: r.time), _byUuid]))
+          .get();
+      debugPrint('[BackupService] export journal — ${rows.length} entries');
       addJsonl('journal/entries.jsonl', [
         for (final r in rows)
           {
             'uuid': r.uuid,
-            'time': r.time.toIso8601String(),
+            'time': _utc(r.time),
             'lat': r.lat,
             'lng': r.lng,
             'title': r.title,
             'richContent': r.richContent,
             'mediaPaths': r.mediaPaths,
-            'layerId': r.layerId,
+            'layerId': layerIds[r.layerId] ?? r.layerId,
             'level': r.level,
             'ownerPeerId': r.ownerPeerId,
-            'updatedAt': r.updatedAt?.toIso8601String(),
+            'updatedAt': _utcOrNull(r.updatedAt),
           }
       ]);
     }
 
     if (modules.contains('layers')) {
       await step('layers');
-      final rows = await db.select(db.trackLayers).get();
+      final rows = await (db.select(db.trackLayers)
+            ..orderBy([(r) => OrderingTerm(expression: r.createdAt), _byUuid]))
+          .get();
       debugPrint('[BackupService] export layers — ${rows.length} layers '
           '[${rows.map((r) => '${r.id}:${r.uuid.isEmpty ? "∅" : r.uuid}:${r.name}').join(' | ')}]');
       addJson(
@@ -357,27 +387,34 @@ class BackupService {
           rows
               .map((r) => {
                     'uuid': r.uuid,
-                    // Local autoincrement id — journal/track rows reference
-                    // layers by this number, which differs across devices.
-                    // Import uses id→uuid→local-id to remap them.
-                    'id': r.id,
+                    // journal/track rows reference layers by this number;
+                    // import maps it back to the local row via the uuid.
+                    'id': layerIds[r.id] ?? r.id,
                     'name': r.name,
                     'colorValue': r.colorValue,
                     'visible': r.visible,
                     'tag': r.tag,
-                    'createdAt': r.createdAt.toIso8601String(),
+                    'createdAt': _utc(r.createdAt),
                     // Per-layer path style (null = inherit global default).
                     'pathColor': r.pathColor,
                     'pathOpacity': r.pathOpacity,
                     'pathWidth': r.pathWidth,
-                    'updatedAt': r.updatedAt?.toIso8601String(),
+                    'updatedAt': _utcOrNull(r.updatedAt),
                   })
               .toList());
+      // 云同步里图层表和删除记录是两个文件，会断在中间；没见过这个图层的设备这时只看到
+      // 它不在表里，里面的东西就不知道该跟去哪儿。所以去向和图层表放在一起。
+      if (forSync) {
+        final gone = await _tombstones(layers: true);
+        if (gone.isNotEmpty) addJsonl(_goneLayers, gone);
+      }
     }
 
     if (modules.contains('song_favorites')) {
       await step('song_favorites');
-      final rows = await db.select(db.songFavorites).get();
+      final rows = await (db.select(db.songFavorites)
+            ..orderBy([(r) => OrderingTerm(expression: r.addedAt), _byUuid]))
+          .get();
       addJsonl('song_favorites/favorites.jsonl', [
         for (final r in rows)
           {
@@ -387,7 +424,7 @@ class BackupService {
             'artist': r.artist,
             'coverUrl': r.coverUrl,
             'source': r.source,
-            'addedAt': r.addedAt.toIso8601String(),
+            'addedAt': _utc(r.addedAt),
             'lat': r.lat,
             'lng': r.lng,
           }
@@ -396,37 +433,45 @@ class BackupService {
 
     if (modules.contains('track_points')) {
       await step('track_points');
-      final rows = await db.select(db.trackPoints).get();
-      // Group by yyyy-mm — track point counts can hit hundreds of
-      // thousands; one file per month keeps each manageable.
-      final byMonth = <String, List<Map<String, dynamic>>>{};
-      for (final r in rows) {
-        final ym =
-            '${r.time.year}-${r.time.month.toString().padLeft(2, '0')}';
-        (byMonth[ym] ??= []).add({
-          'uuid': r.uuid,
-          'lat': r.lat,
-          'lng': r.lng,
-          'time': r.time.toIso8601String(),
-          'accuracy': r.accuracy,
-          'altitude': r.altitude,
-          'speed': r.speed,
-          // Per-point render width (null on pre-v5 rows) — without it a
-          // restore would flatten manual dabs / trails to the layer default.
-          'width': r.width,
-          'layerId': r.layerId,
-          if (r.flags != 0) 'flags': r.flags,
-        });
-      }
-      for (final entry in byMonth.entries) {
-        addJsonl('track_points/${entry.key}.jsonl', entry.value);
+      // 一周一个文件：点数会到几十万，录一段路只该牵动最近的那一小份。
+      for (final week in (trackWeeks ??
+              (await trackWeekSignatures()).keys.toSet())
+          .toList()
+        ..sort()) {
+        final (from, to) = _weekRange(week);
+        final rows = await (db.select(db.trackPoints)
+              ..where((p) =>
+                  p.time.isBiggerOrEqualValue(from) &
+                  p.time.isSmallerThanValue(to))
+              ..orderBy([(p) => OrderingTerm(expression: p.time), _byUuid]))
+            .get();
+        addJsonl('track_points/$week.jsonl', [
+          for (final r in rows)
+            {
+              'uuid': r.uuid,
+              'lat': r.lat,
+              'lng': r.lng,
+              'time': _utc(r.time),
+              'accuracy': r.accuracy,
+              'altitude': r.altitude,
+              'speed': r.speed,
+              // Per-point render width (null on pre-v5 rows) — without it a
+              // restore would flatten manual dabs / trails to the layer
+              // default.
+              'width': r.width,
+              'layerId': layerIds[r.layerId] ?? r.layerId,
+              if (r.flags != 0) 'flags': r.flags,
+            }
+        ]);
       }
     }
 
     if (modules.contains('visits')) {
       await step('visits');
-      final placeRows = await db.select(db.places).get();
-      final visitRows = await db.select(db.visits).get();
+      final placeRows = await (db.select(db.places)..orderBy([_byUuid])).get();
+      final visitRows = await (db.select(db.visits)
+            ..orderBy([(v) => OrderingTerm(expression: v.startedAt), _byUuid]))
+          .get();
       final layerUuidById = {
         for (final l in await db.allLayers()) l.id: l.uuid,
       };
@@ -457,8 +502,8 @@ class BackupService {
             'country': p.country,
             'province': p.province,
             'city': p.city,
-            'createdAt': p.createdAt.toIso8601String(),
-            'updatedAt': p.updatedAt?.toIso8601String(),
+            'createdAt': _utc(p.createdAt),
+            'updatedAt': _utcOrNull(p.updatedAt),
           }
       ]);
       addJsonl('visits/visits.jsonl', [
@@ -468,8 +513,8 @@ class BackupService {
             // Cross-device references travel as UUIDs — local ids differ.
             'placeUuid': v.placeId == null ? null : placeUuidById[v.placeId],
             'layerUuid': layerUuidById[v.layerId],
-            'startedAt': v.startedAt.toIso8601String(),
-            'endedAt': v.endedAt.toIso8601String(),
+            'startedAt': _utc(v.startedAt),
+            'endedAt': _utc(v.endedAt),
             'lat': v.lat,
             'lng': v.lng,
             'radius': v.radius,
@@ -479,16 +524,17 @@ class BackupService {
             'confidence': v.confidence,
             'confidenceJson': v.confidenceJson,
             'detectionVersion': v.detectionVersion,
-            'deletedAt': v.deletedAt?.toIso8601String(),
-            'createdAt': v.createdAt.toIso8601String(),
-            'updatedAt': v.updatedAt?.toIso8601String(),
+            'deletedAt': _utcOrNull(v.deletedAt),
+            'createdAt': _utc(v.createdAt),
+            'updatedAt': _utcOrNull(v.updatedAt),
           }
       ]);
     }
 
     if (modules.contains('trips')) {
       await step('trips');
-      final rows = await db.allMergedTrips();
+      final rows = await db.allMergedTrips()
+        ..sort((a, b) => a.uuid.compareTo(b.uuid));
       addJsonl('trips/trips.jsonl', [
         for (final t in rows)
           {
@@ -497,31 +543,35 @@ class BackupService {
             // Already layer-UUID based (see MergedTrips docs) — safe to
             // ship verbatim.
             'segmentsJson': t.segmentsJson,
-            'createdAt': t.createdAt.toIso8601String(),
-            'updatedAt': t.updatedAt?.toIso8601String(),
+            'createdAt': _utc(t.createdAt),
+            'updatedAt': _utcOrNull(t.updatedAt),
           }
       ]);
     }
 
     if (modules.contains('chat_messages')) {
       await step('chat_messages');
-      final rows = await db.select(db.chatMessages).get();
-      final byPeer = <String, List<Map<String, dynamic>>>{};
+      final rows = await (db.select(db.chatMessages)
+            ..orderBy([(r) => OrderingTerm(expression: r.time), _byUuid]))
+          .get();
+      final byFile = <String, List<Map<String, dynamic>>>{};
       for (final r in rows) {
-        final pid = r.peerId.isEmpty ? '_unknown' : r.peerId;
-        (byPeer[pid] ??= []).add({
+        // 文件名只留安全的字符。洗完重名的（两个中文名都成了下划线）放进同一个文件，
+        // 每行自己带着 peerId；各写各的话后一个会把前一个盖掉。
+        final file = r.peerId.isEmpty
+            ? '_unknown'
+            : r.peerId.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+        (byFile[file] ??= []).add({
           'uuid': r.uuid,
           'peerId': r.peerId,
           'author': r.author,
           'content': r.content,
-          'time': r.time.toIso8601String(),
+          'time': _utc(r.time),
           'outbound': r.outbound,
         });
       }
-      for (final entry in byPeer.entries) {
-        // Strip slashes so peer ids don't accidentally create subpaths.
-        final safe = entry.key.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
-        addJsonl('chat_messages/$safe.jsonl', entry.value);
+      for (final entry in byFile.entries) {
+        addJsonl('chat_messages/${entry.key}.jsonl', entry.value);
       }
     }
 
@@ -531,7 +581,12 @@ class BackupService {
       final raw = prefs.getString('planner_history_v1');
       if (raw != null) {
         final list = (jsonDecode(raw) as List).cast<Map<String, dynamic>>();
+        // 与 PlannerHistory 自己清理的期限一致：每台设备清理的时机不同，带上过期的
+        // 只会让它们在设备之间传来传去。
+        final cutoff = DateTime.now().subtract(const Duration(days: 30));
         for (final session in list) {
+          final at = DateTime.tryParse('${session['updatedAt']}');
+          if (at != null && at.isBefore(cutoff)) continue;
           final id = (session['id']?.toString() ?? '_').replaceAll(
               RegExp(r'[^A-Za-z0-9_-]'), '_');
           addJson('planner_history/$id.json', session);
@@ -541,53 +596,17 @@ class BackupService {
 
     if (modules.contains('settings')) {
       await step('settings');
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString('app_settings_v1');
-      if (raw != null) {
-        // Strip secrets from the exported settings — backup files
-        // routinely end up on cloud storage, shared with friends, or
-        // pulled apart by the user themselves. The user re-enters
-        // credentials on the receiving device. Anything stored in
-        // platform secure storage (SecureCredentials) is never written
-        // here in the first place; this guards the legacy-format
-        // fields that still live in app_settings_v1.
-        final scrubbed = _scrubSettings(raw);
-        addText('settings/app_settings.json', scrubbed);
-        // The credentials the scrub just removed, sealed under the user's
-        // password in a member of their own. Without this an export cannot
-        // actually restore the app: you land on the new device re-typing a
-        // WebDAV password, a GitHub token, an OneDrive session and several API
-        // keys by hand. With it, a stolen archive is worth exactly what it was
-        // worth before — the settings above still have every secret as null.
-        //
-        // No password → no member at all, rather than an empty envelope: an
-        // envelope announces "this backup has credentials" and costs the
-        // importer a password prompt for nothing.
-        if (credentialsPassword != null && credentialsPassword.isNotEmpty) {
-          final creds = _collectSecrets(raw);
-          // The two paths differ here, and the difference is the whole
-          // bootstrap story:
-          //
-          //  * a HUMAN-typed backup password → keep the sync passphrase in the
-          //    blob. Restoring that backup on a new device is how the new device
-          //    acquires it, and from then on sync carries credentials by itself.
-          //  * the SYNC path → drop it. Encrypting the sync passphrase with the
-          //    sync passphrase tells a device that already has it nothing, and a
-          //    device that lacks it still cannot open the blob.
-          if (credentialsAreForSync) {
-            creds.remove('syncCredentialsPassphrase');
-          }
-          if (creds.isNotEmpty) {
-            addText(BackupCredentials.fileName,
-                await BackupCredentials.seal(creds, credentialsPassword));
-          }
-        }
-        // LWW sidecar — lets import keep the LOCAL settings when they are
-        // newer than the archive's, instead of blindly overwriting.
-        final ts = prefs.getString('settings_updated_at');
-        if (ts != null) {
-          addJson('settings/meta.json', {'updatedAt': ts});
-        }
+      final file = await SettingsFile.open();
+      final settings = file.archive(sync: forSync);
+      if (settings != null) {
+        addText('settings/app_settings.json',
+            _sortedJson(jsonEncode(settings.values)));
+        addJson('settings/meta.json', settings.meta);
+        // 备份会放到网盘上、发给别人，密码另外用口令加密带上；没有口令就干脆没有这个
+        // 文件，免得导入时白问一遍。
+        final sealed = await _sealed(file, credentialsPassword ?? '',
+            forSync: forSync);
+        if (sealed != null) addText(BackupCredentials.fileName, sealed);
       }
     }
 
@@ -597,245 +616,315 @@ class BackupService {
       // one FoW tile file per 128×128-block tile per layer. The files are
       // byte-compatible with FoW's own Sync folder — copy them there to
       // hand this data to Fog of World, or drop FoW's files in here to
-      // bring them in — and double as our sync shards (a change in one
-      // tile re-uploads only that tile).
-      final layerUuidById = {
-        for (final l in await db.allLayers())
-          l.id: l.uuid.isNotEmpty ? l.uuid : 'layer-${l.id}',
-      };
-      final rows = await db.select(db.fogTiles).get();
-      // Group blocks per (layer, FoW tile). tileX/tileY are block-global
-      // coords (fowTile*128 + block). Block key = by * 128 + bx —— 用 int 而
-      // 不是 (bx, by) 记录，是为了这张表能原样进 compute() 的入参；瓦片本身
-      // （含 zlib 压缩）在 _encodeEntries 里才 buildFowTile。
-      final grouped =
-          <int, Map<(int, int), Map<int, Uint8List>>>{};
-      for (final r in rows) {
-        if (r.zoom != 100) continue; // only the FOW-block sentinel rows
-        final tiles = grouped.putIfAbsent(r.layerId, () => {});
-        final blocks = tiles.putIfAbsent(
-            (r.tileX ~/ 128, r.tileY ~/ 128), () => {});
-        blocks[(r.tileY % 128) * 128 + (r.tileX % 128)] = r.bitmap;
-      }
-      for (final layerEntry in grouped.entries) {
-        final layerKey =
-            layerUuidById[layerEntry.key] ?? 'layer-${layerEntry.key}';
-        for (final tileEntry in layerEntry.value.entries) {
-          final (tx, ty) = tileEntry.key;
-          final name = tileIdToFilename(ty * 512 + tx);
+      // bring them in.
+      for (final l in await db.allLayers()) {
+        if (l.uuid.isEmpty) continue;
+        final tiles = <int, Map<int, Uint8List>>{};
+        for (final r
+            in await db.fogTilesForLayers([l.id], FogEngine.tileZoom)) {
+          (tiles[fogTileOf(r.tileX, r.tileY)] ??=
+              {})[(r.tileY % 128) * 128 + (r.tileX % 128)] = r.bitmap;
+        }
+        for (final id in tiles.keys.toList()..sort()) {
           specs.add([
-            'fow/$layerKey/$name',
+            'fow/${l.uuid}/${tileIdToFilename(id)}',
             _kEntryFowTile,
-            <Object>[tx, ty, tileEntry.value],
+            <Object>[id % 512, id ~/ 512, tiles[id]!],
           ]);
         }
       }
-      // Side-car the FoW format can't carry: per-block updatedAt (drives
-      // the LWW part of the merge) keyed by layer UUID so it survives
-      // devices whose autoincrement layer ids differ.
-      addJson('fog/index.json', {
-        'v': 2,
-        'blocks': [
-          for (final r in rows)
-            {
-              'l': layerUuidById[r.layerId] ?? 'layer-${r.layerId}',
-              'x': r.tileX,
-              'y': r.tileY,
-              'z': r.zoom,
-              't': r.updatedAt.toIso8601String(),
-            }
-        ],
-      });
       // Erase masks（迷雾增量减）: which pixels the eraser swept, and when.
       // Import unions bitmaps and then applies these to copies that predate
       // the erase — without them a union merge would resurrect every erase.
-      await db.gcFogErases();
-      final erases = await db.allFogErases();
-      if (erases.isNotEmpty) {
-        addJsonl('fog/erases.jsonl', [
-          for (final e in erases)
-            {
-              'l': layerUuidById[e.layerId] ?? 'layer-${e.layerId}',
-              'x': e.tileX,
-              'y': e.tileY,
-              'z': e.zoom,
-              'mask': base64Encode(e.mask),
-              't': e.erasedAt.toIso8601String(),
-            }
-        ]);
-      }
+      final erases = encodeFogErases(await localFogErases(db));
+      if (erases.isNotEmpty) addText(kFogErasesPath, erases);
     }
 
     if (modules.contains('imghost_uploads')) {
       await step('imghost_uploads');
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString('img_host_uploads_v1');
+      final raw = (await SharedPreferences.getInstance())
+          .getString('img_host_uploads_v1');
       if (raw != null) {
-        addText('imghost_uploads/registry.json', raw);
+        addText('imghost_uploads/registry.json',
+            _sortedJson(jsonEncode(await _portableUploads(jsonDecode(raw)))));
       }
     }
 
-    if (modules.contains('geocode_cache')) {
-      await step('geocode_cache');
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString('geocode_cell_cache_v1');
-      if (raw != null) {
-        addText('geocode/cell_cache.json', raw);
-      }
-    }
-
-    if (modules.contains('learned_regions')) {
-      await step('learned_regions');
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString('learned_regions_v1');
-      if (raw != null) {
-        addText('geocode/learned_regions.json', raw);
-      }
+    for (final (module, path, key) in _geoCaches) {
+      if (!modules.contains(module)) continue;
+      await step(module);
+      final raw = (await SharedPreferences.getInstance()).getString(key);
+      if (raw != null) addText(path, _sortedJson(raw));
     }
 
     if (modules.contains('tombstones')) {
       await step('tombstones');
-      // Old markers have outlived every device's next sync — drop them so
-      // the file doesn't grow forever.
-      await db.gcTombstones();
-      final rows = await db.allTombstones();
-      if (rows.isNotEmpty) {
-        addJsonl('tombstones/tombstones.jsonl', [
-          for (final t in rows)
-            {
-              'tbl': t.tbl,
-              'uuid': t.uuid,
-              'deletedAt': t.deletedAt.toIso8601String(),
-            }
-        ]);
-      }
+      final rows = await _tombstones();
+      if (rows.isNotEmpty) addJsonl('tombstones/tombstones.jsonl', rows);
     }
 
     if (modules.contains('leaderboard') && leaderboard != null) {
       await step('leaderboard');
+      // 应用刚打开时榜单可能还没从文件里读出来，不等的话会备份成空的。
+      await leaderboard!.load();
       // One line per entry — same on-wire shape as the P2P gossip path,
       // so importing a backup is just "merge a batch from your past self".
-      addJsonl('leaderboard/entries.jsonl', leaderboard!.toExportList());
+      addJsonl(
+          'leaderboard/entries.jsonl',
+          leaderboard!.toExportList()
+            ..sort((a, b) => '${a['peerId']}'.compareTo('${b['peerId']}')));
     }
 
     return (specs, total);
   }
 
-  /// Write the archive bytes to a timestamped `.zip` under documents/ and
-  /// return the file. Used by both local export and WebDAV upload — the
-  /// archive bytes are identical, only the destination differs.
+  /// 云同步时跟着图层表走的那份图层删除记录。
+  static const _goneLayers = 'layers/gone.jsonl';
+
+  /// 删除记录，[layers] = 只要图层的。放了很久的先清掉：每台设备早都同步过了，不清的话
+  /// 文件会一直变大。
+  Future<List<Map<String, dynamic>>> _tombstones({bool layers = false}) async {
+    await db.gcTombstones();
+    final rows = await (db.select(db.tombstones)
+          ..orderBy([(t) => OrderingTerm(expression: t.tbl), _byUuid]))
+        .get();
+    return [
+      for (final t in rows)
+        if (!layers || t.tbl == 'track_layers')
+          {
+            'tbl': t.tbl,
+            'uuid': t.uuid,
+            'deletedAt': _utc(t.deletedAt),
+          }
+    ];
+  }
+
+  /// 轨迹按 UTC 的「某月第几周」归档，如 `2026-12-4`。返回每一周的记号：与上次相同就说明
+  /// 这一周的点没有增删、没有换图层，不用重新导出就知道没变。
+  Future<Map<String, String>> trackWeekSignatures() async {
+    final layerIds = {
+      for (final l in await db.allLayers()) '${l.id}': archiveLayerId(l.uuid),
+    };
+    final rows = await db
+        .customSelect("SELECT strftime('%Y-%m-', time, 'unixepoch') || "
+            "((strftime('%d', time, 'unixepoch') - 1) / 7 + 1) AS week, "
+            'COUNT(*) AS n, SUM(id) AS i, SUM(id * layer_id % 1000003) AS l, '
+            'GROUP_CONCAT(DISTINCT layer_id) AS layers '
+            'FROM track_points GROUP BY 1')
+        .get();
+    return {
+      for (final r in rows)
+        if (r.readNullable<String>('week') case final week?)
+          week: [
+            r.read<int>('n'),
+            r.read<int>('i'),
+            r.read<int>('l'),
+            for (final id in r.read<String>('layers').split(',')..sort())
+              layerIds[id] ?? id,
+          ].join('.'),
+    };
+  }
+
+  static (DateTime, DateTime) _weekRange(String week) {
+    final [y, m, k] = week.split('-').map(int.parse).toList();
+    return (
+      DateTime.utc(y, m, k * 7 - 6),
+      k == 5 ? DateTime.utc(y, m + 1) : DateTime.utc(y, m, k * 7 + 1),
+    );
+  }
+
+  static OrderingTerm _byUuid(dynamic table) =>
+      OrderingTerm(expression: table.uuid as Expression<String>);
+
+  static String _utc(DateTime t) => t.toUtc().toIso8601String();
+  static String? _utcOrNull(DateTime? t) => t == null ? null : _utc(t);
+
+  /// 存在偏好里的两份地理缓存：模块、归档路径、偏好键。
+  static const _geoCaches = [
+    ('geocode_cache', 'geocode/cell_cache.json', 'geocode_cell_cache_v1'),
+    ('learned_regions', 'geocode/learned_regions.json', 'learned_regions_v1'),
+  ];
+
+  /// 图床记录换成别的设备也看得懂的样子：只带已经传好的（没传好的原图只在这台设备上），
+  /// 手账用 uuid 指认 —— 本机的自增 id 在别的设备上是另一篇手账，删它时会误删这边的图。
+  Future<Object?> _portableUploads(Object? registry) async {
+    if (registry is! Map<String, dynamic>) return registry;
+    final uuids = {
+      for (final j in await (db.selectOnly(db.journalEntries)
+            ..addColumns([db.journalEntries.id, db.journalEntries.uuid]))
+          .get())
+        j.read(db.journalEntries.id): j.read(db.journalEntries.uuid),
+    };
+    return {
+      for (final MapEntry(:key, :value) in registry.entries)
+        if (value is! Map)
+          key: value
+        else if (value['status'] == 'done')
+          key: {
+            ...value,
+            'journalId': 0,
+            'journalUuid': uuids[value['journalId']] ?? value['journalUuid'],
+          },
+    };
+  }
+
+  /// [_portableUploads] 的反向。旧归档没有 uuid，编号只能照抄。
+  Future<Object?> _localUploads(Object? registry) async {
+    if (registry is! Map<String, dynamic>) return registry;
+    final ids = {
+      for (final j in await (db.selectOnly(db.journalEntries)
+            ..addColumns([db.journalEntries.id, db.journalEntries.uuid]))
+          .get())
+        j.read(db.journalEntries.uuid): j.read(db.journalEntries.id),
+    };
+    return {
+      for (final MapEntry(:key, :value) in registry.entries)
+        key: value is Map && value['journalUuid'] != null
+            ? {...value, 'journalId': ids[value['journalUuid']] ?? 0}
+            : value,
+    };
+  }
+
+  /// 自己上次封好的，和云端现在那份：`内容的记号|密文`，记号空着是还打不开。
+  static const _sealedKey = 'sync_credentials';
+  static const _cloudSealedKey = 'sync_credentials_cloud';
+
+  /// 口令忘了、用户说不要了的那份密文。
+  static const _abandonedKey = 'sync_credentials_abandoned';
+
+  /// 云端那份密文打不开也不要了：下次同步用这台设备的口令和密码重新封一份换上去。
+  Future<void> abandonCloudSecrets() async {
+    final there = await db.readMeta(_cloudSealedKey);
+    if (there == null) return;
+    await db.writeMeta(
+        _abandonedKey, there.substring(there.indexOf('|') + 1));
+    await db.writeMeta(_cloudSealedKey, null);
+  }
+
+  /// 加密好的密码，没有可带的返回 null。
+  Future<String?> _sealed(SettingsFile file, String password,
+      {required bool forSync}) async {
+    if (forSync) {
+      // 云端那份这台设备还打不开（没填口令，或者填得不对）：原样传回去，不能拿自己手里
+      // 这几个把它盖掉。
+      final there = await db.readMeta(_cloudSealedKey);
+      if (there != null && there.startsWith('|')) return there.substring(1);
+    }
+    if (password.isEmpty) return null;
+    final creds = await PrefsStore.secrets();
+    if (forSync) {
+      // 用口令加密口令自己没有意义：有口令的设备不缺它，没有的打不开。
+      creds.remove('syncCredentialsPassphrase');
+      // 云端写着的可能是别的设备连云端用的地址，这台的密码和它配不上就别带。
+      final mine = file.read(), there = file.archive(sync: true)!.values;
+      for (final link in kCloudLinks) {
+        if (link.difference(kVaultSecretKeys).any(
+            (k) => !sameSetting(mine[k] ?? '', there[k] ?? ''))) {
+          creds.removeWhere((k, _) => link.contains(k));
+        }
+      }
+    }
+    if (creds.isEmpty) return null;
+    creds[SettingsFile.kTimes] = file.timesOf(creds.keys, sync: forSync);
+    return forSync
+        ? await _sealOnce(creds, password)
+        : await BackupCredentials.seal(creds, password);
+  }
+
+  /// OneDrive 的登录令牌每次刷新都会换一个，不算凭据变了。
+  static String _credentialPrint(Map<String, dynamic> creds, String password) {
+    final stable = {...creds}..remove('oneDriveRefreshToken');
+    return '${sha256.convert(utf8.encode(_sortedJson(jsonEncode([
+          password,
+          stable
+        ]))))}';
+  }
+
+  /// 加密带随机盐，同样的内容每次封出来都不一样。云端那份内容相同就用它的，没变过就沿用
+  /// 自己上次封好的；否则每次同步都要白算一秒多，两台设备还会来回重传。
+  Future<String> _sealOnce(Map<String, dynamic> creds, String password) async {
+    final print = '${_credentialPrint(creds, password)}|';
+    for (final key in [_cloudSealedKey, _sealedKey]) {
+      final saved = await db.readMeta(key);
+      if (saved != null && saved.startsWith(print)) {
+        return saved.substring(print.length);
+      }
+    }
+    final sealed = await BackupCredentials.seal(creds, password);
+    await db.writeMeta(_sealedKey, '$print$sealed');
+    return sealed;
+  }
+
   /// Does an export of [modules] have any credential worth sealing?
   ///
   /// The UI asks this before prompting for a password: prompting when the answer
   /// is no would promise something that cannot happen (no `settings` module → no
   /// credentials member at all) or protect nothing (no credentials configured).
-  Future<bool> hasCredentialsToSeal(Set<String> modules) async {
-    if (!modules.contains('settings')) return false;
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('app_settings_v1');
-    if (raw == null) return false;
-    return _collectSecrets(raw).isNotEmpty;
-  }
+  Future<bool> hasCredentialsToSeal(Set<String> modules) async =>
+      modules.contains('settings') && await PrefsStore.hasSecrets();
 
-  Future<File> exportToFile(Set<String> modules,
-      {String? credentialsPassword}) async {
-    final bytes = await exportToArchive(modules,
-        credentialsPassword: credentialsPassword);
-    final dir = await getApplicationDocumentsDirectory();
-    final ts =
-        DateTime.now().toIso8601String().replaceAll(':', '-').split('.').first;
-    final f = File(p.join(dir.path, 'explore_journal_backup_$ts.zip'));
-    await f.writeAsBytes(bytes);
-    return f;
+  /// 这些内容是不是本应用的备份。
+  static bool isBackup(Iterable<String> paths) =>
+      paths.any((path) => path == 'manifest.json') ||
+      modulesIn(paths).isNotEmpty;
+
+  /// 备份里有哪几类内容，按 [allModules] 的顺序。
+  static List<String> modulesIn(Iterable<String> paths) {
+    final found = {
+      for (final path in paths)
+        switch (path.split('/')) {
+          ['geocode', 'cell_cache.json'] => 'geocode_cache',
+          ['geocode', 'learned_regions.json'] => 'learned_regions',
+          ['fow' || 'fog', _, ...] => 'fog_tiles',
+          [final folder, _, ...] => folder,
+          _ => '',
+        },
+    };
+    return [for (final m in allModules) if (found.contains(m)) m];
   }
 
   // ─── Import ─────────────────────────────────────────────────────────────
 
-  Future<ImportSummary> importFromArchive(
-    Uint8List bytes, {
-    required Set<String> modules,
-    bool clearBeforeImport = false,
-    bool restore = false,
-    BackupProgress? onProgress,
-    // Password for `settings/credentials.enc`, when the archive has one. Null
-    // (or wrong) leaves the archive's credentials sealed and the local ones
-    // untouched — a restore then behaves exactly as it did before sealed
-    // credentials existed. Callers can ask `BackupCredentials.isSealed` first
-    // so they only prompt when there is something to unlock.
-    String? credentialsPassword,
-  }) async {
-    // inflate 是纯 CPU：大包进 isolate（结果经 Isolate.exit 零拷贝回来），
-    // 小包原地解，省掉 isolate 启动开销。
-    final files = (!kIsWeb && bytes.length > _kIsolateEncodeThreshold)
-        ? await compute(_unzipEntries, bytes)
-        : _unzipEntries(bytes);
-    return importFromFiles(
-      files,
-      modules: modules,
-      clearBeforeImport: clearBeforeImport,
-      restore: restore,
-      onProgress: onProgress,
-      credentialsPassword: credentialsPassword,
-    );
-  }
-
-  /// Same as [importFromArchive] but takes the entries as a plain path → bytes
-  /// map. The sync engine already holds the entries after unzipping each shard
-  /// — re-zipping them into one big archive just to inflate it again here was
-  /// the import-side twin of the export-side waste.
+  /// 把一份备份并进来：路径 → 内容。挑来的 zip 用 [ZipEntries] 打开，内容用到时才解压；
+  /// 云同步拆开的分包直接给。
   Future<ImportSummary> importFromFiles(
     Map<String, List<int>> files, {
     required Set<String> modules,
     bool clearBeforeImport = false,
     bool restore = false,
+    // 云同步分批送来的几份：没有清单、缺这缺那都正常。
+    bool forSync = false,
     BackupProgress? onProgress,
-    /// See [importFromArchive] — this is where it is actually consumed.
+    // Password for `settings/credentials.enc`, when the archive has one. Null
+    // (or wrong) leaves the local credentials untouched.
     String? credentialsPassword,
   }) async {
     modules = {...modules, ...requiredModules};
     final summary = ImportSummary();
+    if (modules.contains('fog_tiles')) await FogMigration.ensureThin(db);
+    if (clearBeforeImport) await _forgetSync();
+
+    // 压缩包里坏了一份，只丢那一份，别的照样导入。
+    List<int>? readPart(String path) {
+      try {
+        return files[path];
+      } catch (e) {
+        debugPrint('[BackupService] $path 读不出来: $e');
+        return null;
+      }
+    }
 
     // Manifest is informational — we don't hard-fail on version mismatch
     // since the layout is forward-compatible (extra files are ignored).
-    final manifestBytes = files['manifest.json'];
-    if (manifestBytes == null) {
-      // A diffed sync pull may legitimately arrive without meta.zip (and so
-      // without the manifest) when only content shards changed. Only refuse
-      // when NOTHING in the set looks like ours — that's a foreign zip.
-      final recognised = files.keys.any((k) =>
-          k.startsWith('journal/') ||
-          k.startsWith('layers/') ||
-          k.startsWith('track_points/') ||
-          k.startsWith('chat_messages/') ||
-          k.startsWith('song_favorites/') ||
-          k.startsWith('fog/') ||
-          k.startsWith('fow/') ||
-          k.startsWith('tombstones/') ||
-          k.startsWith('settings/') ||
-          k.startsWith('leaderboard/'));
-      if (!recognised) {
-        // A Fog of World "Sync" folder / Sync.zip is raw FoW tile files
-        // (obfuscated names under Sync/… or bare) — NOT an explore_journal
-        // backup. Picking it in the BACKUP importer used to fail with the
-        // cryptic "不是备份" below; point the user at the right button instead.
-        final looksLikeFow = files.keys.any((k) {
-          final base = k.split('/').last;
-          return base.isNotEmpty && looksLikeFowTileName(base);
-        });
-        if (looksLikeFow) {
-          throw const FormatException(
-              '这是 Fog of World 的原始迷雾数据（Sync.zip / Sync 文件夹），不是 '
-              'explore_journal 备份。请改用「Fog of World 兼容 → 导入 FOW 数据」'
-              '按钮来导入迷雾。');
-        }
-        throw const FormatException(
-            'manifest.json 不存在，这可能不是一个 explore_journal 备份');
-      }
-      debugPrint(
-          '[BackupService] no manifest (partial sync set) — continuing');
-    } else {
+    final manifestBytes = readPart('manifest.json');
+    DateTime? exportedAt;
+    if (manifestBytes == null && !forSync) {
+      if (!isBackup(files.keys)) throw StateError('这不是本应用导出的备份');
+      debugPrint('[BackupService] no manifest — continuing');
+    } else if (manifestBytes != null) {
       final manifest =
           jsonDecode(utf8.decode(manifestBytes)) as Map<String, dynamic>;
+      exportedAt = DateTime.tryParse('${manifest['exportedAt']}');
       final v = manifest['version'] as int? ?? 1;
       if (v > archiveVersion) {
         debugPrint('[BackupService] importing newer archive version $v '
@@ -848,22 +937,34 @@ class BackupService {
       return b == null ? null : utf8.decode(b);
     }
 
-    Iterable<MapEntry<String, List<int>>> findUnder(String prefix) =>
-        files.entries.where((e) => e.key.startsWith(prefix));
+    List<String> pathsUnder(String prefix) =>
+        [for (final path in files.keys) if (path.startsWith(prefix)) path];
 
     final totalModules = modules.where(allModules.contains).length;
     var doneModules = 0;
+    // 删除记录和图层表写不进这台设备：别的放进来会认错图层、把删掉的又带回来，都不导了。
+    Object? blocked;
     Future<void> wrap(String key, Future<void> Function() body) async {
       if (!modules.contains(key)) return;
+      if (blocked != null) {
+        summary.errors[key] = '$blocked';
+        summary.failed.add(key);
+        return;
+      }
       onProgress?.call(
           doneModules++, totalModules, '导入 ${moduleLabels[key] ?? key}…');
       // Let the frame pump between heavy modules so the dialog repaints.
       await Future<void>.delayed(Duration.zero);
       try {
-        await body();
+        // 「先清空」的，清掉和写入要一起成一起败：写到一半断电、空间不够，本机的还在。
+        await (clearBeforeImport ? db.transaction(body) : body());
       } catch (e, st) {
         debugPrint('[BackupService] import "$key" failed: $e\n$st');
         summary.errors[key] = e.toString();
+        summary.failed.add(key);
+        if (const {'tombstones', 'layers'}.contains(key) && !_isBadRow(e)) {
+          blocked = e;
+        }
       }
     }
 
@@ -871,17 +972,28 @@ class BackupService {
     // Without this, importing the same archive twice (or merging two
     // device backups that share history) would double everything because
     // autoincrement IDs differ across devices.
+    // 读不出来就让这一类失败：当成一个都没有，整份会再写一遍。
     Future<Set<String>> existingUuids(String tableName) async {
-      try {
-        final rows =
-            await db.customSelect('SELECT uuid FROM $tableName').get();
-        return rows
-            .map((r) => r.read<String>('uuid'))
-            .where((u) => u.isNotEmpty)
-            .toSet();
-      } catch (_) {
-        return <String>{};
-      }
+      final rows = await db.customSelect('SELECT uuid FROM $tableName').get();
+      return {for (final r in rows) r.read<String>('uuid')};
+    }
+
+    /// [points] 那段时间里，这台设备上已经有的点。整张表的编号都读进来的话，一百万个点
+    /// 要占七八百兆，系统会直接把应用关掉。
+    Future<Set<String>> pointsAround(List<TrackPointsCompanion> points,
+        {required bool timeless}) async {
+      final times = [for (final p in points) p.time.value];
+      // 旧版写的时间没带时区，在别的时区导入过的会差上几个小时，所以前后多看两天。时间
+      // 坏了的，上次导入时记成了当时，得从头找。
+      const slack = Duration(days: 2);
+      final from = timeless
+          ? DateTime.utc(0)
+          : times.reduce((a, b) => a.isBefore(b) ? a : b).subtract(slack);
+      final to = times.reduce((a, b) => a.isAfter(b) ? a : b).add(slack);
+      final rows = await db.customSelect(
+          'SELECT uuid FROM track_points WHERE time BETWEEN ? AND ?',
+          variables: [Variable(from), Variable(to)]).get();
+      return {for (final r in rows) r.read<String>('uuid')};
     }
 
     Future<int> journalCount() async {
@@ -903,16 +1015,20 @@ class BackupService {
     // bringing its row back. See the skip-set selection below.
     final archiveTombs = <String, Set<String>>{};
     await wrap('tombstones', () async {
-      final raw = readText('tombstones/tombstones.jsonl');
-      if (raw == null) return;
       final incoming = <TombstonesCompanion>[];
-      for (final line in raw.split('\n')) {
+      for (final line in [
+        for (final path in const ['tombstones/tombstones.jsonl', _goneLayers])
+          ...?readText(path)?.split('\n'),
+      ]) {
         if (line.trim().isEmpty) continue;
         try {
           final r = jsonDecode(line) as Map<String, dynamic>;
           final tbl = r['tbl']?.toString() ?? '';
           final uuid = r['uuid']?.toString() ?? '';
-          if (!_tombstoneTables.contains(tbl) || uuid.isEmpty) continue;
+          if (uuid.isEmpty ||
+              !_tombstoneTables.contains(tbl) && tbl != 'planner_history') {
+            continue;
+          }
           (archiveTombs[tbl] ??= <String>{}).add(uuid);
           incoming.add(TombstonesCompanion.insert(
             tbl: tbl,
@@ -959,13 +1075,16 @@ class BackupService {
       }
     } catch (e) {
       summary.errors['tombstones'] = e.toString();
+      summary.failed.add('tombstones');
     }
 
     // ── Layer-id remapping ────────────────────────────────────────────────
     // journal/track/fog rows reference layers by LOCAL autoincrement id,
     // which differs across devices. The archive's layers.json carries each
-    // layer's (id, uuid); rows remap archive-id → uuid → local-id. Archives
-    // predating the 'id' field fall back to the raw number (old behaviour).
+    // layer's (id, uuid); rows remap archive-id → uuid → local-id. 云同步分批
+    // 送来的几份里不一定有 layers.json，那时编号本身就能认出图层（见
+    // [archiveLayerId]）。Archives predating the 'id' field fall back to the
+    // raw number (old behaviour).
     final archiveLayerUuidById = <int, String>{};
     final rawLayers = readText('layers/layers.json');
     if (rawLayers != null) {
@@ -987,10 +1106,15 @@ class BackupService {
     // Live layer snapshot for remap's fallback, refreshed right after the layer
     // merge (the only step that inserts layers before content import).
     var liveLayerIds = <int>{};
+    var layerIdByNumber = <int, int>{};
     int? defaultLayerFallback;
     Future<void> refreshLayerState() async {
       final ls = await db.allLayers();
       liveLayerIds = ls.map((l) => l.id).toSet();
+      layerIdByNumber = {
+        for (final l in ls)
+          if (l.uuid.isNotEmpty) archiveLayerId(l.uuid): l.id,
+      };
       defaultLayerFallback = ls.isEmpty
           ? null
           : ls
@@ -1005,7 +1129,8 @@ class BackupService {
         };
     // Resolves an ARCHIVE layer id to a REAL local layer id. Order: exact uuid
     // match → the merge's recorded mapping (collapse / name-match / insert) →
-    // the raw id IFF it is itself a live local layer → the default layer. It
+    // the uuid-derived number → the raw id IFF it is itself a live local layer
+    // → the default layer. It
     // NEVER returns an id with no backing row, so ensureLayersForContent stops
     // fabricating phantom layers for imported content.
     int remapLayerId(int archiveId, Map<String, int> localByUuid) {
@@ -1016,6 +1141,8 @@ class BackupService {
       }
       final mapped = archiveIdToLocalId[archiveId];
       if (mapped != null) return mapped;
+      final known = layerIdByNumber[archiveId];
+      if (known != null) return known;
       if (liveLayerIds.contains(archiveId)) return archiveId;
       return defaultLayerFallback ?? archiveId;
     }
@@ -1050,6 +1177,8 @@ class BackupService {
       for (final l in localLayers) {
         (byName[l.name.trim()] ??= []).add(l);
       }
+      // 归档里有自己那一行的，按 uuid 认，不能被另一个同名的抢走。
+      final carried = {for (final r in list) r['uuid']?.toString()};
       final claimed = <int>{}; // local ids already matched this import
       // Name → the surviving LOCAL id for it this import. Lets a cloud that
       // itself carries duplicate same-named layers (e.g. 11 copies of 默认图层
@@ -1066,11 +1195,17 @@ class BackupService {
       Future<void> lwwUpdate(TrackLayer local, Map r, DateTime? incomingTs,
           {String? convergeUuid}) async {
         final localTs = local.updatedAt;
-        final newer = incomingTs != null &&
-            (localTs == null || incomingTs.isAfter(localTs));
+        // 占位的那份什么都不知道：真的随时能换掉它，它不能换掉真的。
+        final newer = incomingTs?.millisecondsSinceEpoch != 0 &&
+            (localTs == AppDb.notSynced ||
+                incomingTs != null &&
+                    (localTs == null || incomingTs.isAfter(localTs)));
+        // 默认图层每台设备各建各的，时间不一样；统一成最早的，内容才对得上。
+        final born = DateTime.tryParse(r['createdAt']?.toString() ?? '');
+        final older = born != null && born.isBefore(local.createdAt);
         // Even when the incoming copy is older we still converge the uuid, so
         // the divergent identities stop spawning duplicates on later pulls.
-        if (!newer && convergeUuid == null) {
+        if (!newer && !older && convergeUuid == null) {
           skipped++;
           return;
         }
@@ -1086,9 +1221,17 @@ class BackupService {
           pathColor: newer ? Value((r['pathColor'] as num?)?.toInt()) : const Value.absent(),
           pathOpacity: newer ? Value((r['pathOpacity'] as num?)?.toDouble()) : const Value.absent(),
           pathWidth: newer ? Value((r['pathWidth'] as num?)?.toDouble()) : const Value.absent(),
+          createdAt: older ? Value(born) : const Value.absent(),
           updatedAt: newer ? Value(incomingTs) : const Value.absent(),
         ));
-        if (newer) updated++;
+        if (convergeUuid != null && local.uuid.isNotEmpty) {
+          await db.layerRenumbered(local.uuid, convergeUuid);
+        }
+        if (newer) {
+          updated++;
+        } else if (convergeUuid == null) {
+          skipped++;
+        }
       }
 
       for (final r in list) {
@@ -1118,12 +1261,17 @@ class BackupService {
             await lwwUpdate(local, r, incomingTs);
             continue;
           }
+          // 「默认图层」每台设备各建各的，旧版本还攒下过一堆，同名的就是同一个。别的图层同名
+          // 却各有各的编号，是用户建的两个（比如导入了两份同名的轨迹），不能合成一个。
+          final alias = uuid.isEmpty || name == '默认图层';
           // 2) name-fallback — reunite divergent-uuid copies of the same
           //    logical layer instead of inserting a duplicate. Only when
           //    exactly ONE unclaimed local layer carries that name, so we
           //    never merge two genuinely distinct same-named layers.
           final sameName = (byName[name] ?? const <TrackLayer>[])
-              .where((l) => !claimed.contains(l.id))
+              .where((l) =>
+                  !claimed.contains(l.id) &&
+                  (alias || !carried.contains(l.uuid)))
               .toList();
           if (name.isNotEmpty && sameName.length == 1) {
             final match = sameName.first;
@@ -1139,7 +1287,7 @@ class BackupService {
           //     row for it this import; fold the 2nd..Nth away rather than
           //     re-inserting the duplication we're trying to cure — and map
           //     this archive id onto the survivor so its content isn't orphaned.
-          if (name.isNotEmpty && nameToLocalId.containsKey(name)) {
+          if (alias && name.isNotEmpty && nameToLocalId.containsKey(name)) {
             if (archiveId != null) {
               archiveIdToLocalId[archiveId] = nameToLocalId[name]!;
             }
@@ -1169,6 +1317,7 @@ class BackupService {
           mapArchive(newLocalId);
           inserted++;
         } catch (e) {
+          if (!_isBadRow(e)) rethrow;
           bad++;
           debugPrint('[BackupService] layers row skipped: $e');
         }
@@ -1185,6 +1334,13 @@ class BackupService {
     // Snapshot the post-merge layer table (runs even when 'layers' wasn't
     // selected) so remapLayerId's fallback resolves to a real, live layer.
     await refreshLayerState();
+    // 图层已经删掉、并走了，带来的内容却可能是别的设备更早传的：删掉的别再捡回来，并走的
+    // 跟着去新图层。
+    final gone = {
+      for (final uuid in tombstoned['track_layers'] ?? const <String>{})
+        if (await db.layerFate(uuid) case final fate?)
+          archiveLayerId(uuid): fate,
+    };
 
     await wrap('journal', () async {
       final raw = readText('journal/entries.jsonl');
@@ -1219,8 +1375,9 @@ class BackupService {
           }
           final incomingTs =
               DateTime.tryParse(r['updatedAt']?.toString() ?? '');
+          final archived = (r['layerId'] as num).toInt();
           final layerId =
-              remapLayerId((r['layerId'] as num).toInt(), localByUuid);
+              gone[archived]?.dest ?? remapLayerId(archived, localByUuid);
           if (uuid.isNotEmpty && localTs.containsKey(uuid)) {
             // Known entry — take the incoming copy only if strictly newer
             // (null updatedAt = never edited = oldest). This is what makes
@@ -1253,7 +1410,6 @@ class BackupService {
                 (summary.imported['journal'] ?? 0) + 1;
             continue;
           }
-          // Use db.insertJournal so the FTS index stays consistent.
           await db.insertJournal(JournalEntriesCompanion.insert(
             uuid: Value(uuid),
             time: DateTime.tryParse(r['time']?.toString() ?? '') ??
@@ -1273,6 +1429,7 @@ class BackupService {
           summary.imported['journal'] =
               (summary.imported['journal'] ?? 0) + 1;
         } catch (e) {
+          if (!_isBadRow(e)) rethrow;
           bad++;
           debugPrint('[BackupService] journal row skipped: $e');
         }
@@ -1319,6 +1476,7 @@ class BackupService {
           summary.imported['song_favorites'] =
               (summary.imported['song_favorites'] ?? 0) + 1;
         } catch (e) {
+          if (!_isBadRow(e)) rethrow;
           bad++;
           debugPrint('[BackupService] song_favorites row skipped: $e');
         }
@@ -1328,23 +1486,38 @@ class BackupService {
     });
 
     await wrap('track_points', () async {
-      final entries = findUnder('track_points/').toList();
+      final paths = pathsUnder('track_points/');
+      if (paths.isEmpty) return;
       if (clearBeforeImport) await db.delete(db.trackPoints).go();
-      final seen = await existingUuids('track_points')
-        ..addAll(tombstoned['track_points'] ?? const {});
+      final deleted = tombstoned['track_points'] ?? const <String>{};
       final localByUuid = await localLayerIdsByUuid();
-      var skipped = 0, bad = 0;
+      var skipped = 0, bad = 0, lost = 0;
       // Batched — a big history is hundreds of thousands of rows and per-row
       // awaits took minutes; one insertAll per file is one transaction.
-      for (final f in entries) {
-        final raw = utf8.decode(f.value);
+      for (final (i, path) in paths.indexed) {
+        onProgress?.call(doneModules - 1, totalModules,
+            '导入${moduleLabels['track_points']} ${i + 1}/${paths.length}…');
+        final bytes = readPart(path);
+        if (bytes == null) {
+          lost++;
+          continue;
+        }
         final batch = <TrackPointsCompanion>[];
-        for (final line in raw.split('\n')) {
+        var timeless = false;
+        for (final line in LineSplitter.split(utf8.decode(bytes))) {
           if (line.trim().isEmpty) continue;
           try {
             final r = jsonDecode(line) as Map<String, dynamic>;
             final uuid = r['uuid']?.toString() ?? '';
-            if (uuid.isNotEmpty && seen.contains(uuid)) {
+            if (deleted.contains(uuid)) {
+              skipped++;
+              continue;
+            }
+            final written = DateTime.tryParse(r['time']?.toString() ?? '');
+            final time = written ?? DateTime.now();
+            final layer = (r['layerId'] as num).toInt();
+            final fate = gone[layer];
+            if (fate?.until case final until? when !time.isAfter(until)) {
               skipped++;
               continue;
             }
@@ -1352,30 +1525,37 @@ class BackupService {
               uuid: Value(uuid),
               lat: (r['lat'] as num).toDouble(),
               lng: (r['lng'] as num).toDouble(),
-              time: DateTime.tryParse(r['time']?.toString() ?? '') ??
-                  DateTime.now(),
+              time: time,
               accuracy: Value((r['accuracy'] as num?)?.toDouble()),
               altitude: Value((r['altitude'] as num?)?.toDouble()),
               speed: Value((r['speed'] as num?)?.toDouble()),
               width: Value((r['width'] as num?)?.toDouble()),
-              layerId:
-                  remapLayerId((r['layerId'] as num).toInt(), localByUuid),
+              layerId: fate?.dest ?? remapLayerId(layer, localByUuid),
               flags: Value((r['flags'] as num?)?.toInt() ?? 0),
             ));
-            if (uuid.isNotEmpty) seen.add(uuid);
+            timeless |= written == null;
           } catch (e) {
+            if (!_isBadRow(e)) rethrow;
             bad++;
             debugPrint('[BackupService] track_points row skipped: $e');
           }
         }
-        if (batch.isNotEmpty) {
-          await db.insertPoints(batch);
+        if (batch.isEmpty) continue;
+        final seen = await pointsAround(batch, timeless: timeless);
+        final fresh = [
+          for (final p in batch)
+            if (p.uuid.value.isEmpty || seen.add(p.uuid.value)) p,
+        ];
+        skipped += batch.length - fresh.length;
+        if (fresh.isNotEmpty) {
+          await db.insertPoints(fresh);
           summary.imported['track_points'] =
-              (summary.imported['track_points'] ?? 0) + batch.length;
+              (summary.imported['track_points'] ?? 0) + fresh.length;
         }
       }
       if (skipped > 0) summary.skipped['track_points'] = skipped;
       if (bad > 0) summary.errors['track_points'] = '$bad 行损坏已跳过';
+      if (lost > 0) summary.errors['track_points'] = '有 $lost 周的读不出来，已跳过';
     });
 
     await wrap('visits', () async {
@@ -1474,6 +1654,7 @@ class BackupService {
           }
           summary.imported['visits'] = (summary.imported['visits'] ?? 0) + 1;
         } catch (e) {
+          if (!_isBadRow(e)) rethrow;
           bad++;
           debugPrint('[BackupService] places row skipped: $e');
         }
@@ -1499,23 +1680,33 @@ class BackupService {
             skipped++;
             continue;
           }
-          final layerId = layerByUuid[r['layerUuid']?.toString() ?? ''];
+          final started =
+              DateTime.tryParse(r['startedAt']?.toString() ?? '') ??
+                  DateTime.now();
+          final layerUuid = r['layerUuid']?.toString() ?? '';
+          var layerId = layerByUuid[layerUuid];
           if (layerId == null) {
-            // The layer this visit lives on isn't here (not synced yet /
-            // deleted) — skip rather than guess; the next pull after the
-            // layers arrive will bring it in.
+            // 图层并走了的跟着去，没同步过来的放进默认图层；跳过的话，接着传上去的那份里
+            // 就没有它了。
+            final fate = await db.layerFate(layerUuid);
+            if (fate?.until case final until? when !started.isAfter(until)) {
+              skipped++;
+              continue;
+            }
+            layerId = fate?.dest ?? defaultLayerFallback;
+          }
+          if (layerId == null) {
             skipped++;
             continue;
           }
+          final layer = layerId;
           final placeId = placeIdByUuid[r['placeUuid']?.toString() ?? ''];
           final incomingTs =
               DateTime.tryParse(r['updatedAt']?.toString() ?? '');
           VisitsCompanion fields() => VisitsCompanion(
                 placeId: Value(placeId),
-                layerId: Value(layerId),
-                startedAt: Value(
-                    DateTime.tryParse(r['startedAt']?.toString() ?? '') ??
-                        DateTime.now()),
+                layerId: Value(layer),
+                startedAt: Value(started),
                 endedAt: Value(
                     DateTime.tryParse(r['endedAt']?.toString() ?? '') ??
                         DateTime.now()),
@@ -1557,6 +1748,7 @@ class BackupService {
           }
           summary.imported['visits'] = (summary.imported['visits'] ?? 0) + 1;
         } catch (e) {
+          if (!_isBadRow(e)) rethrow;
           bad++;
           debugPrint('[BackupService] visits row skipped: $e');
         }
@@ -1615,6 +1807,7 @@ class BackupService {
           }
           summary.imported['trips'] = (summary.imported['trips'] ?? 0) + 1;
         } catch (e) {
+          if (!_isBadRow(e)) rethrow;
           bad++;
           debugPrint('[BackupService] trips row skipped: $e');
         }
@@ -1624,15 +1817,15 @@ class BackupService {
     });
 
     await wrap('chat_messages', () async {
-      final entries = findUnder('chat_messages/').toList();
+      final paths = pathsUnder('chat_messages/');
+      if (paths.isEmpty) return;
       if (clearBeforeImport) await db.delete(db.chatMessages).go();
       final seen = await existingUuids('chat_messages')
         ..addAll(tombstoned['chat_messages'] ?? const {});
       var skipped = 0, bad = 0;
-      for (final f in entries) {
-        final raw = utf8.decode(f.value);
+      for (final path in paths) {
         final batch = <ChatMessagesCompanion>[];
-        for (final line in raw.split('\n')) {
+        for (final line in LineSplitter.split(utf8.decode(readPart(path) ?? const []))) {
           if (line.trim().isEmpty) continue;
           try {
             final r = jsonDecode(line) as Map<String, dynamic>;
@@ -1652,6 +1845,7 @@ class BackupService {
             ));
             if (uuid.isNotEmpty) seen.add(uuid);
           } catch (e) {
+            if (!_isBadRow(e)) rethrow;
             bad++;
             debugPrint('[BackupService] chat_messages row skipped: $e');
           }
@@ -1667,504 +1861,209 @@ class BackupService {
     });
 
     await wrap('fog_tiles', () async {
-      // Fog merges by BITWISE UNION of both sides, then each side's bits
-      // are trimmed by the OTHER side's newer erase masks. The old scheme
-      // (whole-block LWW replace) silently dropped exploration whenever two
-      // devices had touched the same ~600 m block — the "sync pulled but
-      // nothing/lost data" report. Union can't lose adds; the masks stop it
-      // from resurrecting erases; re-exploration AFTER an erase (block ts >
-      // erasedAt) survives it.
-      if (clearBeforeImport) {
+      final entries = {
+        for (final path in files.keys)
+          if (path.startsWith('fow/') || path.startsWith('fog/'))
+            path: readPart(path) ?? const [],
+      };
+      if (entries.isEmpty) return;
+      final (fog, damaged) = await compute(_readFog, entries);
+      // 备份里有坏文件，缺的那几块就只剩本机这份了，不能清。
+      final clear = clearBeforeImport && damaged == 0;
+      if (clear) {
         await db.delete(db.fogTiles).go();
         await db.delete(db.fogErases).go();
       }
-
       final localByUuid = await localLayerIdsByUuid();
-      final allLayers = await db.allLayers();
-      final defaultLayerId = allLayers.isEmpty
-          ? 1
-          : allLayers.map((l) => l.id).reduce((a, b) => a < b ? a : b);
-      // Archive layer keys are layer UUIDs (v3), 'layer-<n>' placeholders
-      // (v3, uuid-less rows) or bare ints (v2). Unknown keys — e.g. tiles
-      // hand-copied straight out of a Fog of World Sync folder — land on
-      // the default layer rather than being dropped.
+      final firstLayer = liveLayerIds.isEmpty ? 1 : liveLayerIds.reduce(min);
+      // Layer keys are UUIDs (v3), 'layer-<n>' placeholders (v3, uuid-less
+      // rows) or bare ints (v2). Unknown keys — e.g. tiles hand-copied straight
+      // out of a Fog of World Sync folder — land on the first layer rather than
+      // being dropped.
       int resolveLayerKey(String key) {
-        final asInt = int.tryParse(key);
-        if (asInt != null) return remapLayerId(asInt, localByUuid);
-        if (key.startsWith('layer-')) {
-          final n = int.tryParse(key.substring(6));
-          if (n != null) return remapLayerId(n, localByUuid);
+        final n =
+            int.tryParse(key.startsWith('layer-') ? key.substring(6) : key);
+        return n != null
+            ? remapLayerId(n, localByUuid)
+            : localByUuid[key] ?? firstLayer;
+      }
+
+      var incoming = 0, changed = 0;
+      for (final MapEntry(:key, value: part) in fog.entries) {
+        final layer = resolveLayerKey(key);
+        if (part.fat.isNotEmpty) {
+          final known = FogCells()..addAll(part.cells);
+          for (final r
+              in await db.fogTilesForLayers([layer], FogEngine.tileZoom)) {
+            known.addBlock(r.tileX, r.tileY, r.bitmap);
+          }
+          part.cells.addAll(
+              await FogMigration.thinFor(db, layer, part.fat, known));
         }
-        return localByUuid[key] ?? defaultLayerId;
+        incoming += part.cells.blocks.length;
+        changed += await mergeFogLayer(
+          db,
+          layerId: layer,
+          remote: part.cells,
+          remoteErases: part.erases,
+          remoteTime: (block) => part.times[block] ?? exportedAt,
+        );
+        // 收下对方的擦除记录，这台设备再同步出去时也带着。
+        await mergeFogErases(db, layer, part.erases);
       }
-
-      // Per-block updatedAt side-car (v2 map or v1 list format).
-      final cloudTs = <String, DateTime>{};
-      final idxRaw = readText('fog/index.json');
-      if (idxRaw != null) {
-        try {
-          final decoded = jsonDecode(idxRaw);
-          if (decoded is Map && decoded['v'] == 2) {
-            for (final e in (decoded['blocks'] as List)) {
-              final m = e as Map<String, dynamic>;
-              final t = DateTime.tryParse(m['t']?.toString() ?? '');
-              if (t == null) continue;
-              final lid = resolveLayerKey(m['l']?.toString() ?? '');
-              cloudTs['$lid/${m['x']}_${m['y']}_${m['z']}'] = t;
-            }
-          } else if (decoded is List) {
-            for (final e in decoded) {
-              final m = e as Map<String, dynamic>;
-              final t = DateTime.tryParse(m['updatedAt']?.toString() ?? '');
-              if (t == null) continue;
-              final lid = remapLayerId(
-                  (m['layerId'] as num).toInt(), localByUuid);
-              cloudTs['$lid/${m['tileX']}_${m['tileY']}_${m['zoom']}'] = t;
-            }
-          }
-        } catch (_) {}
+      if (changed > 0) summary.imported['fog_tiles'] = changed;
+      if (incoming > changed) summary.skipped['fog_tiles'] = incoming - changed;
+      if (damaged > 0) {
+        summary.errors['fog_tiles'] = '$damaged 个迷雾文件损坏，已跳过'
+            '${clearBeforeImport ? '；本机原有的迷雾没有清掉' : ''}';
       }
-
-      // Cloud erase masks（迷雾增量减）: block key → (sweptMask, erasedAt).
-      final cloudErase = <String, (Uint8List, DateTime)>{};
-      final erasesRaw = readText('fog/erases.jsonl');
-      if (erasesRaw != null) {
-        for (final line in erasesRaw.split('\n')) {
-          if (line.trim().isEmpty) continue;
-          try {
-            final m = jsonDecode(line) as Map<String, dynamic>;
-            final t = DateTime.tryParse(m['t']?.toString() ?? '');
-            final mask = base64Decode(m['mask']?.toString() ?? '');
-            if (t == null || mask.isEmpty) continue;
-            final lid = resolveLayerKey(m['l']?.toString() ?? '');
-            final key = '$lid/${m['x']}_${m['y']}_${m['z']}';
-            final prev = cloudErase[key];
-            if (prev == null) {
-              cloudErase[key] = (mask, t);
-            } else {
-              final merged = Uint8List.fromList(prev.$1);
-              for (var i = 0; i < merged.length && i < mask.length; i++) {
-                merged[i] |= mask[i];
-              }
-              cloudErase[key] =
-                  (merged, t.isAfter(prev.$2) ? t : prev.$2);
-            }
-          } catch (_) {}
-        }
-      }
-
-      // Incoming blocks — native FoW tiles (v3) and legacy .bin (v2), OR'd
-      // together per block if both appear.
-      final incoming = <String, Uint8List>{};
-      void addIncoming(String key, Uint8List bits) {
-        final prev = incoming[key];
-        if (prev == null) {
-          incoming[key] = bits;
-        } else {
-          for (var i = 0; i < prev.length && i < bits.length; i++) {
-            prev[i] |= bits[i];
-          }
-        }
-      }
-
-      for (final f in findUnder('fow/')) {
-        // fow/<layerKey>/<name>, or fow/<name> for tiles hand-copied from
-        // a Fog of World Sync folder (no layer segment → default layer).
-        final parts = f.key.split('/');
-        final name = parts.last;
-        if (!looksLikeFowTileName(name)) continue;
-        final lid = parts.length >= 3
-            ? resolveLayerKey(parts[1])
-            : defaultLayerId;
-        try {
-          for (final b
-              in fowBlocksFromFile(name, Uint8List.fromList(f.value))) {
-            final x = b.tileX * 128 + b.blockX;
-            final y = b.tileY * 128 + b.blockY;
-            addIncoming('$lid/${x}_${y}_100', b.bitmap);
-          }
-        } catch (e) {
-          debugPrint('[BackupService] bad FoW tile ${f.key}: $e');
-        }
-      }
-      for (final f in findUnder('fog/')) {
-        // Legacy v2 path: fog/<layerId>/<tileX>_<tileY>_<zoom>.bin
-        if (!f.key.endsWith('.bin')) continue;
-        final parts = f.key.split('/');
-        if (parts.length != 3) continue;
-        final layerId = int.tryParse(parts[1]);
-        if (layerId == null) continue;
-        final tri = parts[2]
-            .replaceAll('.bin', '')
-            .split('_')
-            .map(int.tryParse)
-            .toList();
-        if (tri.length != 3 || tri.any((x) => x == null)) continue;
-        final lid = remapLayerId(layerId, localByUuid);
-        addIncoming('$lid/${tri[0]}_${tri[1]}_${tri[2]}',
-            Uint8List.fromList(f.value));
-      }
-
-      // Local counterparts of everything the merge may touch.
-      final involved = <int>{
-        for (final k in incoming.keys) int.parse(k.split('/').first),
-        for (final k in cloudErase.keys) int.parse(k.split('/').first),
-      }.toList();
-      final localRows = <String, FogTile>{};
-      final localErase = <String, FogErase>{};
-      if (!clearBeforeImport) {
-        if (involved.isNotEmpty) {
-          for (final r in await db.fogTilesForLayers(involved, 100)) {
-            localRows['${r.layerId}/${r.tileX}_${r.tileY}_${r.zoom}'] = r;
-          }
-        }
-        for (final e in await db.allFogErases()) {
-          localErase['${e.layerId}/${e.tileX}_${e.tileY}_${e.zoom}'] = e;
-        }
-      }
-
-      DateTime? newest(DateTime? a, DateTime? b) =>
-          a == null ? b : (b == null || a.isAfter(b) ? a : b);
-      bool sameBits(Uint8List a, List<int> b) {
-        if (a.length != b.length) return false;
-        for (var i = 0; i < a.length; i++) {
-          if (a[i] != b[i]) return false;
-        }
-        return true;
-      }
-
-      // Batched upsert — a FOW-scale import is ~45k blocks; per-row upserts
-      // were tens of thousands of separate transactions.
-      final batch = <FogTilesCompanion>[];
-      var kept = 0;
-      Future<void> flush() async {
-        if (batch.isEmpty) return;
-        await db.batchUpsertFogTiles(List.of(batch));
-        summary.imported['fog_tiles'] =
-            (summary.imported['fog_tiles'] ?? 0) + batch.length;
-        batch.clear();
-        await Future<void>.delayed(Duration.zero);
-      }
-
-      for (final e in incoming.entries) {
-        final key = e.key;
-        final kp = key.split('/');
-        final lid = int.parse(kp.first);
-        final tri = kp[1].split('_').map(int.parse).toList();
-        final ct = cloudTs[key];
-        final lo = localRows[key];
-        final le = localErase[key];
-
-        // Cloud bits, minus LOCAL erases newer than the cloud copy. A
-        // side-car-less copy (hand-copied FoW tile, ct == null) counts as
-        // arbitrarily old, so any local erase trims it.
-        final cloudBits = Uint8List.fromList(e.value);
-        if (le != null && (ct == null || le.erasedAt.isAfter(ct))) {
-          for (var i = 0;
-              i < cloudBits.length && i < le.mask.length;
-              i++) {
-            cloudBits[i] &= ~le.mask[i];
-          }
-        }
-
-        final Uint8List merged;
-        if (lo == null) {
-          var any = false;
-          for (final b in cloudBits) {
-            if (b != 0) {
-              any = true;
-              break;
-            }
-          }
-          if (!any) {
-            kept++; // fully erased — don't create an empty row
-            continue;
-          }
-          merged = cloudBits;
-        } else {
-          // Local bits, minus CLOUD erases newer than the local copy…
-          final bits = Uint8List.fromList(lo.bitmap);
-          final ce = cloudErase[key];
-          if (ce != null && ce.$2.isAfter(lo.updatedAt)) {
-            for (var i = 0; i < bits.length && i < ce.$1.length; i++) {
-              bits[i] &= ~ce.$1[i];
-            }
-          }
-          // …then union.
-          for (var i = 0; i < bits.length && i < cloudBits.length; i++) {
-            bits[i] |= cloudBits[i];
-          }
-          if (sameBits(bits, lo.bitmap)) {
-            kept++;
-            continue;
-          }
-          merged = bits;
-        }
-        batch.add(FogTilesCompanion.insert(
-          tileX: tri[0],
-          tileY: tri[1],
-          zoom: tri[2],
-          layerId: lid,
-          bitmap: merged,
-          // max(local, cloud) — both devices computing this merge converge
-          // on identical (bits, ts). Stamping now() would make stale copies
-          // look newest and beat later real edits.
-          updatedAt: newest(lo?.updatedAt, ct) ?? DateTime.now(),
-        ));
-        if (batch.length >= 2000) await flush();
-      }
-
-      // Cloud erases must also reach local blocks the archive carries NO
-      // bits for — a fully-erased block exports no FoW data at all.
-      for (final e in cloudErase.entries) {
-        if (incoming.containsKey(e.key)) continue; // merged above
-        final lo = localRows[e.key];
-        if (lo == null) continue;
-        final (mask, t) = e.value;
-        if (!t.isAfter(lo.updatedAt)) continue;
-        final bits = Uint8List.fromList(lo.bitmap);
-        var changed = false;
-        for (var i = 0; i < bits.length && i < mask.length; i++) {
-          final nb = bits[i] & ~mask[i] & 0xff;
-          if (nb != bits[i]) {
-            bits[i] = nb;
-            changed = true;
-          }
-        }
-        if (!changed) continue;
-        final kp = e.key.split('/');
-        final tri = kp[1].split('_').map(int.parse).toList();
-        batch.add(FogTilesCompanion.insert(
-          tileX: tri[0],
-          tileY: tri[1],
-          zoom: tri[2],
-          layerId: int.parse(kp.first),
-          bitmap: bits,
-          updatedAt: t,
-        ));
-        if (batch.length >= 2000) await flush();
-      }
-      await flush();
-
-      // Adopt the cloud's erase masks (OR, freshest timestamp) so this
-      // device re-propagates them on its own next export.
-      for (final e in cloudErase.entries) {
-        final kp = e.key.split('/');
-        final tri = kp[1].split('_').map(int.parse).toList();
-        final le = localErase[e.key];
-        var mask = e.value.$1;
-        var t = e.value.$2;
-        if (le != null) {
-          final m2 = Uint8List.fromList(mask);
-          for (var i = 0; i < m2.length && i < le.mask.length; i++) {
-            m2[i] |= le.mask[i];
-          }
-          mask = m2;
-          if (le.erasedAt.isAfter(t)) t = le.erasedAt;
-        }
-        await db.into(db.fogErases).insert(
-              FogErasesCompanion.insert(
-                tileX: tri[0],
-                tileY: tri[1],
-                zoom: tri[2],
-                layerId: int.parse(kp.first),
-                mask: Uint8List.fromList(mask),
-                erasedAt: t,
-              ),
-              mode: InsertMode.insertOrReplace,
-            );
-      }
-      if (kept > 0) summary.skipped['fog_tiles'] = kept;
     });
 
     await wrap('planner_history', () async {
-      final entries = findUnder('planner_history/').toList();
-      if (entries.isEmpty) return;
-      final merged = <Map<String, dynamic>>[];
-      for (final f in entries) {
+      final paths = pathsUnder('planner_history/');
+      final tombs = restore
+          ? archiveTombs['planner_history'] ?? const <String>{}
+          : await db.tombstonedUuids('planner_history');
+      if (paths.isEmpty && tombs.isEmpty) return;
+      final prefs = await SharedPreferences.getInstance();
+      final byId = <String, Map<String, dynamic>>{};
+      final existingRaw = prefs.getString('planner_history_v1');
+      if (!clearBeforeImport && existingRaw != null) {
+        for (final e
+            in (jsonDecode(existingRaw) as List).cast<Map<String, dynamic>>()) {
+          byId['${e['id'] ?? ''}'] = e;
+        }
+      }
+      var taken = 0;
+      for (final path in paths) {
         try {
-          final r = jsonDecode(utf8.decode(f.value)) as Map<String, dynamic>;
-          merged.add(r);
+          final r = jsonDecode(utf8.decode(files[path]!)) as Map<String, dynamic>;
+          final id = '${r['id'] ?? ''}';
+          // Merge by id, newer wins; imported sessions win ties.
+          final mine = DateTime.tryParse('${byId[id]?['updatedAt']}');
+          final theirs = DateTime.tryParse('${r['updatedAt']}');
+          if (mine != null && theirs != null && mine.isAfter(theirs)) continue;
+          byId[id] = r;
+          taken++;
         } catch (_) {}
       }
-      final prefs = await SharedPreferences.getInstance();
-      if (clearBeforeImport) {
-        await prefs.setString('planner_history_v1', jsonEncode(merged));
-      } else {
-        // Merge by id with imported sessions winning ties.
-        final existingRaw = prefs.getString('planner_history_v1');
-        final byId = <String, Map<String, dynamic>>{};
-        if (existingRaw != null) {
-          for (final e in (jsonDecode(existingRaw) as List)
-              .cast<Map<String, dynamic>>()) {
-            byId[e['id']?.toString() ?? ''] = e;
-          }
-        }
-        for (final e in merged) {
-          byId[e['id']?.toString() ?? ''] = e;
-        }
-        await prefs.setString(
-            'planner_history_v1', jsonEncode(byId.values.toList()));
+      byId.removeWhere((id, _) => tombs.contains(id));
+      await prefs.setString(
+          'planner_history_v1', jsonEncode(byId.values.toList()));
+      if (paths.isNotEmpty) summary.imported['planner_history'] = taken;
+      if (restore) {
+        await (db.delete(db.tombstones)
+              ..where((t) =>
+                  t.tbl.equals('planner_history') & t.uuid.isIn(byId.keys)))
+            .go();
       }
-      summary.imported['planner_history'] = merged.length;
     });
 
     await wrap('settings', () async {
       final raw = readText('settings/app_settings.json');
       if (raw == null) return;
-      final prefs = await SharedPreferences.getInstance();
-      // LWW — keep LOCAL settings when they're newer than the archive's
-      // (blind overwrite made every sync-down clobber this device's
-      // preferences). clearBeforeImport (explicit restore) still forces.
-      DateTime? cloudTs;
-      final metaRaw = readText('settings/meta.json');
-      if (metaRaw != null) {
-        try {
-          cloudTs = DateTime.tryParse(
-              (jsonDecode(metaRaw) as Map)['updatedAt']?.toString() ?? '');
-        } catch (_) {}
-      }
-      final localTs =
-          DateTime.tryParse(prefs.getString('settings_updated_at') ?? '');
-      if (!clearBeforeImport &&
-          localTs != null &&
-          (cloudTs == null || !cloudTs.isAfter(localTs))) {
+      final values = jsonDecode(raw) as Map<String, dynamic>;
+      // 旧版 App 去不掉密码时会写这么一个空壳。
+      if (values['scrubFailed'] == true) {
         summary.skipped['settings'] = 1;
-        // The credential unsealing lives further down this block, so an LWW skip
-        // takes it with it. Silence here is the worst outcome available: the user
-        // was prompted for a password, typed the RIGHT one, and would otherwise
-        // be told only "本地已是最新" while nothing was restored.
-        if (readText(BackupCredentials.fileName) != null) {
-          summary.warnings.add(
-              '本机设置比备份新，已跳过设置合并——备份里的加密凭据因此也没有应用。'
-              '要强制用备份里的设置与凭据，请打开「导入前清空」再导一次');
-        }
         return;
       }
-      // NEVER let a restore wipe local credentials. Exports scrub every
-      // secret field to null, so writing the archive's settings verbatim
-      // nulled the OneDrive refresh token (and WebDAV password, PATs, …)
-      // — after the next app start OneDrive showed "未连接" and both sync
-      // buttons went dead. Graft the LOCAL secret values back in wherever
-      // the archive carries null. Applies to forced restores too.
-      var incoming = raw;
+      Map<dynamic, dynamic> meta = const {};
       try {
-        final cloud = jsonDecode(raw) as Map<String, dynamic>;
-        if (cloud['scrubFailed'] == true) {
-          // A backup whose secrets couldn't be stripped refuses to carry
-          // settings at all — never overwrite ours with that stub.
-          summary.skipped['settings'] = 1;
-          return;
-        }
-        // Sealed credentials, if the archive has them and the password opens
-        // them. These take precedence over the local values: carrying them is
-        // the entire reason the member exists, and a restore onto a fresh
-        // device has no local value to prefer anyway. On a device that DOES
-        // have credentials, note the LWW gate above has already decided the
-        // archive's settings are the ones being applied — so its credentials
-        // are the matching half of that decision, not a surprise.
-        //
-        // A wrong password is not an error here: it leaves `unsealed` empty and
-        // the local-backfill below then behaves exactly as it did before this
-        // feature existed. The caller is the one that can tell the user.
-        var unsealed = const <String, dynamic>{};
-        final sealed = readText(BackupCredentials.fileName);
-        if (sealed != null &&
-            credentialsPassword != null &&
-            credentialsPassword.isNotEmpty) {
-          // `null` and `{}` mean different things here (see
-          // BackupCredentials.open): only null is a failure to open. Treating an
-          // empty-but-valid envelope as a wrong password would tell the user
-          // something untrue.
-          final opened =
-              await BackupCredentials.open(sealed, credentialsPassword);
-          if (opened == null) {
-            summary.warnings.add(
-                '备份里的凭据没能解开（口令不对，或文件被改过）——已保留本机原有凭据');
-          } else {
-            unsealed = opened;
-          }
-        } else if (sealed != null) {
-          summary.warnings.add(
-              '这份备份带着加密的凭据，但没有提供口令——已保留本机原有凭据');
-        }
-        var restoredCount = 0;
-        for (final k in kVaultSecretKeys) {
-          final v = unsealed[k];
-          if (v == null) continue;
-          if (v is String && v.isEmpty) continue;
-          cloud[k] = v;
-          restoredCount++;
-        }
-        // Say so on success too. A silent success is indistinguishable from a
-        // silent no-op, and the user just typed a password specifically to make
-        // this happen — they deserve to know whether it did.
-        if (restoredCount > 0) {
-          summary.warnings.add('已从备份恢复 $restoredCount 项凭据（覆盖了本机原有值）');
-        }
-
-        final localRaw = prefs.getString('app_settings_v1');
-        if (localRaw != null) {
-          final local = jsonDecode(localRaw) as Map<String, dynamic>;
-          for (final k in kVaultSecretKeys) {
-            if (cloud[k] == null && local[k] != null) {
-              cloud[k] = local[k];
-            }
-          }
-        }
-        incoming = jsonEncode(cloud);
-      } catch (_) {}
-      await prefs.setString('app_settings_v1', incoming);
-      if (cloudTs != null) {
-        await prefs.setString(
-            'settings_updated_at', cloudTs.toIso8601String());
+        meta = jsonDecode(readText('settings/meta.json') ?? '{}') as Map;
+      } on Object catch (e) {
+        debugPrint('[BackupService] settings/meta.json: $e');
       }
-      summary.imported['settings'] = 1;
+
+      final updatedAt = DateTime.tryParse('${meta['updatedAt']}');
+      final times = settingTimes(values, meta['fields'], updatedAt);
+
+      final part = readPart(BackupCredentials.fileName);
+      var sealed = part == null ? null : utf8.decode(part);
+      if (part == null && files.containsKey(BackupCredentials.fileName)) {
+        summary.warnings.add('备份里加密的密码坏了，没有带过来，本机的没动');
+      }
+      if (forSync && sealed != null &&
+          sealed == await db.readMeta(_abandonedKey)) {
+        sealed = null;
+      }
+      final password = credentialsPassword ?? '';
+      Map<String, dynamic>? opened;
+      if (sealed != null) {
+        if (password.isNotEmpty) {
+          opened = await BackupCredentials.open(sealed, password);
+        }
+        if (opened == null) {
+          summary.locked = true;
+          summary.warnings.add(password.isNotEmpty
+              ? '口令不对，带来的密码没能解开，本机的密码没动'
+              : forSync
+                  ? '云端还有加密的密码：填好「密码口令」再同步一次，这台设备就能直接用'
+                  : '这份备份里有加密的密码，没有填口令就没有带过来');
+        } else {
+          final secrets = {
+            for (final k in kVaultSecretKeys)
+              if (opened[k] case final v?) k: v,
+          };
+          values.addAll(secrets);
+          times.addAll(
+              settingTimes(secrets, opened[SettingsFile.kTimes], updatedAt));
+        }
+      }
+      if (forSync) {
+        await db.writeMeta(
+            _cloudSealedKey,
+            sealed == null
+                ? null
+                : '${opened == null ? '' : _credentialPrint(opened, password)}'
+                    '|$sealed');
+      }
+
+      final (changed, secrets) = await (await SettingsFile.open()).merge(
+          (values: values, times: times),
+          updatedAt: updatedAt,
+          replace: clearBeforeImport,
+          sync: forSync);
+      if (secrets > 0) summary.warnings.add('换上了备份里的 $secrets 个密码');
+      changed == 0
+          ? summary.skipped['settings'] = 1
+          : summary.imported['settings'] = changed;
     });
 
     await wrap('imghost_uploads', () async {
       final raw = readText('imghost_uploads/registry.json');
       if (raw == null) return;
       final prefs = await SharedPreferences.getInstance();
+      final theirs = await _localUploads(jsonDecode(raw));
       // Merge with the local registry (archive wins per key) — a blind
       // overwrite dropped records of uploads made on this device.
-      var merged = raw;
-      final existingRaw = prefs.getString('img_host_uploads_v1');
-      if (!clearBeforeImport && existingRaw != null) {
-        try {
-          final a = jsonDecode(existingRaw);
-          final b = jsonDecode(raw);
-          if (a is Map<String, dynamic> && b is Map<String, dynamic>) {
-            merged = jsonEncode({...a, ...b});
-          } else if (a is List && b is List) {
-            final seenKeys = <String>{};
-            final out = <dynamic>[];
-            for (final e in [...a, ...b]) {
-              if (seenKeys.add(jsonEncode(e))) out.add(e);
-            }
-            merged = jsonEncode(out);
-          }
-        } catch (_) {}
-      }
-      await prefs.setString('img_host_uploads_v1', merged);
+      await prefs.setString(
+          'img_host_uploads_v1',
+          _mergeJson(
+              clearBeforeImport
+                  ? null
+                  : prefs.getString('img_host_uploads_v1'),
+              theirs,
+              // 那台设备上没有这篇手账，不等于这边也没有。
+              same: (a, b) => b['journalId'] == 0
+                  ? {...b, 'journalId': a['journalId']}
+                  : b));
       summary.imported['imghost_uploads'] = 1;
     });
 
-    await wrap('geocode_cache', () async {
-      final raw = readText('geocode/cell_cache.json');
-      if (raw == null) return;
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('geocode_cell_cache_v1', raw);
-      summary.imported['geocode_cache'] = 1;
-    });
-
-    await wrap('learned_regions', () async {
-      final raw = readText('geocode/learned_regions.json');
-      if (raw == null) return;
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('learned_regions_v1', raw);
-      summary.imported['learned_regions'] = 1;
-    });
+    for (final (module, path, key) in _geoCaches) {
+      await wrap(module, () async {
+        final raw = readText(path);
+        if (raw == null) return;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(
+            key,
+            _mergeJson(clearBeforeImport ? null : prefs.getString(key),
+                jsonDecode(raw),
+                same: module == 'learned_regions' ? _mergeRegion : null));
+        summary.imported[module] = 1;
+      });
+    }
 
     await wrap('leaderboard', () async {
       final raw = readText('leaderboard/entries.jsonl');
@@ -2188,7 +2087,7 @@ class BackupService {
     // skew, a cloud whose layers were wiped, a partial shard set) would
     // render as a blank map. Recreate any orphaned layers so the data shows.
     try {
-      final healed = await db.ensureLayersForContent();
+      final healed = blocked == null ? await db.ensureLayersForContent() : 0;
       if (healed > 0) {
         debugPrint('[BackupService] recreated $healed orphaned layer(s)');
         summary.imported['layers'] =
@@ -2224,6 +2123,26 @@ class BackupService {
       }
     }
 
+    // 照片最后放：几百张写下来要一会儿，不能在上面占着数据库的时候写。
+    if (!kIsWeb &&
+        modules.contains('journal') &&
+        !summary.failed.contains('journal')) {
+      final photos = pathsUnder('$_photosDir/');
+      var lost = 0;
+      for (final (i, path) in photos.indexed) {
+        onProgress?.call(i, photos.length, '导入手账照片…');
+        final bytes = readPart(path);
+        try {
+          await JournalMediaStore.restore(
+              path.substring(_photosDir.length + 1), bytes!);
+        } catch (e) {
+          lost++;
+          debugPrint('[BackupService] $path 放不回来: $e');
+        }
+      }
+      if (lost > 0) summary.warnings.add('手账里有 $lost 张照片没能放回来');
+    }
+
     onProgress?.call(totalModules, totalModules, '导入完成');
     // One greppable line per import — this is what to look for in logcat
     // when "nothing seems to apply": it names every module's insert/skip
@@ -2232,6 +2151,124 @@ class BackupService {
         'imported: ${summary.imported}, skipped: ${summary.skipped}, '
         'errors: ${summary.errors}');
     return summary;
+  }
+}
+
+/// 是这一行的内容看不懂，不是库写不进去（磁盘满、读写出错）。后一种不能当成坏行跳过：
+/// 云同步接着就会把缺了它的一份传上去，换掉云端完整的那份。
+bool _isBadRow(Object e) =>
+    e is FormatException || e is TypeError || e is ArgumentError;
+
+/// 图层在归档里的编号，由 uuid 算出来：同一个图层在哪台设备上导出都是同一个数。高位
+/// 固定为 1，不会和旧归档里的自增 id 混淆。
+int archiveLayerId(String uuid) =>
+    ByteData.sublistView(Uint8List.fromList(md5.convert(utf8.encode(uuid)).bytes))
+        .getUint32(0) &
+        0x3FFFFFFF |
+    0x40000000;
+
+/// 归档里一个图层的迷雾。
+class _ArchivedFog {
+  final cells = FogCells();
+
+  /// 旧版 App 写的粗迷雾，合并前要还原成细线。
+  final fat = FogCells();
+
+  /// 每块的擦除记录，以及最后一次改动的时间（旧归档才有）。
+  final erases = <int, FogEraseMark>{};
+  final times = <int, DateTime>{};
+}
+
+/// 读出归档里的迷雾，按归档里的图层键分组，并数出坏掉的文件。解压四万多块要几秒，
+/// 放在后台 isolate 里跑。
+(Map<String, _ArchivedFog>, int) _readFog(Map<String, List<int>> files) {
+  final out = <String, _ArchivedFog>{};
+  _ArchivedFog layer(String key) => out[key] ??= _ArchivedFog();
+  var damaged = 0;
+  for (final MapEntry(key: path, value: bytes) in files.entries) {
+    final parts = path.split('/');
+    if (parts.first == 'fow') {
+      // fow/<图层>/<瓦片>；手工从世界迷雾的 Sync 文件夹拷来的没有图层这一段。
+      final name = fowTileNameOf(parts.last);
+      if (name == null) continue;
+      try {
+        final tile = parseFowTile(name, Uint8List.fromList(bytes));
+        final into = layer(parts.length > 2 ? parts[1] : '');
+        (tile.fat ? into.fat : into.cells).addAll(tile.cells);
+      } on FormatException catch (e) {
+        damaged++;
+        debugPrint('[BackupService] bad fog tile $path: $e');
+      }
+    } else if (path.endsWith('.bin') && parts.length == 3) {
+      // v2: fog/<layerId>/<tileX>_<tileY>_<zoom>.bin，一块一个文件。
+      final at = [
+        for (final n in parts[2].replaceAll('.bin', '').split('_'))
+          int.tryParse(n),
+      ];
+      if (at case [final x?, final y?, FogEngine.tileZoom]) {
+        layer(parts[1]).fat.addBlock(x, y, Uint8List.fromList(bytes));
+      }
+    } else if (path == kFogErasesPath) {
+      parseFogErases(utf8.decode(bytes))
+          .forEach((key, marks) => layer(key).erases.addAll(marks));
+    } else if (path == kFogTimesPath) {
+      parseFogTimes(utf8.decode(bytes))
+          .forEach((key, times) => layer(key).times.addAll(times));
+    }
+  }
+  return (out, damaged);
+}
+
+/// 两份「键 → 值」的 JSON 并到一起，冲突时 [theirs] 优先，给了 [same] 就由它来合。
+/// 本机那份 [mine] 读不出来就不要了。
+String _mergeJson(String? mine, Object? theirs,
+    {Object? Function(Map a, Map b)? same}) {
+  if (mine != null && theirs is Map) {
+    try {
+      final own = jsonDecode(mine) as Map;
+      return jsonEncode({
+        ...own,
+        for (final MapEntry(:key, :value) in theirs.entries)
+          key: same != null && own[key] is Map && value is Map
+              ? same(own[key] as Map, value)
+              : value,
+      });
+    } on Object catch (e) {
+      debugPrint('[BackupService] local copy unreadable, replaced: $e');
+    }
+  }
+  return jsonEncode(theirs);
+}
+
+/// 两台设备学到的同一个地方：范围取并集，次数和时间取大的。两台设备算出来的必须一样，
+/// 否则会来回重传。
+Map _mergeRegion(Map a, Map b) {
+  final seenA = DateTime.tryParse('${a['lastSeen']}');
+  final seenB = DateTime.tryParse('${b['lastSeen']}');
+  return {
+    ...b,
+    for (final k in ['minLat', 'minLng']) k: min(a[k] as num, b[k] as num),
+    for (final k in ['maxLat', 'maxLng', 'pointCount'])
+      k: max(a[k] as num, b[k] as num),
+    if (seenA != null && (seenB == null || seenA.isAfter(seenB)))
+      'lastSeen': a['lastSeen'],
+  };
+}
+
+/// 对象的键按字母排好，去掉没有值的键。同一份设置在两台设备上键的顺序不一定相同。
+String _sortedJson(String raw) {
+  Object? sort(Object? v) => switch (v) {
+        Map() => {
+            for (final k in v.keys.map((k) => '$k').toList()..sort())
+              if (v[k] != null) k: sort(v[k]),
+          },
+        List() => [for (final e in v) sort(e)],
+        _ => v,
+      };
+  try {
+    return jsonEncode(sort(jsonDecode(raw)));
+  } on FormatException {
+    return raw;
   }
 }
 
@@ -2285,19 +2322,6 @@ Map<String, List<int>> _encodeEntries(List<List<Object?>> specs) {
   return out;
 }
 
-/// Deflate an already-encoded entry map into one zip, entries in map order.
-Uint8List _zipFiles(Map<String, List<int>> files) {
-  final archive = Archive();
-  for (final e in files.entries) {
-    archive.addFile(ArchiveFile(e.key, e.value.length, e.value));
-  }
-  return Uint8List.fromList(ZipEncoder().encode(archive)!);
-}
-
-/// Encode + zip in one go — the local-export path's single isolate hop.
-Uint8List _encodeAndZip(List<List<Object?>> specs) =>
-    _zipFiles(_encodeEntries(specs));
-
 /// Rough encoded size of [specs], only to decide whether an isolate is worth
 /// spinning up. Precision is irrelevant: a jsonl row is taken as ~160 bytes.
 int _estimateSpecBytes(List<List<Object?>> specs) {
@@ -2331,24 +2355,8 @@ int _approxJsonBytes(Object? v) {
   return 8;
 }
 
-/// zip bytes → path → inflated content. The archive package inflates each
-/// entry lazily on `content`, so touching it HERE keeps the inflate inside the
-/// isolate instead of leaking back onto the caller.
-Map<String, List<int>> _unzipEntries(Uint8List bytes) {
-  final archive = ZipDecoder().decodeBytes(bytes);
-  return <String, List<int>>{
-    for (final f in archive.files)
-      if (f.isFile) f.name: f.content as List<int>,
-  };
-}
-
-/// `app_settings_v1` field names that hold weaponizable secrets (PATs,
-/// passwords, tokens, bearer-equivalents) — stripped before any backup leaves
-/// the device. Kept next to the backup logic so adding a new credential field
-/// is hard to forget. **Public** so the roaming settings config (a separate
-/// path that, unlike backup, KEEPS these — the console holds them encrypted at
-/// rest) derives its secret set from the same single source of truth: a key
-/// added here is covered by both, never one and not the other.
+/// 设置里哪些是密码：存进系统的安全存储，导出时一律去掉，只在有口令时加密带上。新加的
+/// 密码要记得写进来；网页版配置要带哪些也从这里推出来。
 const kVaultSecretKeys = <String>{
   'webdavPass',
   'p2pPassphrase',
@@ -2395,67 +2403,16 @@ const kVaultSecretKeys = <String>{
 /// roaming config payload for a different reason again; see
 /// `ConfigPayload.locatorKeys`.
 
-/// Returns a copy of the settings JSON with all credentials replaced
-/// by `null`. Keeps everything else intact so the user's preferences
-/// (map style, fog colour, etc.) survive the round-trip.
-/// Test seams for the two halves below.
-///
-/// They are exposed as a PAIR on purpose: the invariant worth testing is that
-/// `scrubSettingsForTest` removes exactly what `collectSecretsForTest` carries,
-/// and a test that reimplemented either half would stop testing that. Both read
-/// the same `raw` string the export reads.
-@visibleForTesting
-String scrubSettingsForTest(String raw) => _scrubSettings(raw);
-
-@visibleForTesting
-Map<String, dynamic> collectSecretsForTest(String raw) => _collectSecrets(raw);
-
-/// The credential half of the settings: exactly the keys `_scrubSettings`
-/// removes, and only those that actually have a value.
-///
-/// Reads the SAME `raw` string the scrub reads, on purpose — one source, so the
-/// two halves cannot disagree about what a credential is. Empty strings count
-/// as absent: sealing `""` would make the importer overwrite a real local value
-/// with nothing.
-Map<String, dynamic> _collectSecrets(String raw) {
-  try {
-    final j = jsonDecode(raw) as Map<String, dynamic>;
-    final out = <String, dynamic>{};
-    for (final k in kVaultSecretKeys) {
-      final v = j[k];
-      if (v == null) continue;
-      if (v is String && v.isEmpty) continue;
-      if (v is Map && v.isEmpty) continue;
-      out[k] = v;
-    }
-    return out;
-  } catch (_) {
-    // A settings blob we cannot parse has already made `_scrubSettings` emit
-    // its refusal stub; sealing nothing keeps the two consistent.
-    return const {};
-  }
-}
-
-String _scrubSettings(String raw) {
-  try {
-    final j = jsonDecode(raw) as Map<String, dynamic>;
-    for (final k in kVaultSecretKeys) {
-      if (j.containsKey(k)) j[k] = null;
-    }
-    return jsonEncode(j);
-  } catch (_) {
-    // Don't ship a backup we can't reason about. Returning a manifest
-    // is better than no settings module at all, but actively
-    // dangerous if we can't strip secrets — so refuse to include.
-    return jsonEncode({'scrubFailed': true});
-  }
-}
-
 class ImportSummary {
+  /// 整个没导进来的模块。[errors] 里还有「几行损坏、其余照常」的，不算在内。
+  final Set<String> failed = {};
   final Map<String, int> imported = {};
   /// Rows skipped because the same UUID is already present locally.
   final Map<String, int> skipped = {};
   final Map<String, String> errors = {};
+
+  /// 带着加密的密码，没能打开。
+  bool locked = false;
 
   /// Things that did not fail the import but that the user needs told —
   /// currently only the sealed-credentials outcomes. Kept apart from [errors]
@@ -2464,27 +2421,35 @@ class ImportSummary {
   /// people looking for data loss that did not happen.
   final List<String> warnings = [];
 
+  /// 并入另一批的结果。
+  void add(ImportSummary other) {
+    other.imported
+        .forEach((k, n) => imported[k] = (imported[k] ?? 0) + n);
+    other.skipped.forEach((k, n) => skipped[k] = (skipped[k] ?? 0) + n);
+    errors.addAll(other.errors);
+    failed.addAll(other.failed);
+    locked |= other.locked;
+    warnings.addAll(other.warnings.where((w) => !warnings.contains(w)));
+  }
+
+  /// 说给用户听的结果，一个模块一行。
   String describe() {
-    final parts = <String>[];
-    for (final k in {...imported.keys, ...skipped.keys}) {
-      final label = BackupService.moduleLabels[k] ?? k;
-      final imp = imported[k] ?? 0;
-      final skip = skipped[k] ?? 0;
-      parts.add(skip > 0
-          ? '$label: $imp 应用 / $skip 本地已是最新'
-          : '$label: $imp 应用');
-    }
-    if (warnings.isNotEmpty) {
-      parts.addAll(warnings.map((w) => '⚠️ $w'));
-    }
-    if (errors.isNotEmpty) {
-      parts.add(
-          '错误：${errors.entries.map((e) => "${e.key}=${e.value}").join("; ")}');
-    }
-    // A run whose only outcome was a warning must not read as "nothing
-    // happened" — that is precisely the case where the user needs to see it.
-    return parts.isEmpty
-        ? '没有导入任何数据（云端与本地无差异，或所选模块在云端没有内容）'
-        : parts.join('\n');
+    String label(String key) => BackupService.moduleLabels[key] ?? key;
+    String? counts(int updated, int same) => updated + same == 0
+        ? null
+        : [
+            if (updated > 0) '更新 $updated 条',
+            if (same > 0) '$same 条已是最新',
+          ].join('，');
+    final parts = [
+      for (final key in {...imported.keys, ...skipped.keys})
+        if (counts(imported[key] ?? 0, skipped[key] ?? 0) case final n?)
+          '${label(key)}：$n',
+      for (final w in warnings) '⚠️ $w',
+      // 整个没导进来的，原因是给开发者看的，日志里有。
+      for (final MapEntry(:key, :value) in errors.entries)
+        '⚠️ ${label(key)}：${failed.contains(key) ? '没有导入成功' : value}',
+    ];
+    return parts.isEmpty ? '没有新内容' : parts.join('\n');
   }
 }

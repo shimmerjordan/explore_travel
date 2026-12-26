@@ -12,10 +12,8 @@ import 'package:explore_journal/services/vault/admin_config_client.dart';
 import 'package:explore_journal/services/vault/admin_session_store.dart';
 import 'package:explore_journal/services/vault/auth_controller.dart'
     show defaultPasswordWarningProvider, kConsoleLogoutNotNotifiedNotice;
-import 'package:explore_journal/services/vault/config_payload.dart';
 import 'package:explore_journal/services/vault/config_sync_controller.dart';
-import 'package:explore_journal/ui/backup/backup_screen.dart'
-    show BackupScreen, ConsolePushSection;
+import 'package:explore_journal/ui/backup/console_push_section.dart';
 
 /// The address the user types. Also the POSITIVE CONTROL for the
 /// "password never lands on disk" test: it must be findable in prefs, which is
@@ -58,10 +56,7 @@ class _UnusedClient implements AdminConfigClient {
 /// this file exercises the real `login` → `_adoptSession` → `pullAndApply`
 /// chain, the real `pushNow`'s digest dedupe, the settings listener behind
 /// `_schedulePush`, or `logout`'s retry/backoff. The real chain is covered in
-/// `config_sync_test.dart` (see the group about the merge-then-republish
-/// behaviour this screen's wording had to disclose). The one production
-/// behaviour reproduced here rather than stubbed away is the remote-wins merge:
-/// [applyOnLogin] runs the genuine [ConfigPayload.applyTo].
+/// `config_sync_test.dart`.
 class _RecordingSync extends ConfigSyncController {
   // Dart forbids mixing a `super.ref` parameter with an explicit super
   // initializer, and the three arguments below are non-const, so they can't be
@@ -87,12 +82,6 @@ class _RecordingSync extends ConfigSyncController {
   /// still in flight.
   Completer<void>? loginGate;
   Completer<void>? logoutGate;
-
-  /// The stored config the server hands back at login, as
-  /// `ConfigPayload` fields. Applied through the REAL
-  /// [ConfigPayload.applyTo] — the point of these tests is the remote-wins
-  /// merge, so faking the merge would fake away the thing under test.
-  Map<String, Object?> applyOnLogin = const {};
 
   /// The real `pushNow` forgets the session on a 401 before it rethrows; this
   /// mirrors that so the UI sees the same state it will see in production.
@@ -139,15 +128,6 @@ class _RecordingSync extends ConfigSyncController {
     if (e != null) throw e;
     loggedIn = true;
     sessionUrl = serverUrl;
-    if (applyOnLogin.isNotEmpty) {
-      // What the real `login` does after adopting the session: pull the stored
-      // config and overlay it — non-empty remote values win.
-      final payload = ConfigPayload({
-        '_schema': ConfigPayload.schemaVersion,
-        ...applyOnLogin,
-      });
-      await ref.read(settingsProvider.notifier).update(payload.applyTo);
-    }
     return isDefaultPassword;
   }
 
@@ -185,9 +165,8 @@ void main() {
 
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
-  /// Pump the section on its own. [BackupScreen] itself is a long ListView whose
-  /// bottom half is never laid out on a test surface, so nothing in this section
-  /// would be findable through the page.
+  /// Pump the section on its own; that the page really contains it is checked in
+  /// `test/ui/backup_screen_test.dart`.
   Future<({ProviderContainer container, _RecordingSync sync})> pump(
     WidgetTester t, {
     void Function(_RecordingSync)? configure,
@@ -257,8 +236,8 @@ void main() {
           reason: '手动点推送的语义是「无条件推一次」，不是「我没改过就什么都不做」');
       // And the user-visible half: with the dedupe armed (dedupeWouldSkip), a
       // non-forced push returns false and this line becomes the failure line.
-      expect(find.textContaining('已推送配置到服务器'), findsOneWidget);
-      expect(find.text('当前状态：已登录'), findsOneWidget);
+      expect(find.textContaining('已推送'), findsOneWidget);
+      expect(find.textContaining('已登录 · 上次推送'), findsOneWidget);
     });
 
     testWidgets('请求在飞时又点一次，不会再登录一次（禁用 tile 挡不住它）', (t) async {
@@ -339,7 +318,7 @@ void main() {
       await fillForm(t); // retypes the address to _serverUrl
 
       expect(find.text('登录并推送当前配置'), findsOneWidget);
-      expect(find.textContaining('现有会话属于旧地址'), findsOneWidget);
+      expect(find.textContaining('服务器地址改过了'), findsOneWidget);
 
       await t.tap(find.text('登录并推送当前配置'));
       await settle(t);
@@ -381,7 +360,7 @@ void main() {
 
       expect(find.text('登录并推送当前配置'), findsOneWidget,
           reason: '会话是 A 的，界面写着 B —— 不重新登录就会把全部凭据推给 A 并报成功');
-      expect(find.textContaining('现有会话属于旧地址'), findsOneWidget);
+      expect(find.textContaining('服务器地址改过了'), findsOneWidget);
 
       await t.tap(find.text('登录并推送当前配置'));
       await settle(t);
@@ -470,7 +449,7 @@ void main() {
       await settle(t);
 
       expect(h.sync.logins.single.password, _password, reason: '确实用过它');
-      expect(find.textContaining('已推送配置到服务器'), findsOneWidget);
+      expect(find.textContaining('已推送'), findsOneWidget);
       expect(t.widget<TextField>(passwordField()).controller!.text, isEmpty,
           reason: '会话令牌已经拿到，明文密码没有任何理由继续留在页面上');
     });
@@ -489,7 +468,7 @@ void main() {
   });
 
   group('推送遇 401', () {
-    testWidgets('UI 回到「未登录」并给出重新登录入口', (t) async {
+    testWidgets('回到没登录的样子，并给出重新登录入口', (t) async {
       final h = await pump(t, configure: (s) {
         s.pushError = const AdminAuthException(401, 'session expired');
         s.dropSessionOnPushError = true;
@@ -503,12 +482,12 @@ void main() {
       expect(h.sync.logins, hasLength(1));
       expect(h.sync.pushForce, [true]);
 
-      expect(find.text('当前状态：未登录'), findsOneWidget,
+      expect(find.textContaining('已登录'), findsNothing,
           reason: 'pushNow 的 401 已经丢弃了会话，界面不能还宣称已登录');
       expect(find.text('重新登录并推送'), findsOneWidget,
           reason: '401 是重新登录入口的挂载点');
       expect(find.text('退出登录'), findsNothing);
-      expect(find.textContaining('会话已过期'), findsOneWidget);
+      expect(find.textContaining('登录过期了'), findsOneWidget);
       // The login-screen wording for a 401 would send the user hunting for a
       // typo that isn't in the form.
       expect(find.textContaining('用户名或密码错误'), findsNothing);
@@ -522,7 +501,7 @@ void main() {
       await settle(t);
       expect(h.sync.logins, hasLength(2));
       expect(h.sync.pushForce, [true, true]);
-      expect(find.text('当前状态：已登录'), findsOneWidget);
+      expect(find.textContaining('已登录'), findsOneWidget);
     });
 
     testWidgets('登录本身的 401 仍然说「用户名或密码错误」', (t) async {
@@ -549,7 +528,7 @@ void main() {
       await t.tap(find.text('登录并推送当前配置'));
       await settle(t);
 
-      expect(find.textContaining('admin / admin'), findsOneWidget);
+      expect(find.textContaining('默认密码'), findsOneWidget);
       // Native has no password-change screen, so the notice has to name the
       // place that does.
       expect(find.textContaining('请在浏览器打开 $_serverUrl'), findsOneWidget);
@@ -582,45 +561,16 @@ void main() {
       expect(h.container.read(defaultPasswordWarningProvider), isTrue);
     });
 
-    testWidgets('登录被远端值覆盖了几项，成功文案要如实报出来', (t) async {
-      // Locator keys, not credentials: `PrefsStore.save` routes anything in
-      // kVaultSecretKeys through flutter_secure_storage, whose method channel
-      // has no implementation under `flutter test` and never completes inside a
-      // widget test's fake-async clock. The behaviour under test — remote wins,
-      // then the merged result is republished — is identical either way.
-      final h = await pump(t,
-          configure: (s) => s.applyOnLogin = {
-                'webdavUrl': 'https://dav.old.example.com',
-                'webdavUser': 'old-user',
-              });
-      // The phone holds NEWER config that was never published.
-      await h.container.read(settingsProvider.notifier).update((p) => p.copyWith(
-          webdavUrl: 'https://dav.new.example.com', webdavUser: 'new-user'));
-      await t.pump();
-      await fillForm(t);
-
-      await t.tap(find.text('登录并推送当前配置'));
-      await settle(t);
-
-      // `login` pulled and applied first: remote won, and the push that follows
-      // re-uploads the merged result. The button's own subtitle says so; this is
-      // the after-the-fact half.
-      expect(h.container.read(settingsProvider).webdavUrl,
-          'https://dav.old.example.com');
-      expect(find.textContaining('2 项'), findsOneWidget,
-          reason: '两项本机改动被服务端旧值覆盖后上传，用户必须被告知');
-    });
-
     testWidgets('地址一改，上一次的成功状态行就撤掉', (t) async {
       await pump(t);
       await fillForm(t);
       await t.tap(find.text('登录并推送当前配置'));
       await settle(t);
-      expect(find.textContaining('已推送配置到服务器'), findsOneWidget);
+      expect(find.textContaining('已推送'), findsOneWidget);
 
       await t.enterText(addressField(), '$_serverUrl/other');
       await t.pump();
-      expect(find.textContaining('已推送配置到服务器'), findsNothing,
+      expect(find.textContaining('已推送'), findsNothing,
           reason: '那句话说的是改地址之前那台服务器，不能继续挂着');
     });
 
@@ -635,13 +585,8 @@ void main() {
       await settle(t);
 
       expect(h.sync.logouts, 1);
-      // Status line + snackbar: the native shell has no notice bar to reuse.
-      expect(find.text(kConsoleLogoutNotNotifiedNotice), findsWidgets);
-      expect(find.text('当前状态：未登录'), findsOneWidget);
-
-      // Let the snackbar expire so no timer outlives the test.
-      await t.pump(const Duration(seconds: 9));
-      await t.pumpAndSettle();
+      expect(find.text(kConsoleLogoutNotNotifiedNotice), findsOneWidget);
+      expect(find.text('退出登录'), findsNothing);
     });
 
     testWidgets('退出登录也一样：飞行中再点一次不会退两次', (t) async {
@@ -682,46 +627,9 @@ void main() {
 
       expect(h.sync.logouts, 1);
       expect(find.textContaining('已在本机退出'), findsOneWidget);
-      expect(find.text('当前状态：未登录'), findsOneWidget);
+      expect(find.text('退出登录'), findsNothing);
       expect(h.container.read(defaultPasswordWarningProvider), isFalse,
           reason: '会话令牌在 logout() 的第一步就丢了，警告不再属于本机');
     });
-  });
-
-  testWidgets('分区真的挂在备份页上（而不是只有测试能把它 pump 起来）', (t) async {
-    // The section renders fine on its own; this is the other half — that the
-    // page actually contains it, below the three sibling sync sections.
-    final container = ProviderContainer(overrides: [
-      configSyncControllerProvider.overrideWith((ref) => _RecordingSync(ref)),
-    ]);
-    addTearDown(container.dispose);
-    await t.pumpWidget(UncontrolledProviderScope(
-      container: container,
-      child: const MaterialApp(home: BackupScreen()),
-    ));
-    for (var i = 0; i < 60 && !container.read(settingsProvider).loaded; i++) {
-      await t.pump(const Duration(milliseconds: 10));
-    }
-
-    final list = find.byType(Scrollable).first;
-    final position = t.state<ScrollableState>(list).position;
-
-    // Compared as SCROLL-ABSOLUTE offsets (scroll offset + on-screen y), one
-    // scroll at a time. Reading both dys after a single scroll only worked
-    // while the previous section happened to still be inside the ListView's
-    // 250px default cacheExtent — a taller section or a different test surface
-    // turns that into "Found 0 widgets".
-    await t.scrollUntilVisible(find.text('从本地文件夹导入'), 400, scrollable: list);
-    final localFolderY =
-        position.pixels + t.getTopLeft(find.text('从本地文件夹导入')).dy;
-
-    await t.scrollUntilVisible(find.text('Web 前端 · 配置推送'), 400,
-        scrollable: list);
-    final consoleY =
-        position.pixels + t.getTopLeft(find.text('Web 前端 · 配置推送')).dy;
-
-    expect(find.text('登录并推送当前配置'), findsOneWidget);
-    // Order matters: it belongs after the existing sync destinations.
-    expect(consoleY, greaterThan(localFolderY));
   });
 }

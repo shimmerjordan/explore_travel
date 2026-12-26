@@ -279,30 +279,3 @@ Uint8List zipFowFiles(FogCells cells) {
   final encoded = ZipEncoder().encode(archive);
   return encoded == null ? Uint8List(0) : Uint8List.fromList(encoded);
 }
-
-// ─── 旧的云同步、备份还按块读写，等它们换掉再删 ───
-
-typedef FowBlockImport = ({
-  int tileX,
-  int tileY,
-  int blockX,
-  int blockY,
-  Uint8List bitmap,
-});
-
-bool looksLikeFowTileName(String name) => filenameToTile(name) != null;
-
-List<FowBlockImport> fowBlocksFromFile(String filename, Uint8List bytes) {
-  if (!looksLikeFowTileName(filename)) return const [];
-  final tile = parseFowTile(filename, bytes);
-  return [
-    for (final b in tile.blocks)
-      (
-        tileX: tile.tileX,
-        tileY: tile.tileY,
-        blockX: b.bx,
-        blockY: b.by,
-        bitmap: b.bitmap,
-      ),
-  ];
-}

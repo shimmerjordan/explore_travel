@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
@@ -16,17 +15,7 @@ import '../journal/pick_photos.dart';
 class TrackImportFlow {
   const TrackImportFlow._();
 
-  /// 选一个轨迹文件导入。
-  static Future<void> fromFile(BuildContext context, WidgetRef ref) async {
-    final picked = await FilePicker.platform.pickFiles();
-    final path = picked?.files.single.path;
-    if (path == null || !context.mounted) return;
-    if (!await fromFiles(context, ref, [File(path)]) && context.mounted) {
-      _snack(context, '认不出这个文件。能导入的有 GPX、KML、KMZ 和 GeoJSON');
-    }
-  }
-
-  /// 一个都认不出来就返回 false，由选文件的那头说清能导入什么。
+  /// 一个都认不出来就返回 false，由选文件的那头（`import_files.dart`）说清能导入什么。
   static Future<bool> fromFiles(
       BuildContext context, WidgetRef ref, List<File> files) async {
     final tracks = <ImportedTrack>[];

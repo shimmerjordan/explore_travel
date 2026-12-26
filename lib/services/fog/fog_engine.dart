@@ -212,27 +212,6 @@ class FogEngine {
     return changed;
   }
 
-  /// 旧的云同步、备份和导入还按块写，等它们换掉再删。返回改了几块。
-  Future<int> importBlocks({
-    required int layerId,
-    required List<
-            ({
-              int tileX,
-              int tileY,
-              int blockX,
-              int blockY,
-              Uint8List bitmap
-            })>
-        blocks,
-  }) async {
-    final cells = FogCells();
-    for (final b in blocks) {
-      cells.addBlock(b.tileX * tileWidth + b.blockX,
-          b.tileY * tileWidth + b.blockY, b.bitmap);
-    }
-    return (await mergeCells(cells, layerId)).length;
-  }
-
   static FogTile _row(
           int key, int layerId, Uint8List bitmap, DateTime updatedAt) =>
       FogTile(

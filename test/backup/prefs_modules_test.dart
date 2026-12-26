@@ -220,10 +220,23 @@ void main() {
       // 源码 merged = {...local, ...cloud}，云端最后展开 → 冲突键云端胜。
       expect(merged['both.jpg'], 'CLOUD', reason: '冲突键由云端覆盖');
     });
+
+    test('对方设备上没有这篇手账：本机记着的那篇不变', () async {
+      Map<String, dynamic> record(int journal, String url) =>
+          {'journalId': journal, 'status': 'done', 'url': url};
+      final (prefs, _) = await importInto({
+        kImgHostKey: jsonEncode({'a.jpg': record(7, 'old')}),
+      }, {
+        'imghost_uploads/registry.json':
+            utf8.encode(jsonEncode({'a.jpg': record(0, 'new')})),
+      }, mods);
+      expect(jsonDecode(prefs.getString(kImgHostKey)!),
+          {'a.jpg': record(7, 'new')});
+    });
   });
 
-  group('geocode_cache / learned_regions 导入为整体覆盖（非合并）', () {
-    test('geocode_cache 导入直接以云端整体覆盖，本地独有键丢失', () async {
+  group('geocode_cache / learned_regions 导入为并集', () {
+    test('geocode_cache 两边独有的都保留，冲突键取云端值', () async {
       final files = await exportFrom({
         kGeocodeKey: jsonEncode({'cell-1': '成都市', 'cell-3': '云端独有'}),
       }, {'geocode_cache'});
@@ -233,32 +246,38 @@ void main() {
       }, files, {'geocode_cache'});
 
       final applied = jsonDecode(prefs.getString(kGeocodeKey)!) as Map;
-      // 源码：prefs.setString(raw) —— 整体覆盖，没有并集。
-      expect(applied.keys.toSet(), {'cell-1', 'cell-3'},
-          reason: '整体覆盖，本地独有的 cell-2 被丢弃');
-      expect(applied['cell-1'], '成都市');
-      expect(applied.containsKey('cell-2'), isFalse);
+      expect(applied,
+          {'cell-1': '成都市', 'cell-2': '本地独有', 'cell-3': '云端独有'});
       expect(summary.imported['geocode_cache'], 1);
     });
 
-    test('learned_regions 导入直接以云端整体覆盖', () async {
-      final files = await exportFrom({
-        kLearnedRegionsKey: jsonEncode([
-          {'name': '四川'}
-        ]),
-      }, {'learned_regions'});
+    test('learned_regions 两边都学过的地方合并范围，与导入方向无关', () async {
+      Map<String, dynamic> region(double minLat, double maxLat, int n,
+              String seen) =>
+          {
+            'name': '四川',
+            'minLat': minLat,
+            'maxLat': maxLat,
+            'minLng': 100.0,
+            'maxLng': 105.0,
+            'pointCount': n,
+            'lastSeen': seen,
+          };
+      final a = {'四川': region(28, 31, 9, '2026-06-02T00:00:00'), '云南': {}};
+      final b = {'四川': region(29, 33, 4, '2026-07-01T00:00:00'), '重庆': {}};
 
-      final (prefs, summary) = await importInto({
-        kLearnedRegionsKey: jsonEncode([
-          {'name': '云南'}
-        ]),
-      }, files, {'learned_regions'});
+      Future<Map> merge(Object from, Object into) async {
+        final files = await exportFrom(
+            {kLearnedRegionsKey: jsonEncode(from)}, {'learned_regions'});
+        final (prefs, _) = await importInto(
+            {kLearnedRegionsKey: jsonEncode(into)}, files, {'learned_regions'});
+        return jsonDecode(prefs.getString(kLearnedRegionsKey)!) as Map;
+      }
 
-      final applied = (jsonDecode(prefs.getString(kLearnedRegionsKey)!) as List)
-          .cast<Map<String, dynamic>>();
-      expect(applied.map((e) => e['name']), ['四川'],
-          reason: '整体覆盖：本地的“云南”不会被合并进来');
-      expect(summary.imported['learned_regions'], 1);
+      final merged = await merge(a, b);
+      expect(merged.keys.toSet(), {'四川', '云南', '重庆'});
+      expect(merged['四川'], region(28, 33, 9, '2026-07-01T00:00:00'));
+      expect(await merge(b, a), merged);
     });
   });
 
@@ -300,7 +319,7 @@ void main() {
       final settings =
           jsonDecode(prefs.getString(kSettingsKey)!) as Map<String, dynamic>;
       expect(settings['mapStyle'], 'dark');
-      expect(settings['trailWidth'], 8.0);
+      expect(settings['trailLevel'], 4);
       expect(settings['oneDriveRefreshToken'], isNull,
           reason: 'fresh 设备无本地密钥可移植，scrub 后保持 null（正确）');
       // settings_updated_at 侧车恢复到 seed 的时间戳。

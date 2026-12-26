@@ -71,9 +71,9 @@ void main() {
     final storage = LocalFolderStorage(tempRoot.path);
     await cA.read(syncEngineProvider).syncUp(modules: modules, storage: storage);
 
-    // The engine's index + content shards are real files on disk now.
+    // The engine's index + content files are real files on disk now.
     expect(await File('${tempRoot.path}/.ej_index.json').exists(), isTrue);
-    expect(await File('${tempRoot.path}/meta.zip').exists(), isTrue);
+    expect(await File('${tempRoot.path}/layers.zip').exists(), isTrue);
     expect(await File('${tempRoot.path}/journal.zip').exists(), isTrue);
     // Native FoW tiles live under fow/<layer>/… just like the cloud folder.
     final fowDir = Directory('${tempRoot.path}/fow');

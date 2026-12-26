@@ -64,7 +64,6 @@ class AppSettings {
   final String? webdavUrl;
   final String? webdavUser;
   final String? webdavPass;
-  final bool autoBackup;
   /// OneDrive (Microsoft Graph) OAuth. [oneDriveClientId] is your Azure app
   /// registration's Application (client) ID. [oneDriveRefreshToken] is the
   /// long-lived credential obtained after login (scrubbed from backups);
@@ -72,10 +71,7 @@ class AppSettings {
   final String? oneDriveClientId;
   final String? oneDriveRefreshToken;
   final String? oneDriveAccount;
-  /// Which sync transport the incremental [SyncEngine] uses. One of
-  /// [SyncBackend.all] ('onedrive' | 'github' | 'webdav'). Defaults to
-  /// 'onedrive' so existing installs and mobile behave exactly as before. An
-  /// unrecognized persisted value falls back to 'onedrive' at the provider.
+  /// 云同步传到哪儿，取值见 `SyncBackend`。
   final String syncBackend;
   /// Where the web-display console lives, e.g. `http://192.168.1.9:48080`.
   /// Non-secret, and only the phone needs it (the browser reaches the console
@@ -217,10 +213,6 @@ class AppSettings {
   /// background for the screen center as the user pans, so the local cache
   /// gradually fills in without waiting for a journal save to trigger it.
   final bool geocodingPrewarm;
-  /// Backup import: when on, each imported module clears the local table
-  /// first; when off (default), imports merge by UUID. Persisted so users
-  /// don't have to re-tick it every session.
-  final bool importClearBeforeImport;
   /// Which backup modules were last selected. Persisted so the user
   /// doesn't have to re-tick every time. Empty = "all".
   final List<String> backupSelectedModules;
@@ -322,7 +314,6 @@ class AppSettings {
     this.webdavUrl,
     this.webdavUser,
     this.webdavPass,
-    this.autoBackup = false,
     this.oneDriveClientId,
     this.oneDriveRefreshToken,
     this.oneDriveAccount,
@@ -374,7 +365,6 @@ class AppSettings {
     this.githubPrivateBranch = 'main',
     this.githubPrivatePathPrefix = 'media',
     this.geocodingPrewarm = false,
-    this.importClearBeforeImport = false,
     this.backupSelectedModules = const [],
     this.debugMode = false,
     this.themePref = 'light',
@@ -436,7 +426,6 @@ class AppSettings {
     String? webdavUrl,
     String? webdavUser,
     String? webdavPass,
-    bool? autoBackup,
     String? oneDriveClientId,
     String? oneDriveRefreshToken,
     String? oneDriveAccount,
@@ -487,7 +476,6 @@ class AppSettings {
     String? githubPrivateBranch,
     String? githubPrivatePathPrefix,
     bool? geocodingPrewarm,
-    bool? importClearBeforeImport,
     List<String>? backupSelectedModules,
     bool? debugMode,
     String? themePref,
@@ -548,7 +536,6 @@ class AppSettings {
         webdavUrl: webdavUrl ?? this.webdavUrl,
         webdavUser: webdavUser ?? this.webdavUser,
         webdavPass: webdavPass ?? this.webdavPass,
-        autoBackup: autoBackup ?? this.autoBackup,
         oneDriveClientId: oneDriveClientId ?? this.oneDriveClientId,
         oneDriveRefreshToken: oneDriveRefreshToken ?? this.oneDriveRefreshToken,
         oneDriveAccount: oneDriveAccount ?? this.oneDriveAccount,
@@ -606,8 +593,6 @@ class AppSettings {
         githubPrivatePathPrefix:
             githubPrivatePathPrefix ?? this.githubPrivatePathPrefix,
         geocodingPrewarm: geocodingPrewarm ?? this.geocodingPrewarm,
-        importClearBeforeImport:
-            importClearBeforeImport ?? this.importClearBeforeImport,
         backupSelectedModules:
             backupSelectedModules ?? this.backupSelectedModules,
         debugMode: debugMode ?? this.debugMode,
@@ -675,7 +660,6 @@ class AppSettings {
         'webdavUrl': webdavUrl,
         'webdavUser': webdavUser,
         'webdavPass': webdavPass,
-        'autoBackup': autoBackup,
         'oneDriveClientId': oneDriveClientId,
         'oneDriveRefreshToken': oneDriveRefreshToken,
         'oneDriveAccount': oneDriveAccount,
@@ -726,7 +710,6 @@ class AppSettings {
         'githubPrivateBranch': githubPrivateBranch,
         'githubPrivatePathPrefix': githubPrivatePathPrefix,
         'geocodingPrewarm': geocodingPrewarm,
-        'importClearBeforeImport': importClearBeforeImport,
         'backupSelectedModules': backupSelectedModules,
         'debugMode': debugMode,
         'themePref': themePref,
@@ -821,7 +804,6 @@ class AppSettings {
         heatRange: _intIn(j['heatRange'], 0, 3, 0),
         musicApiBase:
             _str(j['musicApiBase']) ?? 'https://music-api.gdstudio.xyz/api.php',
-        autoBackup: _flag(j['autoBackup'], false),
         groupTransport: _enumAt(
             GroupTransport.values, j['groupTransport'], GroupTransport.lan),
         lanScanIp: _str(j['lanScanIp']),
@@ -882,7 +864,6 @@ class AppSettings {
         githubCdnTemplate: _str(j['githubCdnTemplate']) ??
             'https://cdn.jsdelivr.net/gh/{user}/{repo}@{branch}/{path}',
         geocodingPrewarm: _flag(j['geocodingPrewarm'], false),
-        importClearBeforeImport: _flag(j['importClearBeforeImport'], false),
         customUploadUrl: _str(j['customUploadUrl']),
         customFileField: _str(j['customFileField']) ?? 'file',
         customResponseUrlPath: _str(j['customResponseUrlPath']) ?? 'data.url',

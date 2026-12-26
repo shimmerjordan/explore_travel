@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart' show md5;
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:drift/drift.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -7,6 +8,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/services/fog/fog_engine.dart';
 import 'package:explore_journal/services/sync/sync_storage.dart';
+
+import 'fog_blocks.dart';
 
 /// Shared local-only test harness for the backup / sync pipeline.
 ///
@@ -20,32 +23,74 @@ import 'package:explore_journal/services/sync/sync_storage.dart';
 /// regression is the cautionary tale).
 
 /// In-memory [SyncStorage] — a Map plus call counters, standing in for any real
-/// transport (OneDrive / WebDAV / GitHub / NAS). Honours the contract: a
-/// missing read returns null, delete is idempotent. [getLog] records every rel
-/// fetched in order so tests can assert WHICH shards a syncDown pulled.
+/// transport (OneDrive / WebDAV / a local folder). Honours the contract: a
+/// missing read returns null, delete is idempotent, conditional writes are
+/// checked. [getLog] / [putLog] record every rel in order so tests can assert
+/// WHICH files a sync touched.
 class FakeSyncStorage implements SyncStorage {
   final Map<String, Uint8List> store = {};
   int puts = 0, gets = 0, deletes = 0;
   final List<String> getLog = [];
+  final List<String> putLog = [];
+
+  /// 每次动手前调用；抛异常就等于这次请求失败。
+  void Function(String op, String rel)? onRequest;
 
   @override
-  Future<void> putSyncFile(String rel, List<int> bytes,
-      {CancelToken? cancelToken}) async {
+  String get id => 'fake';
+
+  // 标签由内容算出来，测试直接改 [store]（模拟别的程序写入）也会跟着变。
+  String? _tag(String rel) =>
+      store.containsKey(rel) ? '${md5.convert(store[rel]!)}' : null;
+
+  @override
+  Future<String> putSyncFile(String rel, List<int> bytes,
+      {String? ifMatch, bool ifAbsent = false, CancelToken? cancelToken}) async {
+    onRequest?.call('put', rel);
     puts++;
+    putLog.add(rel);
+    final now = _tag(rel);
+    if (ifAbsent && now != null) throw SyncConflict(rel);
+    if (ifMatch != null && ifMatch.isNotEmpty && ifMatch != now) {
+      throw SyncConflict(rel);
+    }
     store[rel] = Uint8List.fromList(bytes);
+    return _tag(rel)!;
   }
 
   @override
-  Future<Uint8List?> getSyncFile(String rel, {CancelToken? cancelToken}) async {
+  Future<SyncFile?> getSyncFile(String rel,
+      {String? knownTag, CancelToken? cancelToken}) async {
+    onRequest?.call('get', rel);
     gets++;
     getLog.add(rel);
-    return store[rel];
+    final bytes = store[rel];
+    if (bytes == null) return null;
+    final tag = _tag(rel)!;
+    return SyncFile(tag == knownTag ? null : bytes, tag);
   }
 
   @override
   Future<void> deleteSyncFile(String rel, {CancelToken? cancelToken}) async {
+    onRequest?.call('delete', rel);
     deletes++;
-    store.remove(rel);
+    store.removeWhere((k, _) => k == rel || k.startsWith('$rel/'));
+  }
+
+  @override
+  Future<SyncListing?> listSyncDir(String dir,
+      {String? cursor, CancelToken? cancelToken}) async {
+    onRequest?.call('list', dir);
+    final prefix = dir.isEmpty ? '' : '$dir/';
+    final entries = <String, SyncEntry>{};
+    for (final MapEntry(key: path, value: bytes) in store.entries) {
+      if (!path.startsWith(prefix)) continue;
+      final rest = path.substring(prefix.length).split('/');
+      entries[rest.first] = rest.length > 1
+          ? SyncEntry(rest.first, isDir: true)
+          : SyncEntry(rest.first, size: bytes.length, tag: _tag(path)!);
+    }
+    return entries.isEmpty ? null : SyncListing(entries.values.toList());
   }
 }
 
@@ -209,7 +254,7 @@ Future<SeededLayers> seedRealisticData(AppDb db) async {
   await prefs.setString(kSettingsKey,
       jsonEncode({
         'mapStyle': 'dark',
-        'trailWidth': 8.0,
+        'trailLevel': 4,
         // A real vault-secret key so the export scrub is actually exercised.
         'oneDriveRefreshToken': 'SECRET-TOKEN',
       }));

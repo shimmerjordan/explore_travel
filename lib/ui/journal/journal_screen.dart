@@ -946,10 +946,10 @@ class JournalMediaThumb extends ConsumerWidget {
       // Local file path. NativeFileImage is conditionally compiled: real
       // Image.file on native, a broken-image placeholder on web (no dart:io at
       // runtime) — so a view-only web build doesn't throw on local-only photos.
-      // resolve(): legacy entries stored image_picker CACHE paths; if the
+      // find(): legacy entries stored image_picker CACHE paths; if the
       // cache was purged, fall back to the same basename in journal_media/.
-      child = FutureBuilder<String>(
-        future: JournalMediaStore.resolve(path),
+      child = FutureBuilder<String?>(
+        future: JournalMediaStore.find(path),
         initialData: path,
         builder: (_, snap) => NativeFileImage(path: snap.data ?? path),
       );

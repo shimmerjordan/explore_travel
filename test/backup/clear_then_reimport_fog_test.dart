@@ -9,6 +9,8 @@ import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/services/backup/backup_service.dart';
 import 'package:explore_journal/services/fog/fog_engine.dart';
 
+import '../support/fog_blocks.dart';
+
 /// The user's EXACT failing sequence: import FOW fog → 「清除本机迷雾」
 /// (clearModule('fog_tiles')) → import FOW again → "就没了". Reproduce it at the
 /// persistence layer to decide whether the DB drops it or it's a render issue.
@@ -46,10 +48,9 @@ void main() {
     expect(c1, greaterThan(0));
 
     // 2) clear the fog module (the trash icon the user tapped)
-    final msg = await svc.clearModule('fog_tiles');
+    await svc.clearModule('fog_tiles');
     final c2 = await fogCount(db);
     // ignore: avoid_print
-    print('after clearModule: "$msg" fog_tiles=$c2');
     expect(c2, 0);
 
     // 3) re-import the SAME fog into the SAME engine — must come back

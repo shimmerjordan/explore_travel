@@ -12,7 +12,7 @@ void main() {
   final creds = <String, dynamic>{
     'webdavPass': 'SECRET-webdav',
     'githubPat': 'ghp_SECRET',
-    'musicCredentials': {'netease': 'COOKIE-SECRET'},
+    'nested': {'netease': 'COOKIE-SECRET'},
   };
 
   // 600k PBKDF2 rounds is ~1s per derivation on the VM — the right cost for
@@ -29,7 +29,7 @@ void main() {
       expect(opened, isNotNull);
       expect(opened!['webdavPass'], 'SECRET-webdav');
       expect(opened['githubPat'], 'ghp_SECRET');
-      expect((opened['musicCredentials'] as Map)['netease'], 'COOKIE-SECRET');
+      expect((opened['nested'] as Map)['netease'], 'COOKIE-SECRET');
     });
 
     test('the sealed text contains no plaintext secret', () async {

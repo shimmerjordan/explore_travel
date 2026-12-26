@@ -7,6 +7,7 @@ import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/services/fog/fog_cells.dart';
 import 'package:explore_journal/services/fog/fog_engine.dart';
 
+import 'support/fog_blocks.dart';
 
 int _popcount(Uint8List b) {
   int n = 0;

@@ -97,10 +97,10 @@ void main() {
         deletedAt: DateTime(2026, 8, 21));
 
     final bytes = await svcA
-        .exportToArchive({'layers', 'visits', 'tombstones', 'leaderboard'});
+        .exportToFiles({'layers', 'visits', 'tombstones', 'leaderboard'});
     // B has its own layer ids: seed an unrelated layer first so ids shift.
     await layer(b, 'layer-other', '别的');
-    final summary = await svcB.importFromArchive(bytes,
+    final summary = await svcB.importFromFiles(bytes,
         modules: BackupService.allModules.toSet());
     expect(summary.errors, isEmpty);
 
@@ -121,7 +121,7 @@ void main() {
         reason: 'a soft-deleted visit travels as a tombstone row');
 
     // Idempotent: importing the same archive again changes nothing.
-    await svcB.importFromArchive(bytes,
+    await svcB.importFromFiles(bytes,
         modules: BackupService.allModules.toSet());
     expect((await b.select(b.visits).get()).length, 2);
     expect((await b.allPlaces()).length, 1);
@@ -132,13 +132,13 @@ void main() {
     final placeA = await place(a, 'place-a', name: '公司', lat: 30.0001);
     await visit(a, uuid: 'v-1', layerId: layerA, placeId: placeA);
     final bytes = await svcA
-        .exportToArchive({'layers', 'visits', 'tombstones', 'leaderboard'});
+        .exportToFiles({'layers', 'visits', 'tombstones', 'leaderboard'});
 
     // B auto-minted its own place ~11 m away for the same spot.
     await layer(b, 'layer-1', '旅行');
     final localPlace = await place(b, 'place-b-auto',
         name: '未命名地点', lat: 30.0002, source: 0, updatedAt: DateTime(2026, 1, 1));
-    await svcB.importFromArchive(bytes,
+    await svcB.importFromFiles(bytes,
         modules: BackupService.allModules.toSet());
 
     final placesB = await b.allPlaces();
@@ -162,8 +162,8 @@ void main() {
       updatedAt: Value(t0),
     ));
     final bytes = await svcA
-        .exportToArchive({'layers', 'trips', 'tombstones', 'leaderboard'});
-    await svcB.importFromArchive(bytes,
+        .exportToFiles({'layers', 'trips', 'tombstones', 'leaderboard'});
+    await svcB.importFromFiles(bytes,
         modules: BackupService.allModules.toSet());
     final tripB = (await b.allMergedTrips()).single;
     expect(tripB.name, '川西环线');
@@ -171,7 +171,7 @@ void main() {
 
     // B renames later → re-importing the OLDER archive must not undo it.
     await b.renameMergedTrip(tripB.id, '川西 2026');
-    await svcB.importFromArchive(bytes,
+    await svcB.importFromFiles(bytes,
         modules: BackupService.allModules.toSet());
     expect((await b.allMergedTrips()).single.name, '川西 2026');
 
@@ -180,22 +180,22 @@ void main() {
     final tripA = (await a.allMergedTrips()).single;
     await a.deleteMergedTrip(tripA.id);
     final bytes2 = await svcA
-        .exportToArchive({'layers', 'trips', 'tombstones', 'leaderboard'});
-    await svcB.importFromArchive(bytes2,
+        .exportToFiles({'layers', 'trips', 'tombstones', 'leaderboard'});
+    await svcB.importFromFiles(bytes2,
         modules: BackupService.allModules.toSet());
     expect(await b.allMergedTrips(), isEmpty);
   });
 
-  test('a visit whose layer is absent locally is skipped, not misfiled',
-      () async {
+  // 跳过它的话，云同步接着就会把没有它的一份传上去，云端那份也没了。
+  test('到访所在的图层这边没有：和轨迹一样放进默认图层', () async {
     final layerA = await layer(a, 'layer-x', 'X');
     await visit(a, uuid: 'v-x', layerId: layerA);
     // Export WITHOUT the layers module: B never learns layer-x.
     final bytes =
-        await svcA.exportToArchive({'visits', 'tombstones', 'leaderboard'});
-    final summary = await svcB.importFromArchive(bytes,
+        await svcA.exportToFiles({'visits', 'tombstones', 'leaderboard'});
+    final summary = await svcB.importFromFiles(bytes,
         modules: BackupService.allModules.toSet());
     expect(summary.errors, isEmpty);
-    expect(await b.select(b.visits).get(), isEmpty);
+    expect((await b.select(b.visits).getSingle()).layerId, 1);
   });
 }

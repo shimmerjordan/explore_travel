@@ -7,10 +7,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/services/backup/backup_service.dart';
+import 'package:explore_journal/services/fog/fog_cells.dart';
 import 'package:explore_journal/services/fog/fog_engine.dart';
 import 'package:explore_journal/services/fog/fow_compat.dart'
-    show tileIdToFilename, looksLikeFowTileName, parseFowTile;
+    show tileIdToFilename, fowTileNameOf, parseFowTile;
 
+import '../support/fog_blocks.dart';
 import '../support/roundtrip_harness.dart';
 
 /// 迷雾（fog）模块 备份/同步 合并语义的深度往返单元测试。
@@ -237,7 +239,7 @@ void main() {
       expect(fowKeys.every((k) => k.split('/').length == 3), isTrue);
       final hikeKey = fowKeys.firstWhere((k) => k.split('/')[1] == 'layer-hike');
       final name = hikeKey.split('/').last;
-      expect(looksLikeFowTileName(name), isTrue,
+      expect(fowTileNameOf(name), name,
           reason: '文件名必须是 FoW 混淆瓦片名');
       // 名字 1:1 解码回 (tileX=100, tileY=200)。
       expect(name, tileIdToFilename(200 * 512 + 100));
@@ -248,8 +250,8 @@ void main() {
       expect((tile.tileX, tile.tileY), (100, 200));
       expect(tile.blocks.map((b) => (b.bx, b.by)), contains((3, 4)));
 
-      // 同时带 fog/index.json 侧车（block 粒度、zoom=100、按 uuid 归属）。
-      expect(files.containsKey('fog/index.json'), isTrue);
+      // 每块的时间不再随身带：它一变，几兆的清单就要整个重传。
+      expect(files.containsKey('fog/index.json'), isFalse);
     });
   });
 
@@ -311,6 +313,26 @@ void main() {
       await seedRealisticData(src);
     });
     tearDown(() async => src.close());
+
+    test('备份里有坏的迷雾文件：「导入前清空」也不清本机的', () async {
+      final files = await BackupService(src).exportToFiles(fogModules);
+      final broken = files.keys.firstWhere((k) => k.startsWith('fow/'));
+      files[broken] = files[broken]!.sublist(0, 20);
+
+      SharedPreferences.setMockInitialValues({});
+      final dst = AppDb.forTesting(NativeDatabase.memory());
+      addTearDown(() async => dst.close());
+      await FogEngine(dst).mergeCells(FogCells()..add(5, 5), 1);
+      final s = await BackupService(dst).importFromFiles(files,
+          modules: fogModules, clearBeforeImport: true);
+
+      // 默认图层换了个编号回来，迷雾要跟着它走。
+      final home = (await dst.allLayers())
+          .singleWhere((l) => l.uuid == kDefaultLayerUuid)
+          .id;
+      expect(await dst.getFogTile(0, 0, FogEngine.tileZoom, home), isNotNull);
+      expect(s.describe(), contains('本机原有的迷雾没有清掉'));
+    });
 
     test('第二次相同导入是 no-op（fog 行数与每行 bitmap 完全不变）', () async {
       final files = await BackupService(src).exportToFiles(fogModules);

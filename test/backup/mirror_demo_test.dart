@@ -13,6 +13,8 @@ import 'package:explore_journal/services/fog/fog_engine.dart';
 import 'package:explore_journal/services/sync/local_folder_storage.dart';
 import 'package:explore_journal/services/sync/onedrive_sync_engine.dart';
 
+import '../support/fog_blocks.dart';
+
 /// Human-readable end-to-end DEMO (item 5 — real verification, not assumptions).
 ///
 /// Reproduces the user's exact scenario THROUGH the real "导出到本地文件夹 /

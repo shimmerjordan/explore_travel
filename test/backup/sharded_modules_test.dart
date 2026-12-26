@@ -11,7 +11,7 @@ import 'package:explore_journal/services/sync/onedrive_sync_engine.dart';
 
 import '../support/roundtrip_harness.dart';
 
-/// 会分片的 DB 模块（track_points 按年、chat 按 peer、song_favorites）深度往返 +
+/// 会分片的 DB 模块（track_points 按周、chat 按 peer、song_favorites）深度往返 +
 /// 分片路由 + 合并/去重/删除传播测试。
 ///
 /// 分片 / diff 语义走双设备 [SyncEngine]（真实上传/下载的碎片就是断言对象）；
@@ -50,7 +50,7 @@ void main() {
     return uuid;
   }
 
-  group('track_points 按年分片 + 只回传变化年份（双设备 SyncEngine）', () {
+  group('track_points 按周分片 + 只回传变化的那一周（双设备 SyncEngine）', () {
     late AppDb dbA;
     late AppDb dbB;
     late FakeSyncStorage storage;
@@ -79,7 +79,7 @@ void main() {
       await dbB.close();
     });
 
-    test('三个年份的点分别落到独立 tracks/<year>.zip；跨年往返全部保真且 layerId 正确重映射',
+    test('不同周的点分别落到独立 tracks/<年-月-第几周>.zip；往返全部保真且 layerId 正确重映射',
         () async {
       final layers = await seedRealisticData(dbA); // 5 个点均在 2026-06
       // 补种 2024（徒步图层）与 2025（通勤图层）各一个点。
@@ -90,10 +90,11 @@ void main() {
 
       await cA.read(syncEngineProvider).syncUp(modules: trackModules);
 
-      // 每年一个 zip 分片（源码 _shardFor：track_points/<yyyy-mm> → tracks/<yyyy>.zip）。
-      expect(storage.store.containsKey('tracks/2024.zip'), isTrue);
-      expect(storage.store.containsKey('tracks/2025.zip'), isTrue);
-      expect(storage.store.containsKey('tracks/2026.zip'), isTrue);
+      expect(storage.store.keys.where((k) => k.startsWith('tracks/')).toSet(), {
+        'tracks/2024-06-3.zip',
+        'tracks/2025-06-3.zip',
+        'tracks/2026-06-1.zip',
+      });
 
       await cB
           .read(syncEngineProvider)
@@ -115,8 +116,7 @@ void main() {
       expect(pointsB.firstWhere((p) => p.uuid == 'tp-h0').layerId, hikeB.id);
     });
 
-    test('增量：只改动当年（2026）的点，syncDown 只拉变化年份的 tracks/2026.zip，'
-        '往年分片不再下载', () async {
+    test('增量：只加了一周的点，syncDown 只拉那一周，其余不再下载', () async {
       final layers = await seedRealisticData(dbA);
       await seedYearPoint(dbA, year: 2024, layerId: layers.hikeId, width: 8);
       await seedYearPoint(dbA, year: 2025, layerId: layers.workId);
@@ -128,7 +128,7 @@ void main() {
       final before = (await dbB.select(dbB.trackPoints).get()).length;
       expect(before, 7);
 
-      // A 只在 2026 追加一个新点 → 只有 tracks/2026.zip 的 md5 变化。
+      // A 只在 2026 年 8 月第一周追加一个新点。
       await dbA.insertPoints([
         TrackPointsCompanion.insert(
           uuid: const Value('tp-new-2026'),
@@ -140,7 +140,7 @@ void main() {
       ]);
       await cA.read(syncEngineProvider).syncUp(modules: trackModules);
 
-      // B 第二次拉取：只应请求变化的年份分片。
+      // B 第二次拉取：只应请求那一周。
       storage.getLog.clear();
       await cB
           .read(syncEngineProvider)
@@ -148,10 +148,7 @@ void main() {
 
       final fetchedTracks =
           storage.getLog.where((k) => k.startsWith('tracks/')).toList();
-      expect(fetchedTracks, ['tracks/2026.zip'],
-          reason: '未变化的 2024/2025 分片本地基线哈希与云端一致，必须被 diff 跳过');
-      expect(storage.getLog, isNot(contains('tracks/2024.zip')));
-      expect(storage.getLog, isNot(contains('tracks/2025.zip')));
+      expect(fetchedTracks, ['tracks/2026-08-1.zip']);
 
       // 新点确实到达 B，且总数 +1。
       final after = await dbB.select(dbB.trackPoints).get();

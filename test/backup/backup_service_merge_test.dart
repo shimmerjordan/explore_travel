@@ -1,13 +1,33 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:drift/drift.dart' show Value, driftRuntimeOptions;
+import 'package:drift/drift.dart'
+    show
+        ApplyInterceptor,
+        QueryExecutor,
+        QueryInterceptor,
+        Value,
+        driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/services/backup/backup_service.dart';
+
+/// 读编号时出错的数据库。
+class _Unreadable extends QueryInterceptor {
+  bool broken = false;
+
+  @override
+  Future<List<Map<String, Object?>>> runSelect(
+      QueryExecutor executor, String statement, List<Object?> args) {
+    if (broken && statement.startsWith('SELECT uuid FROM')) {
+      throw SqliteException(10, 'disk I/O error');
+    }
+    return super.runSelect(executor, statement, args);
+  }
+}
 
 /// Merge-semantics tests that hit [BackupService.importFromFiles] directly —
 /// no sync engine, no transport — so every module's row-level behaviour
@@ -383,7 +403,8 @@ void main() {
       expect(files, contains('settings/app_settings.json'));
       final meta = jsonDecode(utf8.decode(files['settings/meta.json']!))
           as Map<String, dynamic>;
-      expect(meta['updatedAt'], '2026-06-03T00:00:00');
+      expect(DateTime.parse(meta['updatedAt'] as String).toLocal(),
+          DateTime(2026, 6, 3));
     });
   });
 
@@ -449,7 +470,7 @@ void main() {
         }, modules: {
           'journal'
         }),
-        throwsFormatException,
+        throwsStateError,
       );
     });
   });
@@ -511,6 +532,86 @@ void main() {
           reason: 'the row after the dup must not be lost');
       expect(s.errors['journal'], anyOf(isNull, contains('行损坏')));
     });
+  });
+
+  group('轨迹点只认编号，时间对不上也不会变成双份', () {
+    Map<String, Object?> point(String uuid, String? time) =>
+        {'uuid': uuid, 'time': time, 'lat': 30.0, 'lng': 104.0, 'layerId': 1};
+    Future<ImportSummary> import(List<Map<String, Object?>> rows) =>
+        svc.importFromFiles({
+          'manifest.json': manifest(),
+          'track_points/2026-06-1.jsonl': jsonl(rows),
+        }, modules: {'track_points'});
+    Future<int> count() async =>
+        (await db.select(db.trackPoints).get()).length;
+
+    test('旧版写的时间没带时区，换了时区导过：同一段路再导一次', () async {
+      final right = DateTime.utc(2026, 6, 3, 8);
+      // 两地最多差 26 小时。
+      for (final (i, hours) in [-26, -8, 8, 26].indexed) {
+        await db.insertPoints([
+          TrackPointsCompanion.insert(
+              uuid: Value('p$i'),
+              time: right.add(Duration(hours: hours)),
+              lat: 30,
+              lng: 104,
+              layerId: 1),
+        ]);
+      }
+      final s = await import([
+        for (var i = 0; i < 4; i++) point('p$i', right.toIso8601String()),
+      ]);
+      expect(s.skipped['track_points'], 4);
+      expect(await count(), 4);
+    });
+
+    test('时间坏了的点，过几天再导一次', () async {
+      await db.insertPoints([
+        TrackPointsCompanion.insert(
+            uuid: const Value('p'),
+            time: DateTime.now().subtract(const Duration(days: 30)),
+            lat: 30,
+            lng: 104,
+            layerId: 1),
+      ]);
+      expect((await import([point('p', null)])).skipped['track_points'], 1);
+      expect(await count(), 1);
+    });
+
+    test('同一份里写了两遍的、没有编号的', () async {
+      const time = '2026-06-03T08:00:00.000Z';
+      final s =
+          await import([point('p', time), point('p', time), point('', time)]);
+      expect(s.imported['track_points'], 2);
+      expect(s.skipped['track_points'], 1);
+      expect(await count(), 2);
+    });
+  });
+
+  test('查不出哪些已经有了：这一类不导，不会把聊天和收藏变成双份', () async {
+    final disk = _Unreadable();
+    final db = AppDb.forTesting(NativeDatabase.memory().interceptWith(disk));
+    addTearDown(db.close);
+    final svc = BackupService(db);
+    final files = {
+      'manifest.json': manifest(),
+      'chat_messages/2026-06.jsonl': jsonl([
+        {'uuid': 'c1', 'peerId': 'p', 'time': '2026-06-01T08:00:00', 'text': '到了'},
+      ]),
+      'song_favorites/favorites.jsonl': jsonl([
+        {'uuid': 's1', 'title': '歌', 'artist': '人', 'createdAt': '2026-06-01T08:00:00'},
+      ]),
+    };
+    const modules = {'chat_messages', 'song_favorites'};
+    final first = await svc.importFromFiles(files, modules: modules);
+    expect(first.imported, {'chat_messages': 1, 'song_favorites': 1},
+        reason: '${first.errors}');
+    disk.broken = true;
+    final again = await svc.importFromFiles(files, modules: modules);
+    disk.broken = false;
+    expect(await db.select(db.chatMessages).get(), hasLength(1));
+    expect(await db.select(db.songFavorites).get(), hasLength(1));
+    expect(again.failed, modules);
   });
 
   group('clearBeforeImport replaces local content', () {
@@ -599,6 +700,42 @@ void main() {
       final after = await db.allLayers();
       expect(after.where((l) => l.name == '默认图层'), hasLength(1),
           reason: 'five cloud copies fold onto the single local default');
+    });
+
+    test('备份里有两个同名的图层，其中一个本机也有：还是两个，各认各的', () async {
+      final own = await db.insertLayer(TrackLayersCompanion.insert(
+          uuid: const Value('own'),
+          name: '晨跑',
+          colorValue: 0,
+          createdAt: DateTime(2026, 7)));
+      await svc.importFromFiles({
+        'manifest.json': manifest(),
+        'layers/layers.json':
+            jsonBytes([layerRow('other', '晨跑'), layerRow('own', '晨跑')]),
+      }, modules: {'layers'});
+      final after = {
+        for (final l in await db.allLayers())
+          if (l.name == '晨跑') l.uuid: l.id,
+      };
+      expect(after.keys, unorderedEquals(['own', 'other']));
+      expect(after['own'], own);
+    });
+
+    test('别的设备只收到图层的编号、先占了个位：不能盖掉这边真的名字', () async {
+      // 导入轨迹时建的图层没有记修改时间。
+      await db.into(db.trackLayers).insert(TrackLayersCompanion.insert(
+          uuid: const Value('own'),
+          name: '晨跑',
+          colorValue: 0,
+          createdAt: DateTime(2026, 7)));
+      await svc.importFromFiles({
+        'manifest.json': manifest(),
+        'layers/layers.json': jsonBytes([
+          layerRow('own', '还没同步完的图层',
+              updatedAt: AppDb.notSynced.toUtc().toIso8601String()),
+        ]),
+      }, modules: {'layers'});
+      expect((await db.allLayers()).map((l) => l.name), contains('晨跑'));
     });
 
     test('a genuinely new-named layer is still inserted', () async {

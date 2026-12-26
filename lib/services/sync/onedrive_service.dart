@@ -1,59 +1,48 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
-import 'package:dio/dio.dart';
+import 'package:dio/dio.dart' show CancelToken, Headers;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 
 import '../../app/providers.dart';
 import '../../core/prefs.dart';
 import 'onedrive_config.dart';
-import 'sync_storage.dart';
-import '../security/http_guard.dart';
+import 'onedrive_storage.dart';
+import 'sync_net.dart';
 
-/// OneDrive sync via Microsoft Graph + OAuth2 (authorization-code + PKCE).
+/// OneDrive 账号：Microsoft 登录（授权码 + PKCE）与带令牌的 Graph 请求。
+/// 文件读写在 [OneDriveStorage]。
 ///
-/// This is the "redirect to the Microsoft login page" flow the user wanted —
 /// [connect] opens the Microsoft sign-in page in an in-app browser tab
 /// (Android Custom Tab / iOS ASWebAuthenticationSession), gets an auth code
 /// back through a custom-scheme redirect, then we exchange it for tokens and
-/// store the long-lived refresh token. All file I/O targets the app folder
-/// (`special/approot` → "Apps/Explore Journal/" in the user's OneDrive), so we
-/// only ever need the least-privilege `Files.ReadWrite.AppFolder` scope.
+/// store the long-lived refresh token.
 ///
 /// PREREQUISITE: the user registers an Azure app (any personal MS account
 /// works) and pastes its Application (client) ID into settings, and adds the
 /// redirect URI [redirectUri] under "Mobile and desktop applications".
-///
-/// Implements [SyncStorage] via its `putSyncFile` / `getSyncFile` /
-/// `deleteSyncFile` methods (defined below) so [SyncEngine] can drive it
-/// through the transport-agnostic interface.
-class OneDriveService implements SyncStorage {
+class OneDriveService {
   final Ref ref;
-  OneDriveService(this.ref) {
-    // ERRORS ONLY. Logging every request/response floods the console during a
-    // sync (thousands of per-tile calls) — the user explicitly asked for that
-    // to stop. Failures are rare and worth surfacing, so keep just those; the
-    // SyncEngine already prints the key-node summary (what changed / fetched).
-    _dio.interceptors.add(LogInterceptor(
-      request: false,
-      requestHeader: false,
-      requestBody: false,
-      responseHeader: false,
-      responseBody: false,
-      error: true,
-      logPrint: (o) => debugPrint('[OneDrive] $o'),
-    ));
-  }
 
-  // OAuth endpoints — `common` authority accepts personal + work accounts.
+  /// Graph 与令牌接口的地址；测试里指向本机的假服务。
+  final String graph;
+  final String tokenUrl;
+
+  OneDriveService(
+    this.ref, {
+    this.graph = 'https://graph.microsoft.com/v1.0',
+    this.tokenUrl =
+        'https://login.microsoftonline.com/common/oauth2/v2.0/token',
+  });
+
+  // `common` authority accepts personal + work accounts.
   static const _authorize =
       'https://login.microsoftonline.com/common/oauth2/v2.0/authorize';
-  static const _token =
-      'https://login.microsoftonline.com/common/oauth2/v2.0/token';
-  static const _graph = 'https://graph.microsoft.com/v1.0';
 
   /// Custom-scheme redirect. NOTE: the scheme must satisfy flutter_web_auth_2's
   /// `^[a-z][a-z\d+.-]*$` (no underscores!) — hence `...explorejournal.oauth`,
@@ -79,7 +68,14 @@ class OneDriveService implements SyncStorage {
 
   // App-folder gives a sandboxed folder + least privilege. User.Read is only
   // for showing which account is connected.
-  static const _scopes = 'Files.ReadWrite.AppFolder offline_access User.Read';
+  static const _appScopes = 'Files.ReadWrite.AppFolder offline_access User.Read';
+
+  /// 与世界迷雾互通要读写它自己的文件夹，应用专属权限够不着，只能要整个网盘的。
+  /// 所以只在用户启用那一项时才申请，平时的登录不提。
+  static const _driveScopes = 'Files.ReadWrite $_appScopes';
+
+  /// 记着手上这份登录有没有整个网盘的权限。
+  static const _scopeKey = 'onedrive_scope';
 
   /// Baked-in Azure app client ID so users just tap "连接 OneDrive" and get
   /// redirected to Microsoft login with NO manual entry. Source order:
@@ -92,15 +88,12 @@ class OneDriveService implements SyncStorage {
   static String get defaultClientId =>
       _envClientId.isNotEmpty ? _envClientId : OneDriveConfig.clientId;
 
-  final Dio _dio = guardedDio(BaseOptions(
-    connectTimeout: const Duration(seconds: 20),
-    receiveTimeout: const Duration(seconds: 60),
-    sendTimeout: const Duration(minutes: 2),
-  ));
+  final _net = SyncNet();
 
   // In-memory access-token cache (the provider is a singleton, so it persists).
   String? _accessToken;
   DateTime _accessExpiry = DateTime.fromMillisecondsSinceEpoch(0);
+  Future<String>? _refreshing;
 
   AppSettings get _s => ref.read(settingsProvider);
 
@@ -114,8 +107,14 @@ class OneDriveService implements SyncStorage {
     return (f != null && f.isNotEmpty) ? f : null;
   }
 
-  bool get hasClientId => effectiveClientId != null;
   String? get account => _s.oneDriveAccount;
+
+  /// 当前登录能不能读写整个网盘。
+  Future<bool> get hasWholeDrive async =>
+      connected && await ref.read(dbProvider).readMeta(_scopeKey) == 'drive';
+
+  Future<void> _rememberScope(bool wholeDrive) =>
+      ref.read(dbProvider).writeMeta(_scopeKey, wholeDrive ? 'drive' : null);
 
   // ── OAuth ────────────────────────────────────────────────────────────────
 
@@ -128,7 +127,7 @@ class OneDriveService implements SyncStorage {
 
   /// Opens the Microsoft login page and, on success, persists the refresh
   /// token + the connected account label. Returns the account label.
-  Future<String> connect() async {
+  Future<String> connect({bool wholeDrive = false}) async {
     final clientId = effectiveClientId;
     if (clientId == null) {
       throw StateError('未配置 OneDrive 客户端 ID（在 onedrive_service.dart 的 '
@@ -140,6 +139,7 @@ class OneDriveService implements SyncStorage {
         base64UrlEncode(sha256.convert(ascii.encode(verifier)).bytes)
             .replaceAll('=', '');
     final state = _randomString(24);
+    final scopes = wholeDrive ? _driveScopes : _appScopes;
 
     final redirect = effectiveRedirectUri;
     final authUrl = Uri.parse(_authorize).replace(queryParameters: {
@@ -147,17 +147,23 @@ class OneDriveService implements SyncStorage {
       'response_type': 'code',
       'redirect_uri': redirect,
       'response_mode': 'query',
-      'scope': _scopes,
+      'scope': scopes,
       'code_challenge': challenge,
       'code_challenge_method': 'S256',
       'state': state,
       'prompt': 'select_account',
     }).toString();
 
-    final result = await FlutterWebAuth2.authenticate(
-      url: authUrl,
-      callbackUrlScheme: callbackScheme,
-    );
+    final String result;
+    try {
+      result = await FlutterWebAuth2.authenticate(
+        url: authUrl,
+        callbackUrlScheme: callbackScheme,
+      );
+    } on PlatformException catch (e) {
+      if (e.code == 'CANCELED') throw StateError('没有登录');
+      rethrow;
+    }
     final cb = Uri.parse(result);
     if (cb.queryParameters['error'] != null) {
       throw StateError(
@@ -171,32 +177,32 @@ class OneDriveService implements SyncStorage {
       throw StateError('登录失败：未拿到授权码');
     }
 
-    final resp = await _dio.post(
-      _token,
-      data: {
-        'client_id': clientId,
-        'grant_type': 'authorization_code',
-        'code': code,
-        'redirect_uri': redirect,
-        'code_verifier': verifier,
-        'scope': _scopes,
-      },
-      options: Options(contentType: Headers.formUrlEncodedContentType),
-    );
-    final data = resp.data as Map<String, dynamic>;
+    final resp = await _token({
+      'client_id': clientId,
+      'grant_type': 'authorization_code',
+      'code': code,
+      'redirect_uri': redirect,
+      'code_verifier': verifier,
+      'scope': scopes,
+    });
+    final data = resp.map;
+    if (!resp.ok) {
+      throw StateError('登录失败：${data['error_description'] ?? resp.status}');
+    }
     final refresh = data['refresh_token'] as String?;
     if (refresh == null || refresh.isEmpty) {
       throw StateError('登录成功但未返回 refresh_token（确认勾选了 offline_access 权限）');
     }
     _cacheAccess(data);
+    await _rememberScope(wholeDrive);
 
     // Best-effort account label.
     var label = 'OneDrive';
     try {
-      final me = await _dio.get('$_graph/me',
-          options: Options(headers: {'Authorization': 'Bearer $_accessToken'}));
-      final m = me.data as Map<String, dynamic>;
-      label = (m['userPrincipalName'] ?? m['displayName'] ?? 'OneDrive')
+      final me = (await _net.send('GET', '$graph/me',
+              headers: {'Authorization': 'Bearer $_accessToken'}))
+          .map;
+      label = (me['userPrincipalName'] ?? me['displayName'] ?? 'OneDrive')
           .toString();
     } catch (_) {}
 
@@ -211,10 +217,14 @@ class OneDriveService implements SyncStorage {
   /// with `?? this.x` and can't write null.
   Future<void> disconnect() async {
     _accessToken = null;
-    _accessExpiry = DateTime.fromMillisecondsSinceEpoch(0);
+    await _rememberScope(false);
     await ref.read(settingsProvider.notifier).update((p) =>
         p.copyWith(oneDriveRefreshToken: '', oneDriveAccount: ''));
   }
+
+  Future<NetReply> _token(Map<String, String> form) => _net.send(
+      'POST', tokenUrl,
+      data: form, contentType: Headers.formUrlEncodedContentType);
 
   void _cacheAccess(Map<String, dynamic> tokenResponse) {
     _accessToken = tokenResponse['access_token'] as String?;
@@ -224,241 +234,87 @@ class OneDriveService implements SyncStorage {
   }
 
   /// Returns a valid access token, refreshing via the stored refresh token
-  /// when the cached one is missing/expired. Rotates the refresh token if the
-  /// server issues a new one.
-  Future<String> _validAccessToken([CancelToken? cancelToken]) async {
-    if (_accessToken != null && DateTime.now().isBefore(_accessExpiry)) {
-      return _accessToken!;
-    }
+  /// when the cached one is missing/expired. 几个请求同时发现过期时只刷新一次。
+  Future<String> _validAccessToken() async {
+    final cached = _accessToken;
+    if (cached != null && DateTime.now().isBefore(_accessExpiry)) return cached;
+    return _refreshing ??= _refresh().whenComplete(() => _refreshing = null);
+  }
+
+  Future<String> _refresh() async {
     final clientId = effectiveClientId;
     final refresh = _s.oneDriveRefreshToken;
-    if (clientId == null) {
-      throw StateError('缺少客户端 ID');
-    }
+    if (clientId == null) throw StateError('缺少客户端 ID');
     if (refresh == null || refresh.isEmpty) {
-      throw StateError('未连接 OneDrive');
+      throw StateError('还没有连接 OneDrive');
     }
-    debugPrint('[OneDrive] refreshing access token');
-    final resp = await _dio.post(
-      _token,
-      data: {
-        'client_id': clientId,
-        'grant_type': 'refresh_token',
-        'refresh_token': refresh,
-        'scope': _scopes,
-      },
-      options: Options(contentType: Headers.formUrlEncodedContentType),
-      cancelToken: cancelToken,
-    );
-    final data = resp.data as Map<String, dynamic>;
+    Future<NetReply> ask(String scopes) => _token({
+          'client_id': clientId,
+          'grant_type': 'refresh_token',
+          'refresh_token': refresh,
+          'scope': scopes,
+        });
+    final wholeDrive = await hasWholeDrive;
+    var resp = await ask(wholeDrive ? _driveScopes : _appScopes);
+    if (wholeDrive && resp.status == 400) {
+      // 用户在微软那边收回了授权，或这份登录是从别的设备同步过来的。自家云不需要
+      // 那么大的权限，退回去还能接着用；互通那边会提示重新授权。
+      await _rememberScope(false);
+      resp = await ask(_appScopes);
+    }
+    final data = resp.map;
+    if (resp.status == 400 || resp.status == 401) {
+      debugPrint('[OneDrive] token refresh rejected: ${data['error']}');
+      throw StateError('OneDrive 登录已过期，请重新连接');
+    }
+    final token = data['access_token'] as String?;
+    if (!resp.ok || token == null) throw resp.error;
     _cacheAccess(data);
+    // Rotates the refresh token if the server issues a new one.
     final rotated = data['refresh_token'] as String?;
     if (rotated != null && rotated.isNotEmpty && rotated != refresh) {
       await ref
           .read(settingsProvider.notifier)
-          .update((p) => p.copyWith(oneDriveRefreshToken: rotated));
+          .record((p) => p.copyWith(oneDriveRefreshToken: rotated));
     }
-    if (_accessToken == null) throw StateError('刷新令牌失败');
-    return _accessToken!;
+    return token;
   }
 
-  // ── Graph file ops (app folder) ────────────────────────────────────────────
+  // ── Graph 请求 ─────────────────────────────────────────────────────────────
 
-  Map<String, dynamic> _auth(String token) =>
-      {'Authorization': 'Bearer $token'};
-
-  /// Upload [bytes] to the app folder as [name] via a resumable upload
-  /// session (handles archives of any size; chunk = 5 MiB, a 320 KiB multiple
-  /// as Graph requires). Overwrites an existing file of the same name.
-  Future<void> uploadArchive(String name, Uint8List bytes) async {
-    final token = await _validAccessToken();
-    final create = await _dio.post(
-      '$_graph/me/drive/special/approot:/${Uri.encodeComponent(name)}:/createUploadSession',
-      data: {
-        'item': {'@microsoft.graph.conflictBehavior': 'replace'},
-      },
-      options: Options(headers: _auth(token)),
-    );
-    final uploadUrl = (create.data as Map<String, dynamic>)['uploadUrl'] as String;
-
-    const chunk = 5 * 327680 * 16; // 5 MiB, multiple of 320 KiB
-    final total = bytes.length;
-    for (var start = 0; start < total; start += chunk) {
-      final end = (start + chunk < total) ? start + chunk : total;
-      final slice = bytes.sublist(start, end);
-      await _dio.put(
-        uploadUrl,
-        data: Stream.fromIterable([slice]),
-        options: Options(
-          // No Authorization here — the uploadUrl is already pre-authorized.
-          headers: {
-            'Content-Length': slice.length,
-            'Content-Range': 'bytes $start-${end - 1}/$total',
-          },
-          contentType: 'application/octet-stream',
-          // 202 = more chunks expected; 200/201 = finished.
-          validateStatus: (s) => s != null && s >= 200 && s < 300,
-        ),
-      );
+  /// 带令牌的 Graph 请求。[path] 是相对地址，或服务器给的下一页 / 增量链接。
+  /// 令牌中途失效（401）会换新的再试一次。
+  Future<NetReply> send(
+    String method,
+    String path, {
+    Object? data,
+    int bytes = 0,
+    Map<String, Object?>? headers,
+    String? contentType,
+    CancelToken? cancelToken,
+  }) async {
+    final url = path.startsWith('http') ? path : '$graph/$path';
+    // 令牌只交给 Graph 自己；链接是服务器回的，也不例外。
+    if (!url.startsWith('$graph/')) {
+      throw ArgumentError.value(path, 'path', 'not a Graph url');
     }
-  }
-
-  /// Download [name] from the app folder, or null if it doesn't exist.
-  Future<Uint8List?> readArchive(String name) async {
-    final token = await _validAccessToken();
-    try {
-      final resp = await _dio.get<List<int>>(
-        '$_graph/me/drive/special/approot:/${Uri.encodeComponent(name)}:/content',
-        options: Options(
-          headers: _auth(token),
-          responseType: ResponseType.bytes,
-          validateStatus: (s) => s != null && (s == 200 || s == 404),
-        ),
-      );
-      if (resp.statusCode == 404 || resp.data == null) return null;
-      return Uint8List.fromList(resp.data!);
-    } on DioException catch (e) {
-      if (e.response?.statusCode == 404) return null;
-      rethrow;
-    }
-  }
-
-  static const latestName = 'explore_journal_latest.zip';
-
-  Future<Uint8List?> downloadLatest() => readArchive(latestName);
-
-  /// `.zip` archive names currently in the app folder.
-  Future<List<String>> listArchives() async {
-    final token = await _validAccessToken();
-    try {
-      final resp = await _dio.get(
-        '$_graph/me/drive/special/approot/children',
-        queryParameters: {r'$select': 'name', r'$top': 200},
-        options: Options(
-          headers: _auth(token),
-          validateStatus: (s) => s != null && (s == 200 || s == 404),
-        ),
-      );
-      if (resp.statusCode == 404) return const [];
-      final value = (resp.data as Map<String, dynamic>)['value'] as List? ?? [];
-      return value
-          .map((e) => (e as Map<String, dynamic>)['name']?.toString() ?? '')
-          .where((n) => n.toLowerCase().endsWith('.zip'))
-          .toList()
-        ..sort();
-    } on DioException catch (e) {
-      if (e.response?.statusCode == 404) return const [];
-      rethrow;
-    }
-  }
-
-  // ── Incremental Sync folder: Apps/Explore Journal/Sync/<relPath> ──────────
-  // Per-file ops used by the SyncEngine for FOW-style incremental sync.
-  // Shards are usually a few MB — simple PUT/GET; anything past the Graph
-  // simple-PUT limit falls back to a resumable upload session.
-
-  String _syncContentUrl(String rel) {
-    final enc = rel.split('/').map(Uri.encodeComponent).join('/');
-    return '$_graph/me/drive/special/approot:/Sync/$enc:/content';
-  }
-
-  /// Graph rejects simple PUTs above ~4 MB — larger shards go through a
-  /// resumable upload session instead (same mechanism as [uploadArchive]).
-  static const int _kSimplePutLimit = 3 * 1024 * 1024 + 512 * 1024; // 3.5 MiB
-
-  @override
-  Future<void> putSyncFile(String rel, List<int> bytes,
-      {CancelToken? cancelToken}) async {
-    final token = await _validAccessToken(cancelToken);
-    if (bytes.length > _kSimplePutLimit) {
-      final enc = rel.split('/').map(Uri.encodeComponent).join('/');
-      final create = await _dio.post(
-        '$_graph/me/drive/special/approot:/Sync/$enc:/createUploadSession',
-        data: {
-          'item': {'@microsoft.graph.conflictBehavior': 'replace'},
-        },
-        cancelToken: cancelToken,
-        options: Options(headers: _auth(token)),
-      );
-      final uploadUrl =
-          (create.data as Map<String, dynamic>)['uploadUrl'] as String;
-      const chunk = 5 * 327680 * 16; // 5 MiB, multiple of 320 KiB
-      final data = bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
-      final total = data.length;
-      for (var start = 0; start < total; start += chunk) {
-        final end = (start + chunk < total) ? start + chunk : total;
-        final slice = data.sublist(start, end);
-        await _dio.put(
-          uploadUrl,
-          data: Stream.fromIterable([slice]),
-          cancelToken: cancelToken,
-          options: Options(
-            // No Authorization here — the uploadUrl is pre-authorized.
-            headers: {
-              'Content-Length': slice.length,
-              'Content-Range': 'bytes $start-${end - 1}/$total',
-            },
-            contentType: 'application/octet-stream',
-            // 202 = more chunks expected; 200/201 = finished.
-            validateStatus: (s) => s != null && s >= 200 && s < 300,
-          ),
-        );
-      }
-      return;
-    }
-    await _dio.put(
-      _syncContentUrl(rel),
-      data: Stream.fromIterable([bytes]),
-      cancelToken: cancelToken,
-      options: Options(
-        headers: {..._auth(token), 'Content-Length': bytes.length},
-        contentType: 'application/octet-stream',
-        validateStatus: (s) => s != null && s >= 200 && s < 300,
-      ),
-    );
-  }
-
-  @override
-  Future<Uint8List?> getSyncFile(String rel, {CancelToken? cancelToken}) async {
-    final token = await _validAccessToken(cancelToken);
-    try {
-      final r = await _dio.get<List<int>>(
-        _syncContentUrl(rel),
-        cancelToken: cancelToken,
-        options: Options(
-          headers: _auth(token),
-          responseType: ResponseType.bytes,
-          validateStatus: (s) => s != null && (s == 200 || s == 404),
-        ),
-      );
-      if (r.statusCode == 404 || r.data == null) return null;
-      return Uint8List.fromList(r.data!);
-    } on DioException catch (e) {
-      if (e.response?.statusCode == 404) return null;
-      rethrow;
-    }
-  }
-
-  @override
-  Future<void> deleteSyncFile(String rel, {CancelToken? cancelToken}) async {
-    final token = await _validAccessToken(cancelToken);
-    final enc = rel.split('/').map(Uri.encodeComponent).join('/');
-    try {
-      await _dio.delete(
-        '$_graph/me/drive/special/approot:/Sync/$enc',
-        cancelToken: cancelToken,
-        options: Options(
-          headers: _auth(token),
-          validateStatus: (s) =>
-              s != null && (s == 204 || s == 200 || s == 404),
-        ),
-      );
-    } on DioException catch (e) {
-      if (e.response?.statusCode == 404) return;
-      rethrow;
+    for (var attempt = 1;; attempt++) {
+      final token = await _validAccessToken();
+      final r = await _net.send(method, url,
+          data: data,
+          bytes: bytes,
+          headers: {...?headers, 'Authorization': 'Bearer $token'},
+          contentType: contentType,
+          cancelToken: cancelToken);
+      if (r.status != 401 || attempt > 1) return r;
+      if (_accessToken == token) _accessToken = null;
     }
   }
 }
 
 final oneDriveServiceProvider =
     Provider<OneDriveService>((ref) => OneDriveService(ref));
+
+/// 自家云在 OneDrive 里的位置（应用专属文件夹下的 Sync）。
+final oneDriveStorageProvider = Provider<OneDriveStorage>(
+    (ref) => OneDriveStorage(ref.watch(oneDriveServiceProvider)));
