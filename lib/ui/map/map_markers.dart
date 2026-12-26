@@ -1,7 +1,5 @@
-// 从 map_screen.dart 拆出（纯搬迁，无行为改动）。
-// 地图上的自身位置标记：定位点、精度圈与朝向箭头。
+// 地图上自己的位置标记：定位点与朝向箭头。
 part of 'map_screen.dart';
-// ─── UI components ───
 
 class _LocationDot extends StatelessWidget {
   final bool simulated;

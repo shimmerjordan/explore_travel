@@ -14,12 +14,8 @@ class _JournalCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final paths =
-        entry.mediaPaths.split('\n').where((p) => p.isNotEmpty).toList();
-    final preview = _previewText(entry.richContent);
-    final distLabel = distanceMeters < 1000
-        ? '${distanceMeters.toStringAsFixed(0)} m'
-        : '${(distanceMeters / 1000).toStringAsFixed(1)} km';
+    final photo = photoStrip(entry.mediaPaths).firstOrNull;
+    final preview = previewUnder(entry.title, entry.richContent);
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
       color: Theme.of(context).colorScheme.surfaceContainerHigh,
@@ -31,14 +27,10 @@ class _JournalCard extends StatelessWidget {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (paths.isNotEmpty)
+              if (photo != null)
                 ClipRRect(
                   borderRadius: BorderRadius.circular(4),
-                  child: SizedBox(
-                    width: 72,
-                    height: 72,
-                    child: _Thumb(path: paths.first),
-                  ),
+                  child: JournalImage(photo, width: 72, height: 72),
                 )
               else
                 Container(
@@ -76,9 +68,9 @@ class _JournalCard extends StatelessWidget {
                           padding: const EdgeInsets.symmetric(
                               horizontal: 8, vertical: 2),
                           color: MapChrome.brand.withValues(alpha: 0.2),
-                          child: Text(distLabel,
+                          child: Text(fmtDistance(distanceMeters),
                               style: const TextStyle(
-                                  fontSize: 11,
+                                  fontSize: 12,
                                   color: MapChrome.brand,
                                   fontWeight: FontWeight.w600)),
                         ),
@@ -102,7 +94,7 @@ class _JournalCard extends StatelessWidget {
                     Text(
                       fmtRelativeTime(entry.time),
                       style: TextStyle(
-                          fontSize: 11,
+                          fontSize: 12,
                           color: Theme.of(context)
                               .colorScheme
                               .onSurface
@@ -117,43 +109,6 @@ class _JournalCard extends StatelessWidget {
       ),
     );
   }
-
-  /// 卡片里只有一两行位置，换行压成空格。
-  static String _previewText(String richContent) =>
-      quillToPreview(richContent).replaceAll('\n', ' ').trim();
-}
-
-class _Thumb extends StatelessWidget {
-  final String path;
-  const _Thumb({required this.path});
-  @override
-  Widget build(BuildContext context) {
-    final lower = path.toLowerCase();
-    final isVideo = lower.endsWith('.mp4') ||
-        lower.endsWith('.mov') ||
-        lower.endsWith('.mkv');
-    if (isVideo) {
-      return Container(
-        color: Colors.black26,
-        alignment: Alignment.center,
-        child: const Icon(Icons.play_circle, size: 28),
-      );
-    }
-    if (path.startsWith('http')) {
-      return Image.network(path,
-          fit: BoxFit.cover,
-          errorBuilder: (_, __, ___) => const Icon(Icons.broken_image));
-    }
-    if (kIsWeb) {
-      // No filesystem access on web — show generic icon.
-      return Container(
-        color: Colors.black12,
-        alignment: Alignment.center,
-        child: const Icon(Icons.image_outlined, size: 28),
-      );
-    }
-    return JournalImage(path, width: 72, height: 72);
-  }
 }
 
 /// Map pin for a journal entry: a small thumbnail (first media image if any,
@@ -165,11 +120,13 @@ class _JournalPin extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final firstImage =
-        entry.mediaPaths.split('\n').where((p) => p.isNotEmpty).where((p) {
-      final l = p.toLowerCase();
-      return !(l.endsWith(".mp4") || l.endsWith(".mov") || l.endsWith(".mkv"));
-    }).firstOrNull;
+    final photo = photoStrip(entry.mediaPaths).firstOrNull;
+    final book = Container(
+      color: MapChrome.journalPin,
+      alignment: Alignment.center,
+      child: const Icon(Icons.menu_book_rounded,
+          color: MapChrome.onChrome, size: 20),
+    );
     // 一颗图钉整体读成一个节点：缩略图、兜底图标、下面那只三角尾巴
     // （_PinTailPainter）都只是画面，标题才是内容。
     return Semantics(
@@ -190,27 +147,9 @@ class _JournalPin extends StatelessWidget {
               ],
             ),
             clipBehavior: Clip.antiAlias,
-            child: firstImage == null
-                ? Container(
-                    color: MapChrome.journalPin,
-                    alignment: Alignment.center,
-                    child: const Icon(Icons.menu_book_rounded,
-                        color: MapChrome.onChrome, size: 20),
-                  )
-                : Image.file(
-                    File(firstImage),
-                    fit: BoxFit.cover,
-                    // A 40 px bubble; without this the full-resolution photo
-                    // was decoded into the ImageCache (and evicted fog tiles).
-                    cacheWidth: 120,
-                    cacheHeight: 120,
-                    errorBuilder: (_, __, ___) => Container(
-                      color: MapChrome.journalPin,
-                      alignment: Alignment.center,
-                      child: const Icon(Icons.menu_book_rounded,
-                          color: MapChrome.onChrome, size: 20),
-                    ),
-                  ),
+            child: photo == null
+                ? book
+                : JournalImage(photo, width: 40, height: 40, fallback: book),
           ),
           // Tail
           CustomPaint(

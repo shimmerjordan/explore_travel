@@ -2380,7 +2380,6 @@ const kVaultSecretKeys = <String>{
   // someone else's quota (and bill) being spent. Not "secret" in the sense of
   // granting access to data, which is why they were missed at first.
   'amapApiKey',
-  'googleMapKey',
   // The key the sync-side credential blob is encrypted with. It is a credential
   // in its own right, so it is scrubbed from plaintext settings and sealed into
   // password-protected backups — which is also how a new device acquires it

@@ -28,27 +28,34 @@ import 'ui/about/about_screen.dart';
 import 'ui/permissions/permissions_screen.dart';
 import 'app/startup_maintenance.dart'
     show runStartupDbMaintenance, thinLegacyFog;
+import 'app/device_controller.dart';
 import 'app/providers.dart'
     show groupLifecycleProvider, dbProvider, fogRefreshProvider,
-        visitEngineProvider,
-        settingsProvider;
+        visitEngineProvider, settingsProvider, updateProvider,
+        uploadQueueProvider;
+import 'services/device/device_bridge.dart';
+import 'services/device/device_profile.dart';
+import 'services/fog/fow_link.dart' show fowLinkServiceProvider;
 import 'services/vault/auth_controller.dart';
 import 'ui/auth/login_screen.dart';
 import 'services/debug/log_buffer.dart';
 import 'ui/debug/debug_screen.dart';
 import 'main_native.dart' if (dart.library.js_interop) 'main_web.dart'
     as platform;
+import 'ui/common/adaptive.dart';
 import 'ui/common/app_theme.dart';
 
-void main() {
+/// [args] 在安卓上带着这台设备的情况，见 [DeviceProfile.parse]。
+Future<void> main([List<String> args = const []]) async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Two tile pyramids (base map + baked fog) live in the image cache at
-  // once; the 100 MB default thrashes during pinch-zoom and every eviction
-  // is a re-decode flash. Modern phones can afford a bigger working set.
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 256 << 20;
-  // The ENTRY cap (default 1000) is the one that actually bit: base map +
-  // fog mask + fog tint pyramids plus pin thumbnails evicted each other by
-  // count long before the byte budget, and every eviction is a re-bake.
+  final (:profile, :nativeCar) = DeviceProfile.parse(args);
+  // The base map's tile pyramid lives in the image cache; the 100 MB default
+  // thrashes during pinch-zoom and every eviction is a re-decode flash. Modern
+  // phones can afford a bigger working set. (The fog layer keeps its own tiles
+  // with its own cap, see FogTileLayer.)
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 192 << 20;
+  // The ENTRY cap (default 1000) is the one that actually bit: map tiles and
+  // pin thumbnails evicted each other by count long before the byte budget.
   PaintingBinding.instance.imageCache.maximumSize = 4000;
   // Capture every debugPrint into an in-memory ring so the debug log viewer
   // can show them. Debug builds always; release builds only while the hidden
@@ -107,8 +114,23 @@ void main() {
     );
   };
 
-  platform.initPlatform();
-  runApp(const ProviderScope(child: ExploreJournalApp()));
+  platform.initPlatform(car: profile.isCar);
+  if (profile.isCar != nativeCar && profile.relaunchedTo == null) {
+    // 在车机上第一次打开：原生这一侧还按手机的大小起的界面。记下结论，重建一次就对了。
+    // 只试这一回，不成也照常打开，字小总比白屏强。
+    try {
+      await DeviceNotifier.saveCar(profile.isCar);
+      if (await DeviceBridge.relaunch('/')) return;
+    } catch (e) {
+      debugPrint('[Device] first-run relaunch failed: $e');
+    }
+  }
+  runApp(ProviderScope(
+    overrides: [
+      deviceProvider.overrideWith((ref) => DeviceNotifier(ref, profile)),
+    ],
+    child: const ExploreJournalApp(),
+  ));
 }
 
 class ExploreJournalApp extends ConsumerStatefulWidget {
@@ -142,6 +164,9 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       ref.read(authControllerProvider).restore();
+      if (ref.read(deviceProvider).relaunchedTo case final to? when to != '/') {
+        _router.push(to);
+      }
       // Self-heal a layer-less DB + log the row-count probe (see
       // runStartupDbMaintenance). Recreating an orphaned layer flips the
       // watchLayers() stream, so the map/trail/journal re-render on their own.
@@ -154,23 +179,41 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
         ref.read(fogRefreshProvider.notifier).state++;
         _messenger.currentState?.showSnackBar(SnackBar(content: Text(note)));
       });
-      // First-launch stay detection over the whole history — after the map
-      // has had a few seconds to settle, and never on the read-only web view.
-      // A cancellable Timer (not Future.delayed) so tearing the app down —
-      // widget tests do — leaves nothing pending.
+      // 等地图先画完再开始认到访；网页版只展示，不认。用能取消的 Timer（不用
+      // Future.delayed），应用拆掉时（部件测试会）不留尾巴。
       if (!kIsWeb) {
         _visitKick = Timer(const Duration(seconds: 8), () {
           if (mounted) ref.read(visitEngineProvider).start();
         });
+        _syncFogSoon();
+        _resumed = AppLifecycleListener(onResume: _syncFogSoon);
       }
     });
   }
 
   Timer? _visitKick;
 
+  /// 打开应用、从后台回来，过一会儿与世界迷雾对一次（设置里开了才有动作），没传完的手账
+  /// 照片也接着传，隔了一天就看看有没有新版本。等一等是让地图先画完、网络先连上。
+  void _syncFogSoon() {
+    _fogSync?.cancel();
+    _fogSync = Timer(const Duration(seconds: 15), () {
+      ref.read(fowLinkServiceProvider).autoSync();
+      ref.read(uploadQueueProvider).resume();
+      if (ref.read(deviceProvider).facts.sdk > 0) {
+        ref.read(updateProvider.notifier).checkDaily();
+      }
+    });
+  }
+
+  Timer? _fogSync;
+  AppLifecycleListener? _resumed;
+
   @override
   void dispose() {
     _visitKick?.cancel();
+    _fogSync?.cancel();
+    _resumed?.dispose();
     super.dispose();
   }
 
@@ -216,9 +259,6 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
           builder: (_, __) => const ImgHostSettingsScreen()),
       GoRoute(path: '/debug', builder: (_, __) => const DebugScreen()),
       GoRoute(
-          path: '/group/setup',
-          builder: (_, __) => const GroupScreen()),
-      GoRoute(
           path: '/leaderboard',
           builder: (_, __) => const LeaderboardScreen()),
       GoRoute(path: '/about', builder: (_, __) => const AboutScreen()),
@@ -228,7 +268,8 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
     ],
   );
 
-  ThemeMode get _themeMode => switch (ref.watch(settingsProvider).themePref) {
+  ThemeMode get _themeMode =>
+      switch (ref.watch(settingsProvider.select((s) => s.themePref))) {
         'light' => ThemeMode.light,
         'system' => ThemeMode.system,
         _ => ThemeMode.dark,
@@ -248,7 +289,8 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
             routerConfig: _router,
             localizationsDelegates: _localizationsDelegates,
             supportedLocales: _supportedLocales,
-            builder: (_, child) => _withSecurityNotices(child),
+            builder: (_, child) =>
+                CompactSnackBars(child: _withSecurityNotices(child)),
           )
         : _buildWithForegroundTask(context);
   }
@@ -310,14 +352,14 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
         ),
       );
 
-  // NOTE (deliberate gap): the native shell has NO `builder:`, so
-  // `_withSecurityNotices` never runs on a phone — `defaultPasswordWarningProvider`
-  // and `logoutNoticeProvider` are set by AuthController there and silently not
+  // NOTE (deliberate gap): the native shell's `builder:` only scales text and
+  // never calls `_withSecurityNotices` — `defaultPasswordWarningProvider` and
+  // `logoutNoticeProvider` are set by AuthController there and silently not
   // rendered. That is only acceptable while the native login screen is
-  // unreachable (no entry point exists yet). When that entry point lands, add
-  // `builder: (_, child) => _withSecurityNotices(child)` to the
-  // MaterialApp.router below — that one line is the whole fix.
+  // unreachable (no entry point exists yet). When that entry point lands, wrap
+  // the builder's `child` in `_withSecurityNotices` — that is the whole fix.
   Widget _buildWithForegroundTask(BuildContext context) {
+    final textScale = ref.watch(deviceProvider.select((d) => d.textScale));
     return platform.wrapWithForegroundTask(
       child: MaterialApp.router(
         title: 'Explore Journal',
@@ -328,25 +370,31 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
         routerConfig: _router,
         localizationsDelegates: _localizationsDelegates,
         supportedLocales: _supportedLocales,
+        builder: (context, child) {
+          final page = CompactSnackBars(child: child!);
+          if (textScale == 1) return page;
+          final scale = MediaQuery.textScalerOf(context).scale(1) * textScale;
+          return MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(scale)),
+            child: page,
+          );
+        },
       ),
     );
   }
 
   // flutter_quill 11.x crashes its toolbar buttons when its Localizations
   // delegate isn't registered. Bundle quill's delegate alongside the
-  // standard Material / widget / Cupertino ones, plus Chinese as the
-  // primary supported locale.
+  // standard Material / widget / Cupertino ones.
   static const _localizationsDelegates = <LocalizationsDelegate<Object>>[
     quill.FlutterQuillLocalizations.delegate,
     GlobalMaterialLocalizations.delegate,
     GlobalWidgetsLocalizations.delegate,
     GlobalCupertinoLocalizations.delegate,
   ];
-  static const _supportedLocales = <Locale>[
-    Locale('zh', 'CN'),
-    Locale('zh'),
-    Locale('en'),
-  ];
+  /// 只有中文：界面文字全是中文，系统是别的语言时，日历和返回键也别冒出英文来。
+  static const _supportedLocales = [Locale('zh', 'CN')];
 
 }
 

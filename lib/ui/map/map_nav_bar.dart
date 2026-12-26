@@ -1,31 +1,104 @@
-// 从 map_screen.dart 拆出（纯搬迁，无行为改动）。
-// 底部导航栏与中央录制 FAB。
+// 底栏、横屏时的左侧竖栏与录制按钮。
 part of 'map_screen.dart';
 
-// ════════════════════════════════════════════════════════════════════════
-// FOW-style bottom nav bar with notched center cutout for the REC FAB.
-// ════════════════════════════════════════════════════════════════════════
+/// 主导航的五个入口：附近手账、组队、录制、足迹、更多。
+///
+/// 竖屏是底栏，录制按钮悬在中间（由 Scaffold 停靠，所以这里只留空位）；矮横屏（手机
+/// 横过来、车机）换成左侧竖栏，把本就不多的高度让给地图。
+class _NavBar extends ConsumerWidget {
+  final bool rail;
 
-class _BottomNav extends ConsumerWidget {
+  /// 录制按钮；只读的网页版没有。
+  final Widget? record;
   final VoidCallback onJournal;
-  final VoidCallback onGroup;
-  final VoidCallback onMusic;
-  final VoidCallback onMenu;
   final VoidCallback onQuickNote;
-  const _BottomNav({
+  const _NavBar({
+    required this.rail,
+    required this.record,
     required this.onJournal,
-    required this.onGroup,
-    required this.onMusic,
-    required this.onMenu,
     required this.onQuickNote,
   });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final peers = ref.watch(groupPeersProvider);
-    final inGroup = (ref.watch(settingsProvider).groupId ?? '').isNotEmpty;
+    final phase = ref.watch(groupStatusProvider.select((s) => s.phase));
+    // 加上自己。
+    final members = ref.watch(groupPeersProvider
+            .select((peers) => peers.where((p) => p.online).length)) +
+        1;
+    final unread =
+        ref.watch(groupUnreadProvider.select((ids) => ids.isNotEmpty));
+    final before = [
+      _NavItem(
+        icon: Icons.menu_book_rounded,
+        label: '附近手账',
+        // 长按就地新建手账是个隐藏动作，读屏只能靠这条提示知道。
+        longPressHint: '快速新建手账',
+        onTap: onJournal,
+        onLongPress: onQuickNote,
+      ),
+      _NavItem(
+        icon: Icons.groups_rounded,
+        label: switch (phase) {
+          GroupPhase.off => '组队',
+          GroupPhase.connecting => '连接中',
+          GroupPhase.online => '$members 人',
+          GroupPhase.stopped => '没连上',
+        },
+        // 组队时可见标签只剩一个数字，读屏必须听得出这颗按钮是干什么的。
+        semanticLabel:
+            groupNavSemanticLabel(phase, members: members, unread: unread),
+        onTap: () => context.push('/group'),
+        badge: unread,
+      ),
+    ];
+    final after = [
+      _NavItem(
+        icon: Icons.explore_rounded,
+        label: '足迹',
+        onTap: () => context.push('/explore'),
+      ),
+      _NavItem(
+        icon: Icons.apps_rounded,
+        label: '更多',
+        onTap: () => context.push('/menu'),
+      ),
+    ];
+    if (rail) {
+      final pad = MediaQuery.viewPaddingOf(context);
+      return Material(
+        color: MapChrome.bar,
+        elevation: 12,
+        child: SizedBox(
+          // 左边留出一条不放按钮：车机屏幕左缘紧挨系统栏，贴边容易误触。
+          width: math.max(pad.left, kNavRailInset) + kNavRailWidth,
+          height: double.infinity,
+          child: Padding(
+            padding: EdgeInsets.only(
+                left: math.max(pad.left, kNavRailInset),
+                top: pad.top,
+                bottom: pad.bottom),
+            // 正常放得下；分屏到特别矮时能滚，不至于够不着最下面那颗。
+            child: Center(
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final item in before)
+                      SizedBox(height: 60, width: kNavRailWidth, child: item),
+                    if (record case final r?) r,
+                    for (final item in after)
+                      SizedBox(height: 60, width: kNavRailWidth, child: item),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     return BottomAppBar(
-      height: 64,
+      height: kNavBarHeight,
       // NO notch shape. CircularNotchedRectangle installs a _BottomAppBarClipper
       // that reads Scaffold.geometryOf() while recomputing its clip; during a
       // route transition a pointer hit-test can land between layout-invalidation
@@ -37,55 +110,21 @@ class _BottomNav extends ConsumerWidget {
       color: MapChrome.bar,
       elevation: 12,
       child: Row(
-        // stretch：让每个目标撑满整条 64dp 栏高。图标+标签那一列自己只有 39dp
-        // 高（触控目标不足 48dp），列内容仍是居中的，所以视觉一点没变。
+        // stretch：让每个目标撑满整条栏高，图标加标签那一列自己不够 48dp。
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(
-            child: _NavItem(
-              icon: Icons.menu_book_rounded,
-              label: '附近手账',
-              // 长按就地新建手账是个隐藏动作，读屏只能靠这条提示知道。
-              longPressHint: '快速新建手账',
-              onTap: onJournal,
-              onLongPress: onQuickNote,
-            ),
-          ),
-          Expanded(
-            child: _NavItem(
-              icon: Icons.groups_rounded,
-              label: inGroup ? '${peers.length + 1} 人' : '组队',
-              // 组队时可见标签只剩一个数字（「3 人」），读屏必须听得出这颗
-              // 按钮是干什么的，所以另给一句完整的话。
-              semanticLabel: groupNavSemanticLabel(
-                inGroup: inGroup,
-                memberCount: peers.length + 1,
-                peersOnline: peers.isNotEmpty,
-              ),
-              onTap: onGroup,
-              badge: peers.isNotEmpty,
-            ),
-          ),
-          const SizedBox(width: 72), // space for center FAB
-          Expanded(
-            child: _NavItem(
-              icon: Icons.music_note_rounded,
-              label: '歌单',
-              onTap: onMusic,
-            ),
-          ),
-          Expanded(
-            child: _NavItem(
-              icon: Icons.apps_rounded,
-              label: '更多',
-              onTap: onMenu,
-            ),
-          ),
+          for (final item in before) Expanded(child: item),
+          if (record != null) const SizedBox(width: 72), // 录制按钮的空位
+          for (final item in after) Expanded(child: item),
         ],
       ),
     );
   }
 }
+
+const double kNavBarHeight = 64;
+const double kNavRailWidth = 72;
+const double kNavRailInset = 24;
 
 /// 「组队」入口的语义标签。组队后可见标签只剩一个人数（「3 人」），读屏用户
 /// 听到的必须是这颗按钮**做什么**，而不是一个孤零零的数字。
@@ -93,13 +132,15 @@ class _BottomNav extends ConsumerWidget {
 /// 单独抽成公开函数是为了能在 widget test 里直接断言：这些 `map_*` 部件都是
 /// `part of map_screen.dart` 的库私有类，测试拿不到；而 part 里的顶层公开函数
 /// 会随库导出，可以直接测。
-String groupNavSemanticLabel({
-  required bool inGroup,
-  required int memberCount,
-  required bool peersOnline,
-}) {
-  final base = inGroup ? '组队，当前 $memberCount 人' : '组队';
-  return peersOnline ? '$base，有队友在线' : base;
+String groupNavSemanticLabel(GroupPhase phase,
+    {required int members, required bool unread}) {
+  final base = switch (phase) {
+    GroupPhase.off => '组队',
+    GroupPhase.connecting => '组队，正在连接',
+    GroupPhase.online => '组队，$members 人在线',
+    GroupPhase.stopped => '组队，没连上',
+  };
+  return unread ? '$base，有新消息' : base;
 }
 
 class _NavItem extends StatelessWidget {
@@ -155,9 +196,10 @@ class _NavItem extends StatelessWidget {
             ),
             const SizedBox(height: 3),
             Text(label,
-                style: TextStyle(
+                maxLines: 1,
+                style: const TextStyle(
                   color: MapChrome.onChromeMuted,
-                  fontSize: 10,
+                  fontSize: 12,
                   fontWeight: FontWeight.w500,
                 )),
           ],
@@ -181,10 +223,6 @@ class _NavItem extends StatelessWidget {
     );
   }
 }
-
-// ════════════════════════════════════════════════════════════════════════
-// Center docked REC FAB with pulsing animation while recording.
-// ════════════════════════════════════════════════════════════════════════
 
 /// 录制中的红。刻意不用 `cs.error`：这枚 FAB 压在地图影像上（见 MapChrome），
 /// 而 error 角色是为应用表面调的。

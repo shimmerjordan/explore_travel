@@ -36,18 +36,7 @@ void main() {
       ...SharedGroup.deviceOnly,
     ];
     expect(seen.toSet().length, seen.length, reason: '有一项放进了两个地方');
-    // 这几项的界面还没拆完，拆完一起删。
-    const leaving = {
-      'fogPenRadius', 'trailWidth', 'googleMapKey', 'musicApiBase', //
-      'musicCredentials', 'autoBackup', 'importClearBeforeImport',
-      'geocodingPrewarm', 'lanScanIp', 'lanScanCidrBits', 'webrtcSignalingPath',
-      'webrtcSignalingPollSec', 'webrtcIceServers', 'frpServerAddr',
-      'frpServerPort', 'frpToken', 'frpProtocol', 'frpDashboardUrl',
-      'frpDashboardUser', 'frpDashboardPass', 'leaderboardRepoOwner',
-      'leaderboardRepoName', 'leaderboardRepoBranch', 'leaderboardRepoPat',
-    };
-    expect(seen.toSet(),
-        const AppSettings().toJson().keys.toSet().difference(leaving));
+    expect(seen.toSet(), const AppSettings().toJson().keys.toSet());
   });
 
   test('只发动过的几组，不发设备自己的身份和用法', () {

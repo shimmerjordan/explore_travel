@@ -21,15 +21,12 @@ class AppSettings {
   final RecordingMode recordingMode;
   final int fogColor; // ARGB，出厂是 [FogStyle.black]
   final double fogOpacity; // 0..1
-  final double fogPenRadius; // meters — manual erase/add brush radius
-  final double trailWidth; // meters — visible recorded path/point size
 
   /// 轨迹粗细档位 0..4（2 = 与世界迷雾默认一致）。只影响显示，数据永远是一格宽的
   /// 线，随时可改、对所有历史轨迹立即生效。
   final int trailLevel;
   final bool allowMapRotation; // two-finger rotation gesture (default off)
   final String? amapApiKey;
-  final String? googleMapKey;
   /// Optional override URL template for OSM/raster tiles, used when the
   /// default tile.openstreetmap.org server is unreachable (it often is
   /// from China). Supports {z}/{x}/{y} placeholders.
@@ -187,10 +184,6 @@ class AppSettings {
   final String githubPrivateBranch;
   final String githubPrivatePathPrefix;
 
-  /// When true, the map screen fires a low-rate reverse-geocode in the
-  /// background for the screen center as the user pans, so the local cache
-  /// gradually fills in without waiting for a journal save to trigger it.
-  final bool geocodingPrewarm;
   /// Which backup modules were last selected. Persisted so the user
   /// doesn't have to re-tick every time. Empty = "all".
   final List<String> backupSelectedModules;
@@ -260,14 +253,11 @@ class AppSettings {
     this.mapProvider = MapProvider.amap,
     this.mapStyle = MapStyle.standard,
     this.recordingMode = RecordingMode.balanced,
-    this.fogPenRadius = 50,
-    this.trailWidth = 14,
     this.fogColor = 0xFF0B0B0B,
     this.fogOpacity = 0.55,
     this.trailLevel = kDefaultTrailLevel,
     this.allowMapRotation = false,
     this.amapApiKey,
-    this.googleMapKey,
     this.customOsmTileUrl,
     this.ovitalTileUrl,
     this.ovitalGcj02 = true,
@@ -322,7 +312,6 @@ class AppSettings {
     this.githubPrivateRepo,
     this.githubPrivateBranch = 'main',
     this.githubPrivatePathPrefix = 'media',
-    this.geocodingPrewarm = false,
     this.backupSelectedModules = const [],
     this.debugMode = false,
     this.themePref = 'light',
@@ -356,12 +345,9 @@ class AppSettings {
     RecordingMode? recordingMode,
     int? fogColor,
     double? fogOpacity,
-    double? fogPenRadius,
-    double? trailWidth,
     int? trailLevel,
     bool? allowMapRotation,
     String? amapApiKey,
-    String? googleMapKey,
     String? customOsmTileUrl,
     String? ovitalTileUrl,
     bool? ovitalGcj02,
@@ -415,7 +401,6 @@ class AppSettings {
     String? githubPrivateRepo,
     String? githubPrivateBranch,
     String? githubPrivatePathPrefix,
-    bool? geocodingPrewarm,
     List<String>? backupSelectedModules,
     bool? debugMode,
     String? themePref,
@@ -448,12 +433,9 @@ class AppSettings {
         recordingMode: recordingMode ?? this.recordingMode,
         fogColor: fogColor ?? this.fogColor,
         fogOpacity: fogOpacity ?? this.fogOpacity,
-        fogPenRadius: fogPenRadius ?? this.fogPenRadius,
-        trailWidth: trailWidth ?? this.trailWidth,
         trailLevel: trailLevel ?? this.trailLevel,
         allowMapRotation: allowMapRotation ?? this.allowMapRotation,
         amapApiKey: amapApiKey ?? this.amapApiKey,
-        googleMapKey: googleMapKey ?? this.googleMapKey,
         customOsmTileUrl: customOsmTileUrl ?? this.customOsmTileUrl,
         ovitalTileUrl: ovitalTileUrl ?? this.ovitalTileUrl,
         ovitalGcj02: ovitalGcj02 ?? this.ovitalGcj02,
@@ -513,7 +495,6 @@ class AppSettings {
             githubPrivateBranch ?? this.githubPrivateBranch,
         githubPrivatePathPrefix:
             githubPrivatePathPrefix ?? this.githubPrivatePathPrefix,
-        geocodingPrewarm: geocodingPrewarm ?? this.geocodingPrewarm,
         backupSelectedModules:
             backupSelectedModules ?? this.backupSelectedModules,
         debugMode: debugMode ?? this.debugMode,
@@ -551,12 +532,9 @@ class AppSettings {
         'recordingMode': recordingMode.index,
         'fogColor': fogColor,
         'fogOpacity': fogOpacity,
-        'fogPenRadius': fogPenRadius,
-        'trailWidth': trailWidth,
         'trailLevel': trailLevel,
         'allowMapRotation': allowMapRotation,
         'amapApiKey': amapApiKey,
-        'googleMapKey': googleMapKey,
         'customOsmTileUrl': customOsmTileUrl,
         'ovitalTileUrl': ovitalTileUrl,
         'ovitalGcj02': ovitalGcj02,
@@ -610,7 +588,6 @@ class AppSettings {
         'githubPrivateRepo': githubPrivateRepo,
         'githubPrivateBranch': githubPrivateBranch,
         'githubPrivatePathPrefix': githubPrivatePathPrefix,
-        'geocodingPrewarm': geocodingPrewarm,
         'backupSelectedModules': backupSelectedModules,
         'debugMode': debugMode,
         'themePref': themePref,
@@ -678,9 +655,6 @@ class AppSettings {
         mapStyle: _enumAt(MapStyle.values, j['mapStyle'], MapStyle.standard),
         recordingMode: _enumAt(
             RecordingMode.values, j['recordingMode'], RecordingMode.balanced),
-        fogPenRadius: _dblIn(j['fogPenRadius'], 1, 1000, 50),
-        trailWidth: _dblIn(j['trailWidth'], 1, 1000, 14),
-        googleMapKey: _str(j['googleMapKey']),
         fogColor: _factoryFog(j)
             ? FogStyle.black.color
             : _intIn(j['fogColor'], 0, 0xFFFFFFFF, FogStyle.black.color),
@@ -739,7 +713,6 @@ class AppSettings {
         githubPathPrefix: _str(j['githubPathPrefix']) ?? 'media',
         githubCdnTemplate: _str(j['githubCdnTemplate']) ??
             'https://cdn.jsdelivr.net/gh/{user}/{repo}@{branch}/{path}',
-        geocodingPrewarm: _flag(j['geocodingPrewarm'], false),
         customUploadUrl: _str(j['customUploadUrl']),
         customFileField: _str(j['customFileField']) ?? 'file',
         customResponseUrlPath: _str(j['customResponseUrlPath']) ?? 'data.url',

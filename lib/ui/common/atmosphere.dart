@@ -1,221 +1,140 @@
+import 'dart:async';
 import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
-/// A restrained atmospheric layer: slow-drifting soft "fog" blooms plus a
-/// sparse field of light motes. Built for this app's Fog-of-World metaphor —
-/// the drifting haze reinforces "clearing the fog", it isn't decoration for
-/// its own sake.
-///
-/// Design intent (premium, not cheap):
-/// - **Slow.** Cheap particle effects are fast and jittery; everything here
-///   loops over ~2 minutes on integer cycles so it never visibly repeats.
-/// - **Low contrast.** Blooms/motes sit at low alpha behind content, so text
-///   contrast is never harmed (a11y).
-/// - **Interactive.** Drag/hover parts the motes away from the pointer, then
-///   they ease back — "wave your hand through the fog".
-/// - **Reduced-motion aware.** With the system "remove animations" setting on,
-///   it renders one still (still-pretty) frame and disables interaction.
-///
-/// Place it inside a clipped, bounded box (e.g. `Positioned.fill`) behind
-/// content.
-///
-/// Two render styles:
-/// - [AtmosphereStyle.soft]: the original soft blooms + round motes.
-/// - [AtmosphereStyle.pixel]: 8-bit weather — drifting pixel clouds and
-///   square motes snapped to a coarse grid with stepped, game-like motion.
-///   Same restraint rules apply (slow, low alpha, reduced-motion aware).
-enum AtmosphereStyle { soft, pixel }
+import 'adaptive.dart';
 
+/// 像素天气：慢慢飘的云和小方点，垫在足迹页抬头的文字后面。放进有边界、会裁剪的框里
+/// （如 `Positioned.fill`）；透明度很低，不影响上面文字的对比度。
+///
+/// 一圈 120 秒、按整数圈循环，首尾相接看不出跳变。位置都吸到 3 像素的格子上，一秒动
+/// 8 下就够，不用跟着屏幕刷新率空转。
+///
+/// 它只是装饰，不值得一直耗电：飘一分钟就停住；系统关了动画、又矮又宽的屏（车机）、
+/// 页面被盖住、App 在后台时都不动。
 class Atmosphere extends StatefulWidget {
-  /// Overall opacity multiplier (0..1). Lower it on busy/bright surfaces.
+  const Atmosphere({super.key, this.intensity = 1});
+
+  /// 整体浓淡，0 到 1。
   final double intensity;
-
-  /// Pointer parts the motes when true.
-  final bool interactive;
-
-  /// Base color of fog + motes (usually white on a colored surface).
-  final Color color;
-
-  /// Faint secondary tint mixed into some elements for depth.
-  final Color accent;
-
-  /// Render style. Pixel is the app's signature look.
-  final AtmosphereStyle style;
-
-  const Atmosphere({
-    super.key,
-    this.intensity = 1,
-    this.interactive = true,
-    this.color = Colors.white,
-    this.accent = const Color(0xFF4DD0E1),
-    this.style = AtmosphereStyle.pixel,
-  });
 
   @override
   State<Atmosphere> createState() => _AtmosphereState();
 }
 
-class _AtmosphereState extends State<Atmosphere> with TickerProviderStateMixin {
-  // One full loop of the drift. All motion is expressed in integer cycles of
-  // this loop so value wrapping 1→0 is seamless (no visible jump).
-  late final AnimationController _drift = AnimationController(
-    vsync: this,
-    duration: const Duration(seconds: 120),
-  );
-  // 画布真正吃的相位。_drift 每个 vsync（60 fps）都在变，但一圈漂 120 s、像素风
-  // 的运动本来就是格子化的，60 fps 重画纯属浪费——「更多 / 探索」页只要开着就
-  // 一直烧。这里把相位量化到 24 fps：只在跨档时才通知画布。控制器本身保留，
-  // reduceMotion 的停 / 起和 120 s 无缝循环一点不动。
-  final ValueNotifier<double> _phase = ValueNotifier(0);
-  static const _phaseSteps = 120 * 24; // 一圈 120 s × 24 fps
-  int _phaseStep = -1;
-  // Eases pointer influence in on touch, out on release.
-  late final AnimationController _influence = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 700),
-  );
+class _AtmosphereState extends State<Atmosphere> with WidgetsBindingObserver {
+  static const int _hz = 8;
+  static const int _loop = 120 * _hz;
+  static const int _restAfter = 60 * _hz;
 
-  final List<_Mote> _motes = [];
-  Offset? _pointer; // normalized 0..1
-
-  void _onDrift() {
-    final step = (_drift.value * _phaseSteps).floor();
-    if (step == _phaseStep) return;
-    _phaseStep = step;
-    _phase.value = _drift.value;
-  }
+  // 从一圈的中段起步，静止时也有云有点。
+  final _tick = ValueNotifier<int>(_loop ~/ 6);
+  Timer? _timer;
+  int _ran = 0;
+  bool _background = false;
+  late final List<_Mote> _motes = _Mote.scatter();
 
   @override
   void initState() {
     super.initState();
-    _drift.addListener(_onDrift);
-    final rnd = math.Random(7);
-    const pick = _pick;
-    for (var i = 0; i < 34; i++) {
-      final depth = 0.3 + rnd.nextDouble() * 0.7; // 0.3..1 (parallax + size)
-      _motes.add(_Mote(
-        base: Offset(rnd.nextDouble(), rnd.nextDouble()),
-        // integer laps across the loop → seamless wrap. Gentle upward bias.
-        kx: pick(rnd, const [-2, -1, 1, 1, 2]).toDouble(),
-        ky: pick(rnd, const [-2, -1, -1, 1]).toDouble(),
-        depth: depth,
-        size: 0.6 + depth * 1.9,
-        baseAlpha: 0.12 + depth * 0.30,
-        twinkleCycles: pick(rnd, const [1, 2, 3]).toDouble(),
-        phase: rnd.nextDouble() * math.pi * 2,
-        tintMix: rnd.nextDouble() < 0.35 ? rnd.nextDouble() * 0.6 : 0.0,
-      ));
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _background = state != AppLifecycleState.resumed;
+    _sync();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _sync();
+  }
+
+  void _sync() {
+    // TickerMode 在别的页面盖上来时变成 false。
+    final visible = !_background && TickerMode.of(context);
+    if (!visible) _ran = 0;
+    final moving = visible &&
+        _ran < _restAfter &&
+        !MediaQuery.disableAnimationsOf(context) &&
+        !(context.isShort && context.isWide);
+    if (!moving) {
+      _timer?.cancel();
+      _timer = null;
+      return;
     }
+    _timer ??=
+        Timer.periodic(const Duration(milliseconds: 1000 ~/ _hz), (_) {
+      _tick.value = (_tick.value + 1) % _loop;
+      if (++_ran >= _restAfter) _sync();
+    });
   }
 
   @override
   void dispose() {
-    _drift.dispose();
-    _influence.dispose();
-    _phase.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    _timer?.cancel();
+    _tick.dispose();
     super.dispose();
   }
 
-  void _setPointer(Offset local) {
-    final box = context.findRenderObject();
-    if (box is! RenderBox || !box.hasSize) return;
-    final s = box.size;
-    if (s.width <= 0 || s.height <= 0) return;
-    // No setState: the 24 fps phase tick already repaints, so the painter
-    // picks this up within one tick (≤ 42 ms) without an extra rebuild.
-    _pointer = Offset(local.dx / s.width, local.dy / s.height);
-  }
-
   @override
-  Widget build(BuildContext context) {
-    final reduceMotion = MediaQuery.of(context).disableAnimations;
-
-    // Drive (or freeze) the drift based on the reduced-motion setting.
-    if (reduceMotion) {
-      if (_drift.isAnimating) _drift.stop();
-    } else if (!_drift.isAnimating) {
-      _drift.repeat();
-    }
-
-    final paint = RepaintBoundary(
-      child: AnimatedBuilder(
-        // 听量化后的 _phase 而不是 _drift 本身，否则又回到每帧重画。
-        animation: Listenable.merge([_phase, _influence]),
-        builder: (_, __) => CustomPaint(
-          isComplex: true,
-          willChange: !reduceMotion,
+  Widget build(BuildContext context) => RepaintBoundary(
+        child: CustomPaint(
           painter: _AtmospherePainter(
-            p: reduceMotion ? 0.16 : _phase.value,
-            motes: _motes,
-            pointer: reduceMotion ? null : _pointer,
-            influence: reduceMotion ? 0 : _influence.value,
-            intensity: widget.intensity,
-            color: widget.color,
-            accent: widget.accent,
-            pixel: widget.style == AtmosphereStyle.pixel,
-          ),
+              tick: _tick, motes: _motes, intensity: widget.intensity),
         ),
-      ),
-    );
-
-    if (!widget.interactive || reduceMotion) return paint;
-
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerHover: (e) {
-        _setPointer(e.localPosition);
-        if (_influence.value < 1) _influence.forward();
-      },
-      onPointerDown: (e) {
-        _setPointer(e.localPosition);
-        _influence.forward();
-      },
-      onPointerMove: (e) => _setPointer(e.localPosition),
-      onPointerUp: (_) => _influence.reverse(),
-      onPointerCancel: (_) => _influence.reverse(),
-      child: paint,
-    );
-  }
+      );
 }
 
-int _pick(math.Random r, List<int> xs) => xs[r.nextInt(xs.length)];
-
 class _Mote {
-  final Offset base;
-  final double kx, ky; // integer laps over the loop
-  final double depth; // 0.3..1 → parallax + size
-  final double size;
-  final double baseAlpha;
-  final double twinkleCycles; // integer
-  final double phase;
-  final double tintMix; // 0 = base color, →1 = accent
   const _Mote({
     required this.base,
     required this.kx,
     required this.ky,
     required this.depth,
-    required this.size,
-    required this.baseAlpha,
-    required this.twinkleCycles,
+    required this.twinkles,
     required this.phase,
-    required this.tintMix,
+    required this.tint,
   });
+
+  final Offset base;
+
+  /// 一圈里横向、纵向各走几遍，取整数才能首尾相接。
+  final int kx, ky;
+
+  /// 0.3 到 1，越近的越大越亮。
+  final double depth;
+
+  /// 一圈里闪几次。
+  final int twinkles;
+  final double phase;
+
+  /// 0 是白，越大越偏青。
+  final double tint;
+
+  static List<_Mote> scatter() {
+    final rnd = math.Random(7); // 固定种子，每次打开都是同一片天
+    int pick(List<int> xs) => xs[rnd.nextInt(xs.length)];
+    return [
+      for (var i = 0; i < 34; i++)
+        _Mote(
+          base: Offset(rnd.nextDouble(), rnd.nextDouble()),
+          kx: pick(const [-2, -1, 1, 1, 2]),
+          ky: pick(const [-2, -1, -1, 1]),
+          depth: 0.3 + rnd.nextDouble() * 0.7,
+          twinkles: pick(const [1, 2, 3]),
+          phase: rnd.nextDouble() * math.pi * 2,
+          tint: rnd.nextDouble() < 0.35 ? rnd.nextDouble() * 0.6 : 0,
+        ),
+    ];
+  }
 }
 
-class _Bloom {
-  final double ampX, ampY, cX, cY, phX, phY, rFactor, alpha, tintMix;
-  const _Bloom(this.ampX, this.ampY, this.cX, this.cY, this.phX, this.phY,
-      this.rFactor, this.alpha, this.tintMix);
-}
-
-const _blooms = <_Bloom>[
-  _Bloom(0.22, 0.16, 1, 2, 0.0, 1.1, 0.72, 0.11, 0.0),
-  _Bloom(0.18, 0.22, 2, 1, 2.3, 0.4, 0.56, 0.09, 0.5),
-  _Bloom(0.26, 0.13, 1, 1, 4.0, 3.2, 0.62, 0.08, 0.0),
-];
-
-/// Pixel cloud masks — '#' = cell, 'o' = cell at half alpha. Hand-drawn
-/// 8-bit cumulus in three sizes so the sky doesn't repeat.
+/// 三朵大小不一的像素云：'#' 是一格，'o' 是半透明的一格。
 const _pixelClouds = <List<String>>[
   [
     '....oo####oo....',
@@ -238,171 +157,65 @@ const _pixelClouds = <List<String>>[
 ];
 
 class _AtmospherePainter extends CustomPainter {
-  final double p; // loop position 0..1
+  _AtmospherePainter(
+      {required this.tick, required this.motes, required this.intensity})
+      : super(repaint: tick);
+
+  final ValueNotifier<int> tick;
   final List<_Mote> motes;
-  final Offset? pointer; // normalized
-  final double influence; // 0..1
   final double intensity;
-  final Color color;
-  final Color accent;
-  final bool pixel;
 
-  _AtmospherePainter({
-    required this.p,
-    required this.motes,
-    required this.pointer,
-    required this.influence,
-    required this.intensity,
-    required this.color,
-    required this.accent,
-    this.pixel = false,
-  });
+  static const _grid = 3.0; // 一个「像素」有几个逻辑像素
+  static const _accent = Color(0xFF4DD0E1);
 
-  static const _tau = math.pi * 2;
+  double _snap(double v) => (v / _grid).floorToDouble() * _grid;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final w = size.width, h = size.height;
-    if (w <= 0 || h <= 0) return;
-    if (pixel) {
-      _paintPixel(canvas, size);
-      return;
-    }
-
-    // ── Soft fog blooms (additive so they read as diffusing light) ──────────
-    for (final b in _blooms) {
-      final cx = (0.5 + b.ampX * math.sin(_tau * b.cX * p + b.phX)) * w;
-      final cy = (0.5 + b.ampY * math.cos(_tau * b.cY * p + b.phY)) * h;
-      final center = Offset(cx, cy);
-      final r = b.rFactor * w;
-      final col = Color.lerp(color, accent, b.tintMix)!;
-      final rect = Rect.fromCircle(center: center, radius: r);
-      final paint = Paint()
-        ..blendMode = BlendMode.plus
-        ..shader = RadialGradient(
-          colors: [
-            col.withValues(alpha: b.alpha * intensity),
-            col.withValues(alpha: 0),
-          ],
-          stops: const [0, 1],
-        ).createShader(rect);
-      canvas.drawCircle(center, r, paint);
-    }
-
-    // ── Sparse light motes with parallax + pointer repel ────────────────────
-    const repelR = 0.26;
-    final motePaint = Paint();
-    final glowPaint = Paint()
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 1.6);
-    for (final m in motes) {
-      var mx = (m.base.dx + p * m.kx) % 1.0;
-      if (mx < 0) mx += 1;
-      var my = (m.base.dy + p * m.ky) % 1.0;
-      if (my < 0) my += 1;
-      var pos = Offset(mx, my);
-
-      if (pointer != null && influence > 0) {
-        final d = pos - pointer!;
-        final dist = d.distance;
-        if (dist < repelR && dist > 1e-4) {
-          final push = (repelR - dist) / repelR * 0.13 * influence * m.depth;
-          pos = pos + d / dist * push;
-        }
-      }
-
-      final tw = 0.55 + 0.45 * math.sin(_tau * m.twinkleCycles * p + m.phase);
-      final a = (m.baseAlpha * tw * intensity).clamp(0.0, 1.0);
-      if (a <= 0.01) continue;
-      final col = Color.lerp(color, accent, m.tintMix)!.withValues(alpha: a);
-      final center = Offset(pos.dx * w, pos.dy * h);
-      if (m.size > 1.7) {
-        canvas.drawCircle(center, m.size, glowPaint..color = col);
-      } else {
-        canvas.drawCircle(center, m.size, motePaint..color = col);
-      }
-    }
-  }
-
-  /// 8-bit weather: drifting pixel clouds + square motes on a coarse grid.
-  /// Motion is quantized (positions snap to the grid, twinkle steps through
-  /// 4 levels) so everything moves in ticks, like a sprite sheet — but the
-  /// underlying clock is the same slow 120s integer-cycle loop.
-  void _paintPixel(Canvas canvas, Size size) {
-    final w = size.width, h = size.height;
-    const grid = 3.0; // logical px per "pixel"
-
-    // ── Clouds: each drifts horizontally on integer laps, fixed row ────────
-    final cellPaintFull = Paint();
-    final cellPaintHalf = Paint();
-    for (var c = 0; c < _pixelClouds.length; c++) {
-      final mask = _pixelClouds[c];
-      // Lap counts 1/2/1 keep the wrap seamless; vertical bands spread out.
-      final laps = c == 1 ? 2.0 : 1.0;
-      final y0 = (0.14 + c * 0.3) * h;
-      var x01 = (0.19 + c * 0.37 + p * laps) % 1.0;
-      // Extend range so the cloud fully exits before wrapping.
-      final cloudW = mask[0].length * grid;
-      final x0 = x01 * (w + cloudW * 2) - cloudW;
-      final alpha = (0.05 + c * 0.012) * intensity;
-      final col = Color.lerp(color, accent, c == 1 ? 0.4 : 0.0)!;
-      cellPaintFull.color = col.withValues(alpha: alpha);
-      cellPaintHalf.color = col.withValues(alpha: alpha * 0.5);
-      final ox = (x0 / grid).floorToDouble() * grid; // snap to grid
-      final oy = (y0 / grid).floorToDouble() * grid;
-      for (var yy = 0; yy < mask.length; yy++) {
-        final row = mask[yy];
-        for (var xx = 0; xx < row.length; xx++) {
-          final ch = row[xx];
-          if (ch == '.') continue;
+    if (size.isEmpty) return;
+    final p = tick.value / _AtmosphereState._loop;
+    final paint = Paint();
+    for (final (i, mask) in _pixelClouds.indexed) {
+      // 多走一朵云的宽度，完全飘出去再从另一边进来。
+      final width = mask[0].length * _grid;
+      final laps = i == 1 ? 2 : 1;
+      final x = _snap(
+          (0.19 + i * 0.37 + p * laps) % 1.0 * (size.width + width * 2) -
+              width);
+      final y = _snap((0.14 + i * 0.3) * size.height);
+      final alpha = (0.05 + i * 0.012) * intensity;
+      final color = Color.lerp(Colors.white, _accent, i == 1 ? 0.4 : 0)!;
+      for (final (row, cells) in mask.indexed) {
+        for (var col = 0; col < cells.length; col++) {
+          if (cells[col] == '.') continue;
+          paint.color =
+              color.withValues(alpha: cells[col] == 'o' ? alpha / 2 : alpha);
           canvas.drawRect(
-            Rect.fromLTWH(ox + xx * grid, oy + yy * grid, grid, grid),
-            ch == 'o' ? cellPaintHalf : cellPaintFull,
-          );
+              Rect.fromLTWH(x + col * _grid, y + row * _grid, _grid, _grid),
+              paint);
         }
       }
     }
-
-    // ── Square motes: snapped positions, stepped twinkle, pointer repel ────
-    const repelR = 0.26;
-    final motePaint = Paint();
     for (final m in motes) {
-      var mx = (m.base.dx + p * m.kx) % 1.0;
-      if (mx < 0) mx += 1;
-      var my = (m.base.dy + p * m.ky) % 1.0;
-      if (my < 0) my += 1;
-      var pos = Offset(mx, my);
-
-      if (pointer != null && influence > 0) {
-        final d = pos - pointer!;
-        final dist = d.distance;
-        if (dist < repelR && dist > 1e-4) {
-          final push = (repelR - dist) / repelR * 0.13 * influence * m.depth;
-          pos = pos + d / dist * push;
-        }
-      }
-
-      // Twinkle stepped through 4 alpha levels — blink, not breathe.
-      final twRaw = 0.55 + 0.45 * math.sin(_tau * m.twinkleCycles * p + m.phase);
-      final tw = (twRaw * 4).floorToDouble() / 4 + 0.25;
-      final a = (m.baseAlpha * tw * intensity).clamp(0.0, 1.0);
-      if (a <= 0.01) continue;
-      final col = Color.lerp(color, accent, m.tintMix)!.withValues(alpha: a);
-      // Square size in whole grid cells: depth ≥ .75 → 2×2, else 1×1.
-      final cells = m.depth >= 0.75 ? 2 : 1;
-      final px = (pos.dx * w / grid).floorToDouble() * grid;
-      final py = (pos.dy * h / grid).floorToDouble() * grid;
-      motePaint.color = col;
+      // 分四档闪，是眨眼不是呼吸。
+      final wave =
+          0.55 + 0.45 * math.sin(math.pi * 2 * m.twinkles * p + m.phase);
+      final alpha = (0.12 + m.depth * 0.30) *
+          ((wave * 4).floorToDouble() / 4 + 0.25) *
+          intensity;
+      paint.color = Color.lerp(Colors.white, _accent, m.tint)!
+          .withValues(alpha: alpha.clamp(0.0, 1.0));
+      final side = m.depth >= 0.75 ? _grid * 2 : _grid;
       canvas.drawRect(
-          Rect.fromLTWH(px, py, grid * cells, grid * cells), motePaint);
+          Rect.fromLTWH(
+              _snap((m.base.dx + p * m.kx) % 1.0 * size.width),
+              _snap((m.base.dy + p * m.ky) % 1.0 * size.height),
+              side,
+              side),
+          paint);
     }
   }
 
   @override
-  bool shouldRepaint(_AtmospherePainter old) =>
-      old.p != p ||
-      old.pointer != pointer ||
-      old.influence != influence ||
-      old.intensity != intensity ||
-      old.color != color ||
-      old.pixel != pixel;
+  bool shouldRepaint(_AtmospherePainter old) => old.intensity != intensity;
 }

@@ -4,12 +4,15 @@ import 'package:drift/native.dart';
 import 'package:explore_journal/app/providers.dart';
 import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/main.dart';
+import 'package:explore_journal/services/group/group_session.dart'
+    show GroupPhase;
 import 'package:explore_journal/services/heat/heat3d_camera.dart';
 import 'package:explore_journal/ui/common/empty_state.dart';
 import 'package:explore_journal/ui/common/app_theme.dart';
 import 'package:explore_journal/ui/common/pixel.dart';
 import 'package:explore_journal/ui/heat/heat_tilt_screen.dart';
 import 'package:explore_journal/ui/home/home_screen.dart';
+import 'package:explore_journal/ui/map/map_location.dart' show UserFix;
 import 'package:explore_journal/ui/map/map_screen.dart';
 import 'package:explore_journal/ui/playback/playback_screen.dart';
 import 'package:explore_journal/ui/playback/replay_player.dart';
@@ -35,8 +38,7 @@ import 'package:flutter_test/flutter_test.dart';
 ///
 /// 地图首页**只**架标签准则、不架触控目标：顶部那排 `_MapChip` 是刻意做小的
 /// 地图浮层（34×30），改成 48 会把顶栏整体撑高、还要连带挪图层胶囊——那是一次
-/// 设计改动，不该混在这次「补语义」里；另外左下角的 `CompanionAvatarButton`
-/// (44×44) 属于 lib/ui/companion/，不在本次改动范围内。两者见交付说明。
+/// 设计改动，不该混在这次「补语义」里。
 void main() {
   Widget wrap(Widget child, {Brightness brightness = Brightness.dark}) =>
       MaterialApp(
@@ -122,9 +124,8 @@ void main() {
     expect(find.byType(MapScreen), findsOneWidget);
 
     final handle = tester.ensureSemantics();
-    // 底栏 4 个目标、中央录制 FAB、右侧按钮列（放大/缩小/擦除/加点/照片/回中）、
-    // 顶部胶囊、图层胶囊、GPS 读数、AI 旅伴、调试按钮，以及地图本体自己那个
-    // 全屏手势节点，全都要有标签。
+    // 导航四项、录制按钮、右侧四颗、左上三颗、资料卡、图层胶囊、GPS 读数、AI 旅伴、
+    // 调试按钮，以及地图本体自己那个全屏手势节点，全都要有标签。
     await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
 
     // 抽查几句，确认读出来的是「这颗按钮做什么」而不是图标名。
@@ -132,15 +133,12 @@ void main() {
       '开始记录', // 中央 FAB（按状态在 开始/停止 之间切）
       '附近手账',
       '组队',
-      '歌单',
+      '足迹',
       '更多',
       '放大',
       '缩小',
-      '擦除迷雾',
-      '添加记录点',
-      '从照片定位点亮记录点',
+      '编辑足迹',
       '回到我的位置',
-      '隐藏全部手账气泡',
       '进入 3D 热力图',
       '地图', // flutter_map 那个全屏手势节点
     ]) {
@@ -175,17 +173,6 @@ void main() {
     await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
     // 右上角头像原来只念得出首字母。
     expect(find.bySemanticsLabel(RegExp('个人资料')), findsOneWidget);
-    // 版本号那行在页面最底下，滚到它才建；原来它完全听不出可点。
-    await tester.drag(find.byType(CustomScrollView), const Offset(0, -600));
-    await tester.pump();
-    final version =
-        find.bySemanticsLabel(RegExp('连续点按十次可开启调试模式'));
-    expect(version, findsOneWidget);
-    // 一行 11px 的字本身只有 ~14dp 高，靠外面那个透明框撑到 48dp。整屏的
-    // androidTapTargetGuideline 不能在滚动之后再跑一遍（半个滚出视口的入口片
-    // 会被裁成十几 dp 高而误报），所以这里单点这一处。
-    expect(tester.getSemantics(version).rect.height,
-        greaterThanOrEqualTo(48.0));
     handle.dispose();
   });
 
@@ -309,36 +296,31 @@ void main() {
 
   group('语义标签措辞', () {
     test('组队入口：人数不能只报一个数字', () {
-      expect(
-          groupNavSemanticLabel(
-              inGroup: false, memberCount: 1, peersOnline: false),
+      expect(groupNavSemanticLabel(GroupPhase.off, members: 1, unread: false),
           '组队');
+      expect(groupNavSemanticLabel(GroupPhase.online, members: 3, unread: false),
+          '组队，3 人在线');
+      expect(groupNavSemanticLabel(GroupPhase.online, members: 3, unread: true),
+          '组队，3 人在线，有新消息');
       expect(
-          groupNavSemanticLabel(
-              inGroup: true, memberCount: 3, peersOnline: false),
-          '组队，当前 3 人');
-      expect(
-          groupNavSemanticLabel(
-              inGroup: true, memberCount: 3, peersOnline: true),
-          '组队，当前 3 人，有队友在线');
+          groupNavSemanticLabel(GroupPhase.stopped, members: 1, unread: false),
+          '组队，没连上');
     });
 
     test('GPS 读数：说质量与精度，不说「几格」', () {
-      final now = DateTime(2026, 9, 4, 12);
-      expect(gpsSignalSemanticLabel(accuracyMeters: 12, reportedAt: null),
-          'GPS 无定位');
-      expect(gpsSignalSemanticLabel(accuracyMeters: 8, reportedAt: now),
-          'GPS 信号强，精度正负 8 米');
-      expect(gpsSignalSemanticLabel(accuracyMeters: 24, reportedAt: now),
-          'GPS 信号良好，精度正负 24 米');
-      expect(gpsSignalSemanticLabel(accuracyMeters: 50, reportedAt: now),
-          'GPS 信号一般，精度正负 50 米');
-      expect(gpsSignalSemanticLabel(accuracyMeters: 300, reportedAt: now),
-          'GPS 信号弱，精度正负 300 米');
+      UserFix at(double? accuracy) =>
+          UserFix(lat: 0, lng: 0, accuracy: accuracy);
+      expect(gpsSignalSemanticLabel(null), 'GPS 无定位');
+      expect(gpsSignalSemanticLabel(at(8)), 'GPS 信号强，精度正负 8 米');
+      expect(gpsSignalSemanticLabel(at(24)), 'GPS 信号良好，精度正负 24 米');
+      expect(gpsSignalSemanticLabel(at(50)), 'GPS 信号一般，精度正负 50 米');
+      expect(gpsSignalSemanticLabel(at(300)), 'GPS 信号弱，精度正负 300 米');
+      // 有的设备只给位置不给精度，不能说成信号弱。
+      expect(gpsSignalSemanticLabel(at(null)), 'GPS 已定位');
       // 档位与胶囊上亮几根格子共用同一套阈值。
-      expect(gpsSignalBars(accuracyMeters: 8, reportedAt: now), 4);
-      expect(gpsSignalBars(accuracyMeters: 300, reportedAt: now), 1);
-      expect(gpsSignalBars(accuracyMeters: 8, reportedAt: null), 0);
+      expect(gpsSignalBars(at(8)), 4);
+      expect(gpsSignalBars(at(300)), 1);
+      expect(gpsSignalBars(null), 0);
     });
 
     test('队友标记：是谁、在不在线、位置是什么时候的', () {

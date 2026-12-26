@@ -1,278 +1,287 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../app/providers.dart';
 import '../../models/models.dart';
+import '../../services/device/device_profile.dart';
+import '../../services/map/tile_providers.dart' show normalizeTileTemplate;
+import '../common/adaptive.dart';
+import '../common/section_header.dart';
+import '../common/setting_field.dart';
 import '../common/status_palette.dart';
-import '../widgets/responsive_content.dart';
+import 'device_screen.dart';
+import 'device_transfer_screen.dart';
+import 'fog_style_section.dart';
+import 'update_screen.dart';
 
-/// 设置页。信息架构（按使用频率）：
-///   外观 → 记录与迷雾 → 地图 → 服务配置 → 更多
-/// 低频且成组的配置（地图 Key、AI 服务）折叠进底部抽屉，
-/// 页面本身只保留"一眼可读的当前状态 + 常用开关"。
+/// 设置页。低频又成组的（地图地址与密钥）收进弹层，这里只留一眼可读的当前状态和常用开关。
+/// 横屏排成两列，不用滚就看得到好几组。
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final s = ref.watch(settingsProvider);
-    final n = ref.read(settingsProvider.notifier);
-
-    final keyCount = [
-      s.customOsmTileUrl,
-      s.ovitalTileUrl,
-      s.amapApiKey,
-      s.googleMapKey
-    ].where((v) => (v ?? '').isNotEmpty).length;
-
-    return Scaffold(
-      body: ResponsiveContent(
-          child: CustomScrollView(
-        slivers: [
-          SliverAppBar.large(
-            title: const Text('设置',
-                style: TextStyle(fontWeight: FontWeight.w700)),
-          ),
-          SliverList(
-            delegate: SliverChildListDelegate([
-              const _SectionHeader('外观'),
-              _SegmentedTile<String>(
-                icon: Icons.palette_outlined,
-                title: '主题',
-                segments: const [
-                  ButtonSegment(
-                      value: 'light',
-                      icon: Icon(Icons.wb_sunny_outlined, size: 15),
-                      label: Text('轻快', style: TextStyle(fontSize: 11))),
-                  ButtonSegment(
-                      value: 'dark',
-                      icon: Icon(Icons.nightlight_outlined, size: 15),
-                      label: Text('暗黑', style: TextStyle(fontSize: 11))),
-                  ButtonSegment(
-                      value: 'system',
-                      icon: Icon(Icons.hdr_auto_outlined, size: 15),
-                      label: Text('系统', style: TextStyle(fontSize: 11))),
-                ],
-                selected: s.themePref,
-                onChanged: (v) => n.update((p) => p.copyWith(themePref: v)),
-              ),
-              const _SectionHeader('记录与迷雾'),
-              _SegmentedTile<RecordingMode>(
-                icon: Icons.speed_rounded,
-                title: '记录模式',
-                segments: RecordingMode.values
-                    .map((m) => ButtonSegment(
-                        value: m,
-                        label: Text(m.label,
-                            style: const TextStyle(fontSize: 11))))
-                    .toList(),
-                selected: s.recordingMode,
-                onChanged: (v) =>
-                    n.update((p) => p.copyWith(recordingMode: v)),
-              ),
-              ListTile(
-                leading: const Icon(Icons.palette_rounded),
-                title: const Text('迷雾颜色'),
-                trailing: _ColorDot(color: Color(s.fogColor)),
-                onTap: () => _pickColor(context, s.fogColor,
-                    (c) => n.update((p) => p.copyWith(fogColor: c))),
-              ),
-              _SliderTile(
-                icon: Icons.blur_on_rounded,
-                title: '迷雾浓度',
-                valueLabel: '${(s.fogOpacity * 100).round()}%',
-                value: s.fogOpacity,
-                min: 0.3,
-                max: 1.0,
-                divisions: 20,
-                onChanged: (v) => n.update((p) => p.copyWith(fogOpacity: v)),
-              ),
-              _SliderTile(
-                icon: Icons.timeline_rounded,
-                title: '轨迹粗细',
-                subtitle: '只影响之后记录的轨迹',
-                valueLabel: '${s.trailWidth.toStringAsFixed(0)} m',
-                value: s.trailWidth,
-                min: 2,
-                max: 60,
-                divisions: 58,
-                onChanged: (v) => n.update((p) => p.copyWith(trailWidth: v)),
-              ),
-              _SliderTile(
-                icon: Icons.brush_rounded,
-                title: '擦除 / 涂抹半径',
-                subtitle: '地图上手动补涂、擦除迷雾的笔刷',
-                valueLabel: '${s.fogPenRadius.toStringAsFixed(0)} m',
-                value: s.fogPenRadius,
-                min: 5,
-                max: 200,
-                divisions: 39,
-                onChanged: (v) =>
-                    n.update((p) => p.copyWith(fogPenRadius: v)),
-              ),
-              const _SectionHeader('地图'),
-              // 四家提供商放不进一行分段选择器（窄屏必溢出），改下拉。
-              ListTile(
-                leading: const Icon(Icons.map_rounded),
-                title: const Text('地图提供商'),
-                subtitle: s.mapProvider == MapProvider.ovital &&
-                        (s.ovitalTileUrl ?? '').trim().isEmpty
-                    // 「选了奥维但没配地址，实际在用别的图源」是需注意，不是错误。
-                    ? Text('奥维未配置瓦片地址，暂用 OSM 显示',
-                        style:
-                            TextStyle(color: Theme.of(context).status.warning))
-                    : null,
-                trailing: DropdownButton<MapProvider>(
-                  value: s.mapProvider,
-                  underline: const SizedBox.shrink(),
-                  items: [
-                    for (final p in MapProvider.values)
-                      DropdownMenuItem(value: p, child: Text(p.label)),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) n.update((p) => p.copyWith(mapProvider: v));
-                  },
-                ),
-              ),
-              SwitchListTile(
-                secondary: const Icon(Icons.screen_rotation_rounded),
-                title: const Text('允许地图旋转'),
-                subtitle: const Text('开启后可双指旋转，指南针可一键回正北'),
-                value: s.allowMapRotation,
-                onChanged: (v) =>
-                    n.update((p) => p.copyWith(allowMapRotation: v)),
-              ),
-              ListTile(
-                leading: const Icon(Icons.key_rounded),
-                title: const Text('瓦片源与 API Key'),
-                subtitle: Text(keyCount == 0
-                    ? '可选 · 不填也能正常用地图'
-                    : '已配置 $keyCount 项'),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => _showSheet(context, const _MapKeysSheet()),
-              ),
-              const _SectionHeader('AI'),
-              ListTile(
-                leading: const Icon(Icons.smart_toy_rounded),
-                title: const Text('AI 服务'),
-                subtitle: Text((s.aiApiKey ?? '').isEmpty
-                    ? '未配置 · 旅伴对话 / 语音通话 / 规划 / 歌单'
-                    : '${s.aiModel} · 语音 ${switch (s.ttsEngine) {
-                        'volcano' => '火山引擎',
-                        'openai' => 'OpenAI 兼容',
-                        _ => '系统引擎',
-                      }}'),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => context.push('/settings/ai'),
-              ),
-              const _SectionHeader('更多'),
-              ListTile(
-                leading: const Icon(Icons.cloud_sync_rounded),
-                title: const Text('导出与导入'),
-                subtitle: const Text('本地 / WebDAV / OneDrive / FOW 兼容'),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => context.push('/backup'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.storage_rounded),
-                title: const Text('存储空间'),
-                subtitle: const Text('数据库 / 照片 / 缓存占用 · 清理不需要的数据'),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => context.push('/settings/storage'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.shield_outlined),
-                title: const Text('后台记录设置'),
-                subtitle: const Text('定位权限 / 电池豁免 — 排查"后台不记录"'),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => context.push('/permissions'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.groups_rounded),
-                title: const Text('组队配置'),
-                subtitle: const Text('传输方式 / 群组 ID / 昵称 / 共享口令'),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => context.push('/group/setup'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.info_outline_rounded),
-                title: const Text('关于 Explore Journal'),
-                subtitle: const Text('版本号 / 仓库 / 文档 / 许可证'),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => context.push('/about'),
-              ),
-              const SizedBox(height: 60),
-            ]),
-          ),
-        ],
-      )),
-    );
-  }
-
-  /// 统一的设置抽屉：M3 底部弹层，避开输入法，可滚动。
-  static Future<void> _showSheet(BuildContext context, Widget child) {
-    return showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      useSafeArea: true,
-      builder: (ctx) => Padding(
-        padding:
-            EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
-        child: child,
-      ),
-    );
-  }
-
-  void _pickColor(
-      BuildContext context, int current, Function(int) onPick) {
-    final palette = [
-      0xFF101820, 0xFF1A237E, 0xFF263238, 0xFF4A148C, 0xFF1B5E20,
-      0xFFB71C1C, 0xFFE65100, 0xFF3E2723, 0xFF000000, 0xFF37474F,
+    final onAndroid = ref.watch(deviceProvider).facts.sdk > 0;
+    final first = [
+      const SectionHeader('外观'),
+      ..._look(ref, onAndroid),
+      // 网页版只能看，不记录。
+      if (!kIsWeb) ...[const SectionHeader('记录'), _record(ref)],
+      const SectionHeader('迷雾'),
+      const FogStyleSection(),
+      const SectionHeader('地图'),
+      ..._map(context, ref),
     ];
-    showDialog<void>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('选择迷雾颜色'),
-        content: Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: palette
-              .map((c) => GestureDetector(
-                    onTap: () {
-                      onPick(c);
-                      Navigator.pop(context);
-                    },
-                    child: Container(
-                      width: 40,
-                      height: 40,
-                      decoration: BoxDecoration(
-                        color: Color(c),
-                        shape: BoxShape.circle,
-                        border: c == current
-                            ? Border.all(width: 3, color: Colors.white)
-                            : null,
+    final second = [
+      const SectionHeader('AI'),
+      _ai(context, ref),
+      const SectionHeader('更多'),
+      ..._more(context, ref, onAndroid),
+    ];
+    return Scaffold(
+      appBar: AppBar(title: const Text('设置')),
+      body: LayoutBuilder(
+        builder: (context, box) => SingleChildScrollView(
+          padding: const EdgeInsets.only(bottom: 24),
+          child: box.maxWidth < 900
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [...first, ...second])
+              : Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final column in [first, second])
+                      Expanded(
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: column),
                       ),
-                    ),
-                  ))
-              .toList(),
+                  ],
+                ),
         ),
       ),
     );
   }
+
+  static List<Widget> _look(WidgetRef ref, bool onAndroid) => [
+        _SegmentedTile<String>(
+          icon: Icons.palette_outlined,
+          title: '主题',
+          segments: const [
+            ButtonSegment(
+                value: 'light',
+                icon: Icon(Icons.wb_sunny_outlined, size: 15),
+                label: Text('轻快')),
+            ButtonSegment(
+                value: 'dark',
+                icon: Icon(Icons.nightlight_outlined, size: 15),
+                label: Text('暗黑')),
+            ButtonSegment(
+                value: 'system',
+                icon: Icon(Icons.hdr_auto_outlined, size: 15),
+                label: Text('系统')),
+          ],
+          selected: ref.watch(settingsProvider.select((s) => s.themePref)),
+          onChanged: (v) => ref
+              .read(settingsProvider.notifier)
+              .update((p) => p.copyWith(themePref: v)),
+        ),
+        if (onAndroid)
+          _SegmentedTile<UiSize>(
+            icon: Icons.format_size_rounded,
+            title: '界面大小',
+            segments: [
+              for (final u in UiSize.values)
+                ButtonSegment(
+                    value: u,
+                    label:
+                        Text(u.label, style: const TextStyle(fontSize: 12))),
+            ],
+            selected: ref.watch(deviceProvider).uiSize,
+            onChanged: ref.read(deviceProvider.notifier).setUiSize,
+          ),
+      ];
+
+  static Widget _record(WidgetRef ref) {
+    final device = ref.watch(deviceProvider);
+    // 车机有电、固定一秒定位一次，没有档位可选。
+    return device.isCar
+        ? SwitchListTile(
+            secondary: const Icon(Icons.play_circle_outline_rounded),
+            title: const Text('上车自动记录'),
+            subtitle: const Text('车机一开机就开始；手动停止后，下次上车再自动开始'),
+            value: device.autoRecord,
+            onChanged: ref.read(deviceProvider.notifier).setAutoRecord,
+          )
+        : _SegmentedTile<RecordingMode>(
+            icon: Icons.speed_rounded,
+            title: '记录模式',
+            segments: [
+              for (final m in RecordingMode.values)
+                ButtonSegment(value: m, label: Text(m.label)),
+            ],
+            selected:
+                ref.watch(settingsProvider.select((s) => s.recordingMode)),
+            onChanged: (v) => ref
+                .read(settingsProvider.notifier)
+                .update((p) => p.copyWith(recordingMode: v)),
+          );
+  }
+
+  static List<Widget> _map(BuildContext context, WidgetRef ref) {
+    final s = ref.watch(settingsProvider);
+    final n = ref.read(settingsProvider.notifier);
+    final filled = [s.customOsmTileUrl, s.ovitalTileUrl, s.amapApiKey]
+        .where((v) => (v ?? '').isNotEmpty)
+        .length;
+    final ovitalReady = normalizeTileTemplate(s.ovitalTileUrl) != null;
+    return [
+      // 四家提供商放不进一行分段选择器（窄屏必溢出），改下拉。
+      ListTile(
+        leading: const Icon(Icons.map_rounded),
+        title: const Text('地图提供商'),
+        subtitle: s.mapProvider == MapProvider.ovital && !ovitalReady
+            // 「选了奥维但没配地址，实际在用别的图源」是需注意，不是错误。
+            ? Text('奥维还没填地址，暂用 OSM 显示',
+                style: TextStyle(color: Theme.of(context).status.warning))
+            : null,
+        trailing: DropdownButton<MapProvider>(
+          value: s.mapProvider,
+          underline: const SizedBox.shrink(),
+          items: [
+            // 没填地址的奥维选了也看不到，先不列；已经选着的得留在列表里。
+            for (final p in MapProvider.values)
+              if (p != MapProvider.ovital || ovitalReady || s.mapProvider == p)
+                DropdownMenuItem(value: p, child: Text(p.label)),
+          ],
+          onChanged: (v) {
+            if (v != null) n.update((p) => p.copyWith(mapProvider: v));
+          },
+        ),
+      ),
+      SwitchListTile(
+        secondary: const Icon(Icons.screen_rotation_rounded),
+        title: const Text('允许地图旋转'),
+        subtitle: const Text('开启后可双指旋转，指南针可一键回正北'),
+        value: s.allowMapRotation,
+        onChanged: (v) => n.update((p) => p.copyWith(allowMapRotation: v)),
+      ),
+      _Entry(
+        Icons.key_rounded,
+        '地图地址与密钥',
+        Text(filled == 0 ? '可选，不填也能正常用地图' : '填了 $filled 项'),
+        () => showAppSheet<void>(
+          context: context,
+          title: '地图地址与密钥',
+          builder: (_) => const _MapKeysSheet(),
+        ),
+      ),
+    ];
+  }
+
+  static Widget _ai(BuildContext context, WidgetRef ref) {
+    final (key, model, voice) = ref.watch(settingsProvider
+        .select((s) => (s.aiApiKey ?? '', s.aiModel, s.ttsEngine)));
+    return _Entry(
+      Icons.smart_toy_rounded,
+      'AI 服务',
+      Text(key.isEmpty
+          ? '还没填密钥。旅伴聊天、语音通话、规划行程都用它'
+          : '$model · 语音 ${switch (voice) {
+              'volcano' => '火山引擎',
+              'openai' => '其他在线',
+              _ => '系统自带',
+            }}'),
+      () => context.push('/settings/ai'),
+    );
+  }
+
+  static List<Widget> _more(
+      BuildContext context, WidgetRef ref, bool onAndroid) {
+    final car = ref.watch(deviceProvider).isCar;
+    final news =
+        onAndroid ? ref.watch(updateProvider.select((u) => u.release)) : null;
+    void open(Widget page) => Navigator.of(context)
+        .push(MaterialPageRoute<void>(builder: (_) => page));
+    return [
+      if (!kIsWeb)
+        _Entry(
+          Icons.phonelink_setup_rounded,
+          car ? '从手机接收设置' : '把设置发到车机',
+          const Text('云同步、组队、图床、AI 一次搬过去，不用在车机上打字'),
+          () => open(DeviceTransferScreen(receive: car)),
+        ),
+      _Entry(
+        Icons.cloud_sync_rounded,
+        '同步与备份',
+        const Text('几台设备互相补齐，导出留底，和世界迷雾互通'),
+        () => context.push('/backup'),
+      ),
+      _Entry(
+        Icons.image_outlined,
+        '手账图床',
+        const Text('把手账照片传到自己的图床，换设备也能看'),
+        () => context.push('/imghost'),
+      ),
+      _Entry(
+        Icons.storage_rounded,
+        '存储空间',
+        const Text('看看占了多少地方，清掉用不着的'),
+        () => context.push('/settings/storage'),
+      ),
+      if (onAndroid) ...[
+        _Entry(
+          Icons.shield_outlined,
+          '后台记录设置',
+          Text(car ? '定位权限、允许后台运行' : '切到后台就不记了？看看这几项开了没有'),
+          () => context.push('/permissions'),
+        ),
+        _Entry(
+          Icons.perm_device_information_rounded,
+          '设备信息',
+          const Text('屏幕、定位、记录是否正常，可复制给开发者'),
+          () => open(const DeviceScreen()),
+        ),
+        _Entry(
+          Icons.system_update_rounded,
+          '更新',
+          news == null
+              ? const Text('看看有没有新版本，直接在这里装')
+              : Text('有新版本 ${news.version}',
+                  style:
+                      TextStyle(color: Theme.of(context).colorScheme.primary)),
+          () => open(const UpdateScreen()),
+        ),
+      ],
+      _Entry(
+        Icons.info_outline_rounded,
+        '关于',
+        const Text('版本、源代码、文档、许可证'),
+        () => context.push('/about'),
+      ),
+      if (ref.watch(settingsProvider.select((s) => s.debugMode)))
+        _Entry(Icons.bug_report_outlined, '调试面板', null,
+            () => context.push('/debug')),
+    ];
+  }
 }
 
-class _SectionHeader extends StatelessWidget {
+/// 点了去另一页的一行。
+class _Entry extends StatelessWidget {
+  const _Entry(this.icon, this.title, this.subtitle, this.onTap);
+  final IconData icon;
   final String title;
-  const _SectionHeader(this.title);
+  final Widget? subtitle;
+  final VoidCallback onTap;
+
   @override
-  Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
-        child: Text(title,
-            style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                color: Theme.of(context).colorScheme.primary,
-                fontWeight: FontWeight.bold,
-                letterSpacing: 0.5)),
+  Widget build(BuildContext context) => ListTile(
+        leading: Icon(icon),
+        title: Text(title),
+        subtitle: subtitle,
+        trailing: const Icon(Icons.chevron_right_rounded),
+        onTap: onTap,
       );
 }
 
@@ -297,9 +306,12 @@ class _SegmentedTile<T> extends StatelessWidget {
         title: Text(title),
         trailing: SegmentedButton<T>(
           style: const ButtonStyle(
-            visualDensity: VisualDensity.compact,
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            padding:
+                WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 8)),
+            textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 12)),
           ),
+          // 四档再带上勾，窄屏手机放不下。
+          showSelectedIcon: segments.length < 4,
           segments: segments,
           selected: {selected},
           onSelectionChanged: (v) => onChanged(v.first),
@@ -307,190 +319,7 @@ class _SegmentedTile<T> extends StatelessWidget {
       );
 }
 
-/// 滑杆行：标题与当前值同一行（值用主色徽标），滑杆紧贴其下 ——
-/// 三个滑杆共用同一套版式，形成节奏。
-class _SliderTile extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String? subtitle;
-  final String valueLabel;
-  final double value;
-  final double min;
-  final double max;
-  final int divisions;
-  final ValueChanged<double> onChanged;
-  const _SliderTile({
-    required this.icon,
-    required this.title,
-    this.subtitle,
-    required this.valueLabel,
-    required this.value,
-    required this.min,
-    required this.max,
-    required this.divisions,
-    required this.onChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(icon, size: 22, color: cs.onSurfaceVariant),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(title, style: const TextStyle(fontSize: 15)),
-                    if (subtitle != null)
-                      Text(subtitle!,
-                          style: TextStyle(
-                              fontSize: 11.5, color: cs.onSurfaceVariant)),
-                  ],
-                ),
-              ),
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                decoration: BoxDecoration(
-                  color: cs.secondaryContainer,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Text(valueLabel,
-                    style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: cs.onSecondaryContainer)),
-              ),
-            ],
-          ),
-          Slider(
-            value: value,
-            min: min,
-            max: max,
-            divisions: divisions,
-            onChanged: onChanged,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ColorDot extends StatelessWidget {
-  final Color color;
-  const _ColorDot({required this.color});
-  @override
-  Widget build(BuildContext context) => Container(
-        width: 32,
-        height: 32,
-        decoration: BoxDecoration(
-          color: color,
-          shape: BoxShape.circle,
-          border: Border.all(
-              color: Theme.of(context)
-                  .colorScheme
-                  .outline
-                  .withValues(alpha: 0.3),
-              width: 1.5),
-        ),
-      );
-}
-
-/// 抽屉里的即存文本框：输入即写入设置（与备份页同模式），无需保存按钮。
-class _SheetField extends StatefulWidget {
-  final IconData icon;
-  final String label;
-  final String value;
-  final ValueChanged<String> onChanged;
-  final String? hint;
-  final bool obscure;
-  const _SheetField(this.icon, this.label, this.value, this.onChanged,
-      {this.hint, this.obscure = false});
-  @override
-  State<_SheetField> createState() => _SheetFieldState();
-}
-
-class _SheetFieldState extends State<_SheetField> {
-  late final TextEditingController _ctrl =
-      TextEditingController(text: widget.value);
-  late bool _obscured = widget.obscure;
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 6, 20, 6),
-      child: TextField(
-        controller: _ctrl,
-        obscureText: _obscured,
-        decoration: InputDecoration(
-          prefixIcon: Icon(widget.icon, size: 18),
-          labelText: widget.label,
-          hintText: widget.hint,
-          isDense: true,
-          border: const OutlineInputBorder(),
-          suffixIcon: widget.obscure
-              ? IconButton(
-                  icon: Icon(
-                      _obscured
-                          ? Icons.visibility_off_rounded
-                          : Icons.visibility_rounded,
-                      size: 18),
-                  onPressed: () => setState(() => _obscured = !_obscured),
-                )
-              : null,
-        ),
-        onChanged: widget.onChanged,
-      ),
-    );
-  }
-}
-
-class _SheetTitle extends StatelessWidget {
-  final String title;
-  final String? note;
-  const _SheetTitle(this.title, {this.note});
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(title,
-              style: Theme.of(context)
-                  .textTheme
-                  .titleMedium
-                  ?.copyWith(fontWeight: FontWeight.w700)),
-          if (note != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text(note!,
-                  style: TextStyle(
-                      fontSize: 12,
-                      height: 1.5,
-                      color: cs.onSurfaceVariant)),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 瓦片源 / API Key 抽屉 —— 原设置页的说明卡 + 三个字段合并至此。
+/// 各底图的地址与密钥。全是可选项，所以收在弹层里。
 class _MapKeysSheet extends ConsumerWidget {
   const _MapKeysSheet();
 
@@ -498,62 +327,53 @@ class _MapKeysSheet extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final s = ref.watch(settingsProvider);
     final n = ref.read(settingsProvider.notifier);
-    return SingleChildScrollView(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const _SheetTitle(
-            '瓦片源与 API Key',
-            note: '高德 / Google 的栅格瓦片是公共直连，不填 Key 也能正常显示地图。'
-                'Key 只用于离线缓存配额、地名搜索与 POI 检索。\n'
-                'tile.openstreetmap.org 国内访问常超时，建议用高德或填一个国内可达的 OSM 镜像。\n'
-                '奥维没有公开瓦片服务：在奥维 PC 版「系统设置 → 高级 → 第三方接口 → Web 接口」'
-                '启用 HTTP 瓦块服务后，把它的地址填到下面（{z}/{x}/{y} 或奥维的 {\$z}/{\$x}/{\$y} 都行）。',
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 10),
+          child: Text(
+            '不填也能正常看地图，高德密钥用来搜地名、给到过的地方起名。\n'
+            'OpenStreetMap 在国内常打不开，可以填一个能访问的镜像。\n'
+            '奥维要先在电脑版「系统设置 → 高级 → 第三方接口 → Web 接口」里'
+            '打开瓦块服务，再把它给的地址粘到下面。',
+            style: TextStyle(
+                fontSize: 12,
+                height: 1.5,
+                color: Theme.of(context).colorScheme.onSurfaceVariant),
           ),
-          _SheetField(
-            Icons.link_rounded,
-            'OSM 瓦片自定义 URL',
-            s.customOsmTileUrl ?? '',
-            (v) => n.update((p) => p.copyWith(customOsmTileUrl: v)),
-            hint: '留空用默认；占位符 {z}/{x}/{y}',
-          ),
-          _SheetField(
-            Icons.link_rounded,
-            '奥维 WEB 瓦片服务 URL',
-            s.ovitalTileUrl ?? '',
-            (v) => n.update((p) => p.copyWith(ovitalTileUrl: v)),
-            hint: 'http://192.168.1.2:9999/getomap_202_{z}_{x}_{y}_0_0.png',
-          ),
-          SwitchListTile(
-            secondary: const Icon(Icons.gps_fixed_rounded),
-            title: const Text('奥维瓦片为 GCJ-02'),
-            subtitle: const Text('大陆境内底图默认开；接 WGS-84 源时关掉，否则轨迹偏移'),
-            value: s.ovitalGcj02,
-            onChanged: (v) => n.update((p) => p.copyWith(ovitalGcj02: v)),
-          ),
-          _SheetField(
-            Icons.key_rounded,
-            '高德 API Key',
-            s.amapApiKey ?? '',
-            (v) => n.update((p) => p.copyWith(amapApiKey: v)),
-            hint: '可选，用于地名搜索 / POI',
-            obscure: true,
-          ),
-          _SheetField(
-            Icons.key_rounded,
-            'Google Maps API Key',
-            s.googleMapKey ?? '',
-            (v) => n.update((p) => p.copyWith(googleMapKey: v)),
-            hint: '可选',
-            obscure: true,
-          ),
-          const SizedBox(height: 20),
-        ],
-      ),
+        ),
+        SettingField(
+          'OpenStreetMap 镜像地址',
+          s.customOsmTileUrl,
+          (p, v) => p.copyWith(customOsmTileUrl: v),
+          icon: Icons.link_rounded,
+          hint: 'https://…/{z}/{x}/{y}.png',
+        ),
+        SettingField(
+          '奥维地图地址',
+          s.ovitalTileUrl,
+          (p, v) => p.copyWith(ovitalTileUrl: v),
+          icon: Icons.link_rounded,
+          hint: 'http://192.168.1.2:9999/getomap_202_{z}_{x}_{y}_0_0.png',
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.gps_fixed_rounded),
+          title: const Text('奥维用国内坐标'),
+          subtitle: const Text('奥维底图和轨迹对不上时，切换这个开关'),
+          value: s.ovitalGcj02,
+          onChanged: (v) => n.update((p) => p.copyWith(ovitalGcj02: v)),
+        ),
+        SettingField(
+          '高德密钥',
+          s.amapApiKey,
+          (p, v) => p.copyWith(amapApiKey: v),
+          icon: Icons.key_rounded,
+          hint: '可选，用来搜地名',
+          secret: true,
+        ),
+        const SizedBox(height: 20),
+      ],
     );
   }
 }
-
-// （原 AI 服务抽屉已升级为独立页面 → lib/ui/settings/ai_settings_screen.dart，
-//  路由 /settings/ai。地图页旅伴卡片的 ⚙ 也直达那里。）

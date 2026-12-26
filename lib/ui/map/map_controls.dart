@@ -1,87 +1,27 @@
-// 从 map_screen.dart 拆出（纯搬迁，无行为改动）。
-// 地图浮层控件：胶囊、圆形按钮、图层选择、信号与指北。
+// 地图浮层控件：方按钮、图层胶囊与弹层、信号读数、指北、编辑面板。
 part of 'map_screen.dart';
-
-class _MapChip extends StatelessWidget {
-  final IconData icon;
-  final String? label;
-
-  /// 读屏标签。这排胶囊大多只有一个图标，有 label 的那颗也只写着「高德」这类
-  /// 缩写——两种都听不出按下去会发生什么，所以标签必填，且要说清当前状态 +
-  /// 点按后的动作。
-  final String semanticLabel;
-  final VoidCallback onTap;
-  final VoidCallback? onLongPress;
-
-  /// 长按动作的读屏提示（只有热图胶囊有长按）。
-  final String? longPressHint;
-  const _MapChip({
-    required this.icon,
-    this.label,
-    required this.semanticLabel,
-    required this.onTap,
-    this.onLongPress,
-    this.longPressHint,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(right: 4),
-      child: Semantics(
-        button: true,
-        label: semanticLabel,
-        onLongPressHint: longPressHint,
-        child: Material(
-          color: MapChrome.glass,
-          borderRadius: BorderRadius.circular(4),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(4),
-            onTap: onTap,
-            onLongPress: onLongPress,
-            // 图标与缩写是画面；语义已由外层给全，别让「高德」再被读一遍。
-            child: ExcludeSemantics(
-              child: Padding(
-                padding: EdgeInsets.symmetric(
-                    horizontal: label != null ? 10 : 8, vertical: 6),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(icon, size: 18, color: MapChrome.onChrome),
-                    if (label != null) ...[
-                      const SizedBox(width: 4),
-                      Text(label!,
-                          style: const TextStyle(
-                              color: MapChrome.onChrome,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600)),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
 
 class _MapFab extends StatelessWidget {
   final IconData icon;
 
-  /// 读屏标签。右侧这一列全是纯图标按钮，标签是 TalkBack 唯一的信息来源，
-  /// 所以必填；同一颗按钮在不同状态下该给不同的话（如擦除的开/关）。
+  /// 读屏标签。地图上全是纯图标按钮，标签是 TalkBack 唯一的信息来源，所以必填；
+  /// 同一颗按钮在不同状态下该给不同的话（如夜间配色的开/关）。
   final String semanticLabel;
   final bool active;
   final Color? activeColor;
   final VoidCallback onTap;
+
+  /// 长按的动作与它的读屏提示（只有热图那颗有）。
+  final VoidCallback? onLongPress;
+  final String? longPressHint;
   const _MapFab({
     required this.icon,
     required this.semanticLabel,
     this.active = false,
     this.activeColor,
     required this.onTap,
+    this.onLongPress,
+    this.longPressHint,
   });
 
   @override
@@ -94,9 +34,13 @@ class _MapFab extends StatelessWidget {
     return Tooltip(
       message: semanticLabel,
       excludeFromSemantics: true,
+      // 有长按动作的那颗，提示改由悬停触发，别抢了长按。
+      triggerMode:
+          onLongPress == null ? null : TooltipTriggerMode.manual,
       child: Semantics(
         button: true,
         label: semanticLabel,
+        onLongPressHint: longPressHint,
         child: Material(
           elevation: 3,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
@@ -104,12 +48,11 @@ class _MapFab extends StatelessWidget {
           child: InkWell(
             borderRadius: BorderRadius.circular(6),
             onTap: onTap,
+            onLongPress: onLongPress,
             child: SizedBox(
-              // 48×48：Material 无障碍下限，也是 PRODUCT.md 写明的目标（原先
-              // 44 差 4dp）。图标仍是 20，视觉重量几乎没变。
               width: 48,
               height: 48,
-              child: Icon(icon, color: MapChrome.onChrome, size: 20),
+              child: Icon(icon, color: MapChrome.onChrome, size: 22),
             ),
           ),
         ),
@@ -118,101 +61,65 @@ class _MapFab extends StatelessWidget {
   }
 }
 
-/// Rebuild-limiter for camera-scaled layers: subscribes to the camera (so its
-/// own build runs per frame) but only re-runs [builder] — and thus rebuilds
-/// the child subtree — when the zoom crosses a 1/[buckets] step. Pan and
-/// sub-bucket zoom return the cached child untouched.
-class _ZoomBucketed extends StatefulWidget {
-  final int buckets;
-  final Widget Function(BuildContext, double zoomBucket) builder;
-  const _ZoomBucketed({required this.buckets, required this.builder});
+/// 左上的图层胶囊：显示正在记录的图层，点开选图层、开关显示。
+class _LayerChip extends ConsumerWidget {
+  const _LayerChip();
 
   @override
-  State<_ZoomBucketed> createState() => _ZoomBucketedState();
-}
-
-class _ZoomBucketedState extends State<_ZoomBucketed> {
-  double? _bucket;
-  Widget? _cached;
-
-  @override
-  Widget build(BuildContext context) {
-    final z = MapCamera.of(context).zoom;
-    final b = (z * widget.buckets).round() / widget.buckets;
-    if (b != _bucket || _cached == null) {
-      _bucket = b;
-      _cached = widget.builder(context, b);
-    }
-    return _cached!;
-  }
-}
-
-/// Small chip on the top-left of the map. Shows the active layer's name
-/// and color, and pops a menu of all layers — tap to set active, eye icon
-/// to toggle visibility, "管理…" to jump to the layers screen.
-class _LayerChip extends StatelessWidget {
-  final int activeId;
-  final List<db_t.TrackLayer> layers;
-  final ValueChanged<int> onSelectActive;
-  final ValueChanged<db_t.TrackLayer> onToggleVisible;
-  final VoidCallback onManage;
-  const _LayerChip({
-    required this.activeId,
-    required this.layers,
-    required this.onSelectActive,
-    required this.onToggleVisible,
-    required this.onManage,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    // Bail with a neutral placeholder if layers haven't loaded yet.
-    if (layers.isEmpty) {
-      return const SizedBox.shrink();
-    }
-    final active = layers.firstWhere(
-      (l) => l.id == activeId,
-      orElse: () => layers.first,
-    );
+  Widget build(BuildContext context, WidgetRef ref) {
+    final layers = ref.watch(layersProvider).value ?? const [];
+    if (layers.isEmpty) return const SizedBox.shrink();
+    final activeId = ref.watch(effectiveActiveLayerIdProvider);
+    final active = layers.firstWhere((l) => l.id == activeId,
+        orElse: () => layers.first);
     return Semantics(
       button: true,
-      // 色块 + 名字 + 下拉箭头，读屏只看得到名字；说清这是「活动图层」以及点
-      // 按会打开图层菜单，否则一个孤零零的图层名毫无意义。
-      label: '活动图层：${active.name}，点按打开图层菜单',
+      // 读屏只看得到一个孤零零的图层名，得说清这是什么、点了会怎样。
+      label: '记录到图层：${active.name}，点按切换图层',
       child: Material(
         elevation: 3,
         color: MapChrome.panel,
-        borderRadius: BorderRadius.circular(4),
+        borderRadius: BorderRadius.circular(6),
         child: InkWell(
-          borderRadius: BorderRadius.circular(4),
-          onTap: () => _showMenu(context),
+          borderRadius: BorderRadius.circular(6),
+          onTap: () => _showLayerSheet(context),
           child: ExcludeSemantics(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(10, 6, 12, 6),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // 像素方块色标（图层颜色钥匙），与首页分组色标同语言。
-                  Container(
-                    width: 10,
-                    height: 10,
-                    decoration: BoxDecoration(
-                      color: Color(active.colorValue),
-                      border:
-                          Border.all(color: MapChrome.chromeBorder, width: 1),
+            child: SizedBox(
+              height: 48,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // 像素方块色标，与「更多」页的分组色标同语言。
+                    Container(
+                      width: 10,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        color: Color(active.colorValue),
+                        border:
+                            Border.all(color: MapChrome.chromeBorder, width: 1),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    active.name,
-                    style: const TextStyle(
-                        color: MapChrome.onChrome,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600),
-                  ),
-                  const Icon(Icons.expand_more_rounded,
-                      color: MapChrome.onChrome, size: 16),
-                ],
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 112),
+                        child: Text(
+                          active.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: MapChrome.onChrome,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ),
+                    const Icon(Icons.expand_more_rounded,
+                        color: MapChrome.onChrome, size: 18),
+                  ],
+                ),
               ),
             ),
           ),
@@ -220,192 +127,152 @@ class _LayerChip extends StatelessWidget {
       ),
     );
   }
+}
 
-  Future<void> _showMenu(BuildContext context) async {
-    showModalBottomSheet<void>(
+void _showLayerSheet(BuildContext context) => showAppSheet<void>(
       context: context,
-      useRootNavigator: true,
-      // The sheet is a separate route built ONCE; a plain snapshot of `layers`
-      // never repaints when the eye toggles the DB. Watch the providers here so
-      // the visibility icon (and the ★ active marker) flip live on tap.
-      builder: (sheetCtx) => Consumer(
-        builder: (ctx, ref, _) {
-          final liveLayers = ref.watch(layersProvider).value ?? layers;
-          final liveActive = ref.watch(effectiveActiveLayerIdProvider);
-          return SafeArea(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                  child: Row(children: [
-                    const Text('图层',
-                        style: TextStyle(fontWeight: FontWeight.w700)),
-                    const Spacer(),
-                    TextButton.icon(
-                      icon: const Icon(Icons.tune_rounded, size: 16),
-                      label: const Text('管理…'),
-                      onPressed: () {
-                        Navigator.pop(sheetCtx);
-                        onManage();
-                      },
-                    ),
-                  ]),
-                ),
-                const Divider(height: 1),
-                // Scrollable + height-capped: with many layers (e.g. after a
-                // multi-layer import / recovery) a plain Column overflowed the
-                // sheet ("RenderFlex overflowed by 463 pixels").
-                Flexible(
-                  child: ListView(
-                    shrinkWrap: true,
-                    children: [
-                      for (final l in liveLayers)
-                        ListTile(
-                          leading: Container(
-                            width: 16,
-                            height: 16,
-                            decoration: BoxDecoration(
-                              color: Color(l.colorValue),
-                              shape: BoxShape.circle,
-                              border: Border.all(color: MapChrome.shadow),
-                            ),
-                          ),
-                          title: Text(l.name,
-                              style: TextStyle(
-                                  fontWeight: l.id == liveActive
-                                      ? FontWeight.w700
-                                      : FontWeight.w500)),
-                          subtitle: Text(l.id == liveActive ? '★ 当前活动图层' : ''),
-                          trailing: IconButton(
-                            icon: Icon(l.visible
-                                ? Icons.visibility
-                                : Icons.visibility_off_outlined),
-                            onPressed: () {
-                              onToggleVisible(l);
-                            },
-                          ),
-                          onTap: () {
-                            onSelectActive(l.id);
-                            Navigator.pop(sheetCtx);
-                          },
-                        ),
-                    ],
-                  ),
-                ),
-              ],
+      title: '图层',
+      builder: (_) => const _LayerSheet(),
+    );
+
+/// 点一层就记到那一层；右边的眼睛管显不显示。手账气泡的总开关也在这里。
+class _LayerSheet extends ConsumerWidget {
+  const _LayerSheet();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final layers = ref.watch(layersProvider).value ?? const [];
+    final activeId = ref.watch(effectiveActiveLayerIdProvider);
+    final pins = ref.watch(_pinFilterProvider);
+    return Column(
+      children: [
+        for (final l in layers)
+          ListTile(
+            leading: Container(
+              width: 16,
+              height: 16,
+              decoration: BoxDecoration(
+                color: Color(l.colorValue),
+                shape: BoxShape.circle,
+                border: Border.all(color: MapChrome.shadow),
+              ),
             ),
-          );
-        },
-      ),
+            title: Text(l.name),
+            subtitle: l.id == activeId ? const Text('正在记录到这一层') : null,
+            selected: l.id == activeId,
+            trailing: IconButton(
+              tooltip: l.visible ? '隐藏 ${l.name}' : '显示 ${l.name}',
+              icon: Icon(l.visible
+                  ? Icons.visibility
+                  : Icons.visibility_off_outlined),
+              onPressed: () async {
+                // copyWith 保住这一层自己的样式，新建一行会把它们清空。
+                await ref
+                    .read(dbProvider)
+                    .updateLayer(l.copyWith(visible: !l.visible));
+                ref.read(fogRefreshProvider.notifier).state++;
+              },
+            ),
+            onTap: () {
+              ref.read(activeLayerProvider.notifier).select(l);
+              Navigator.pop(context);
+            },
+          ),
+        const Divider(height: 1),
+        SwitchListTile(
+          secondary: const Icon(Icons.push_pin_outlined),
+          title: const Text('手账气泡'),
+          subtitle: !pins.all && pins.ids.isNotEmpty
+              ? Text('单独藏了 ${pins.ids.length} 个，关掉再打开就全回来')
+              : null,
+          value: !pins.all,
+          onChanged: (on) => ref.read(_pinFilterProvider.notifier).state =
+              (all: !on, ids: const {}),
+        ),
+        ListTile(
+          leading: const Icon(Icons.tune_rounded),
+          title: const Text('管理图层'),
+          subtitle: const Text('新建、改颜色、合并、导出'),
+          trailing: const Icon(Icons.chevron_right_rounded),
+          onTap: () {
+            Navigator.pop(context);
+            context.push('/layers');
+          },
+        ),
+        const SizedBox(height: 8),
+      ],
     );
   }
 }
-/// cached FutureBuilder so panning the map doesn't re-hit the DB.
 
-/// 精度（米）→ 信号档位：0 = 完全没有定位，1..4 = 弱 → 强。
+/// 信号档位：0 是没有定位，1 到 4 从弱到强。
 ///
-/// Signal strength depends ONLY on whether the GPS can produce a fix and how
-/// accurate that fix is — NOT on how recently the position changed (见
-/// [_SignalChipState] 的长注释）。抽成公开函数是因为 [_SignalChip] 与
-/// [gpsSignalSemanticLabel] 都要用它，同一套阈值不能有两份；同时也让
-/// widget test 直接测得到（部件本身是库私有的）。
-int gpsSignalBars({double? accuracyMeters, DateTime? reportedAt}) {
-  if (reportedAt == null) return 0;
-  final acc = accuracyMeters ?? 9999;
+/// 只看有没有定位、精度多少，**不看多久没更新**：人停着不动就不会有新点，不等于没信号。
+int gpsSignalBars(UserFix? fix) {
+  if (fix == null) return 0;
+  final acc = fix.accuracy;
+  if (acc == null) return 3; // 有位置，但设备不报精度
   if (acc <= 10) return 4;
   if (acc <= 30) return 3;
   if (acc <= 80) return 2;
   return 1;
 }
 
-/// GPS 读数的语义标签：把「四根格子 + ±24 m」翻成一句人话。读屏用户数不了
-/// 格子，所以说的是信号质量与精度，而不是「4 格」。
-String gpsSignalSemanticLabel({double? accuracyMeters, DateTime? reportedAt}) {
-  final bars =
-      gpsSignalBars(accuracyMeters: accuracyMeters, reportedAt: reportedAt);
-  if (bars == 0) return 'GPS 无定位';
+/// 把「四根格子 + ±24 m」说成一句人话：读屏用户数不了格子。
+String gpsSignalSemanticLabel(UserFix? fix) {
+  if (fix == null) return 'GPS 无定位';
+  final acc = fix.accuracy;
+  if (acc == null) return 'GPS 已定位';
   const words = ['', '信号弱', '信号一般', '信号良好', '信号强'];
-  final acc = accuracyMeters ?? 9999;
-  return 'GPS ${words[bars]}，精度正负 ${acc.toStringAsFixed(0)} 米';
+  return 'GPS ${words[gpsSignalBars(fix)]}，精度正负 ${acc.toStringAsFixed(0)} 米';
 }
 
-/// Live GPS signal indicator. Shows fix quality + accuracy distance,
-/// or a clear "no fix" state when the OS hasn't reported anything
-/// recently. Users would otherwise have no idea why the trail isn't
-/// moving — especially indoors where the OS silently stops reporting.
-class _SignalChip extends StatefulWidget {
-  final double? accuracyMeters;
-  final DateTime? reportedAt;
-  const _SignalChip({required this.accuracyMeters, required this.reportedAt});
-  @override
-  State<_SignalChip> createState() => _SignalChipState();
-}
-
-class _SignalChipState extends State<_SignalChip> {
-  /// Map the LAST KNOWN fix accuracy to "bars" (1-4) + colour.
-  ///
-  /// Signal strength depends ONLY on whether the GPS can produce a fix and
-  /// how accurate that fix is — NOT on how recently the position changed.
-  /// A stationary user (or one whose distanceFilter suppresses identical
-  /// updates) still has a perfectly good fix, so we no longer downgrade to
-  /// "信号弱" just because no fresh sample arrived. "No fix at all" is the
-  /// only no-signal state, and that's keyed off [reportedAt] being null.
-  ({int bars, Color color, String label}) _classify() {
-    // 阈值只有 gpsSignalBars 一份（语义标签走的也是它），这里只负责把档位映射
-    // 成颜色与短标签。
-    final bars = gpsSignalBars(
-        accuracyMeters: widget.accuracyMeters, reportedAt: widget.reportedAt);
-    if (bars == 0) {
-      return (bars: 0, color: MapChrome.onChromeMuted, label: '无定位');
-    }
-    const short = ['', '弱', '一般', '良好', '强'];
-    final acc = widget.accuracyMeters ?? 9999;
-    return (
-      bars: bars,
-      color: MapChrome.signalRamp[bars - 1],
-      label: '${short[bars]} · ±${acc.toStringAsFixed(0)} m'
-    );
-  }
+/// GPS 读数。室内系统会悄悄停报，没有它用户不知道轨迹为什么不动。
+class _SignalChip extends StatelessWidget {
+  final UserFix? fix;
+  const _SignalChip({required this.fix});
 
   @override
   Widget build(BuildContext context) {
-    final s = _classify();
-    // 这是个读数，不是按钮：给一句完整的话，格子与「良好 · ±24 m」这种缩写
-    // 全部排除在语义外。
+    final bars = gpsSignalBars(fix);
+    final color =
+        bars == 0 ? MapChrome.onChromeMuted : MapChrome.signalRamp[bars - 1];
+    final acc = fix?.accuracy;
+    // 这是个读数，不是按钮：整句话由外层给，格子与缩写都排除在语义外。
     return Semantics(
-      label: gpsSignalSemanticLabel(
-          accuracyMeters: widget.accuracyMeters,
-          reportedAt: widget.reportedAt),
+      label: gpsSignalSemanticLabel(fix),
       excludeSemantics: true,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
           color: MapChrome.readout,
           borderRadius: BorderRadius.circular(4),
-          border: Border.all(color: s.color.withValues(alpha: 0.6), width: 1),
+          border: Border.all(color: color.withValues(alpha: 0.6), width: 1),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            // Four ascending bars; lit ones use the level colour.
             for (int i = 1; i <= 4; i++)
               Container(
                 width: 3,
                 height: 4.0 + i * 2.5,
                 margin: const EdgeInsets.symmetric(horizontal: 1),
                 decoration: BoxDecoration(
-                  color: i <= s.bars
-                      ? s.color
+                  color: i <= bars
+                      ? color
                       : MapChrome.onChrome.withValues(alpha: 0.18),
                   borderRadius: BorderRadius.circular(1),
                 ),
               ),
             const SizedBox(width: 8),
             Text(
-              s.label,
+              fix == null
+                  ? '无定位'
+                  : acc == null
+                      ? '已定位'
+                      : '±${acc.toStringAsFixed(0)} m',
               style: TextStyle(
-                  color: s.color, fontSize: 11.5, fontWeight: FontWeight.w600),
+                  color: color, fontSize: 12, fontWeight: FontWeight.w600),
             ),
           ],
         ),
@@ -414,48 +281,110 @@ class _SignalChipState extends State<_SignalChip> {
   }
 }
 
-/// Tiny circular compass — only shown when the map's been rotated
-/// off-north. Tapping snaps the camera back to north-up.
-class _CompassChip extends StatelessWidget {
+/// 指北针，地图转过之后才出现，点一下回正北。
+class _CompassButton extends StatelessWidget {
   final double bearingDeg;
   final VoidCallback onTap;
-  const _CompassChip({required this.bearingDeg, required this.onTap});
+  const _CompassButton({required this.bearingDeg, required this.onTap});
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(left: 4),
-      child: Tooltip(
-        message: '回正北',
-        // 同一句话已由下面的 Semantics 给出（还多带了当前角度），tooltip 再进
-        // 语义树只会被念第二遍。
-        excludeFromSemantics: true,
-        child: Semantics(
-          button: true,
-          label: '回正北，当前地图已旋转 ${bearingDeg.abs().round()} 度',
-          child: Material(
-            color: MapChrome.readout,
-            shape: const CircleBorder(),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: onTap,
-              customBorder: const CircleBorder(),
-              child: SizedBox(
-                width: 32,
-                height: 32,
-                child: Transform.rotate(
-                  // flutter_map's `rotation` is degrees CCW; the compass
-                  // needle should point to true north, which is opposite
-                  // the camera rotation.
-                  angle: -bearingDeg * math.pi / 180.0,
-                  child: const Icon(
-                    Icons.navigation_rounded,
-                    color: MapChrome.compassNeedle,
-                    size: 18,
-                  ),
-                ),
-              ),
+    return Semantics(
+      button: true,
+      label: '回正北，当前地图已旋转 ${bearingDeg.abs().round()} 度',
+      child: Material(
+        elevation: 3,
+        color: MapChrome.panel,
+        shape: const CircleBorder(),
+        child: InkWell(
+          onTap: onTap,
+          customBorder: const CircleBorder(),
+          child: SizedBox(
+            width: 48,
+            height: 48,
+            child: Transform.rotate(
+              // flutter_map 的旋转角是逆时针，指针要指向真正的北。
+              angle: -bearingDeg * math.pi / 180.0,
+              child: const Icon(Icons.navigation_rounded,
+                  color: MapChrome.compassNeedle, size: 22),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 编辑足迹的面板：先选擦还是补，再定笔刷大小，然后点地图。
+///
+/// 擦是把走过的痕迹去掉（迷雾重新盖上），补是点亮一块（没带手机走过的地方）。
+class _EditPanel extends StatelessWidget {
+  final _EditMode mode;
+  final double radius;
+  final ValueChanged<_EditMode> onMode;
+  final ValueChanged<double> onRadius;
+  const _EditPanel({
+    required this.mode,
+    required this.radius,
+    required this.onMode,
+    required this.onRadius,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final erase = mode == _EditMode.erase;
+    // 浮在地图影像上、里面是白字，所以用固定的浮层色而不是主题色。
+    final color = erase ? MapChrome.toastDanger : MapChrome.brandDeep;
+    return Material(
+      color: color.withValues(alpha: 0.92),
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                for (final (m, label) in const [
+                  (_EditMode.erase, '擦掉足迹'),
+                  (_EditMode.add, '补上足迹'),
+                ])
+                  Expanded(
+                    child: TextButton(
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 48),
+                        foregroundColor: MapChrome.onChrome,
+                        backgroundColor: m == mode
+                            ? Colors.black.withValues(alpha: 0.28)
+                            : Colors.transparent,
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(4)),
+                      ),
+                      onPressed: () => onMode(m),
+                      child: Text(label),
+                    ),
+                  ),
+              ],
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Slider(
+                    value: radius,
+                    min: 10,
+                    max: 200,
+                    divisions: 19,
+                    activeColor: MapChrome.onChrome,
+                    inactiveColor: MapChrome.onChrome.withValues(alpha: 0.3),
+                    semanticFormatterCallback: (v) => '半径 ${v.round()} 米',
+                    onChanged: onRadius,
+                  ),
+                ),
+                Text('半径 ${radius.round()} 米',
+                    style: const TextStyle(
+                        color: MapChrome.onChrome, fontSize: 13)),
+              ],
+            ),
+          ],
         ),
       ),
     );

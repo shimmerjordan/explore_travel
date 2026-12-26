@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-void initPlatform() {
+void initPlatform({required bool car}) {
   // No foreground task / background location on web.
 }
 

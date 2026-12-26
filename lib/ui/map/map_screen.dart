@@ -1,40 +1,46 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart'
+    show FlutterForegroundTask;
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:geolocator/geolocator.dart';
 import 'package:go_router/go_router.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../app/providers.dart';
-import '../../core/geo_math.dart' show haversineMeters;
-import '../../core/journal_content.dart' show quillToPreview;
-import '../../core/prefs.dart' show AppSettings, PeerOverrideX, personOf;
 import '../../app/recording_controller.dart';
-import '../../data/db/database.dart' as db_t show JournalEntry, TrackLayer;
+import '../../core/geo_math.dart' show haversineMeters;
+import '../../core/journal_content.dart';
+import '../../core/prefs.dart' show AppSettings, PeerOverrideX, personOf;
+import '../../data/db/database.dart' as db_t
+    show JournalEntry, JournalSpot, TrackLayer;
 import '../../models/models.dart';
 import '../../services/geo/coord_converter.dart';
+import '../../services/group/group_session.dart' show GroupPhase;
 import '../../services/heat/heat3d_camera.dart';
 import '../../services/heat/heat_source.dart';
-import '../../services/map/fog_tile_layer.dart';
 import '../../services/location/track_link.dart';
+import '../../services/map/fog_tile_layer.dart';
 import '../../services/map/tile_providers.dart';
-import '../common/format.dart' show fmtClock, fmtRelativeTime;
+import '../common/adaptive.dart';
+import '../common/confirm.dart';
+import '../common/format.dart';
+import '../common/journal_image.dart';
+import '../common/location_help.dart';
+import '../common/map_chrome.dart';
 import '../common/pixel.dart';
 import '../common/trail_lines.dart';
 import '../common/user_avatar.dart';
+import '../companion/companion_card.dart';
 import '../heat/heat_style_sheet.dart';
 import '../heat/heat_tilt_screen.dart';
-import '../companion/companion_card.dart';
 import '../journal/journal_page.dart' as journal_ui;
-import '../import/track_import_flow.dart';
 import '../widgets/top_toast.dart';
-import '../common/journal_image.dart';
-import '../common/map_chrome.dart';
+import 'globe_gesture.dart';
+import 'map_location.dart';
 import 'profile_sheet.dart';
 
 part 'map_sim_panel.dart';
@@ -42,7 +48,9 @@ part 'map_markers.dart';
 part 'map_controls.dart';
 part 'map_journal_pins.dart';
 part 'map_nav_bar.dart';
+part 'map_nearby_sheet.dart';
 part 'map_peers.dart';
+part 'map_pins_layer.dart';
 
 /// 地图页订阅的路由观察者，由 main.dart 挂到 GoRouter.observers 上。定义在
 /// 这里而不是入口文件，是为了让 map_screen 不必反向 import main.dart。
@@ -52,19 +60,13 @@ part 'map_peers.dart';
 /// 但地图还露在下面，为它们反复停 / 起 GPS 流只会多几次 provider 请求。
 final mapRouteObserver = RouteObserver<PageRoute<void>>();
 
-/// NOTE on 3D tilt: flutter_map is a 2D raster-tile widget — it has
-/// no concept of pitch / tilt / 3D buildings, and the entire camera
-/// system is a top-down LatLng + zoom + rotation. Adding "pinch
-/// up/down for 3D" would require swapping the whole base map for a
-/// real GL engine: either `mapbox_maps_flutter` (Mapbox SDK, paid for
-/// any non-trivial usage) or `google_maps_flutter` (Google Maps SDK,
-/// requires an API key and forbids screenshot-style fog overlays via
-/// `CustomPaint`). Neither is a drop-in replacement; the migration
-/// would touch every screen that renders a map (recording, playback,
-/// trip plan, journal pins, favorites). We've punted on this until
-/// the rest of the app stabilises — if it lands, it's a separate
-/// feature branch, not an incremental patch.
+enum _EditMode { none, add, erase }
+
+/// 地图页，也是常驻首页：别的页面都压在它上面，它不会销毁。
 ///
+/// 位置、朝向、旋转角这些一直在变的值都放在各自的 notifier 里，只有用到它们的那一小块
+/// 重建。页面自己的 setState 只留给「换模式」：编辑、旅伴卡、3D 热图。来一个定位点就
+/// 重建整页的话，底图、迷雾和全部气泡都要跟着重算一遍。
 class MapScreen extends ConsumerStatefulWidget {
   const MapScreen({super.key});
   @override
@@ -73,299 +75,99 @@ class MapScreen extends ConsumerStatefulWidget {
 
 class _MapScreenState extends ConsumerState<MapScreen>
     with WidgetsBindingObserver, RouteAware {
+  static const double _minZoom = 3;
+  static const double _maxZoom = 19;
+
   final _mapCtrl = MapController();
-  LatLng _center = const LatLng(30.6586, 104.0648);
+
+  late final MapLocationSource _loc = MapLocationSource(
+    isRecording: () => ref.read(recordingActiveProvider),
+    livePoints: () => ref.read(recordingControllerProvider).livePoints,
+    positions: ref.read(locationServiceProvider).positions,
+    currentOnce: ref.read(locationServiceProvider).currentOnce,
+    onUnavailable: _explainNoLocationOnWeb,
+  );
+  late final GlobeGesture _globe = GlobeGesture(onEnter: () {
+    if (mounted) context.push('/globe');
+  });
+  late final _SimWalk _sim = _SimWalk(
+    onPlace: _loc.simulate,
+    onStep: (lat, lng) {
+      _loc.simulate(lat, lng);
+      if (ref.read(recordingActiveProvider)) {
+        ref.read(recordingControllerProvider).handleSimulatedSample(lat, lng);
+      }
+    },
+    onStop: _loc.stopSimulating,
+  );
+  ProviderSubscription<bool>? _recSub;
+
+  /// 地图转了多少度。
+  final _rotation = ValueNotifier<double>(0);
+
+  /// 录制时相机跟着人走。手一拖就停，点定位键或重新开始录制再恢复；没录制时不起作用。
+  final _follow = ValueNotifier<bool>(true);
+
+  /// 上次的相机位置读回来之前不加载底图，免得先下一屏别处的。
+  bool _cameraReady = false;
+
+  /// 用户已经自己挪过地图（或者点名去了某处），首个定位就不该再把镜头拽走。
+  bool _cameraTouched = false;
+  bool _framedUser = false;
+  Timer? _cameraSave;
+
   _EditMode _editMode = _EditMode.none;
-  bool _satellite = false;
 
-  /// Current camera rotation in degrees, mirrored from `_mapCtrl` via
-  /// the `onMapEvent` callback. Reading `_mapCtrl.camera.rotation`
-  /// directly during build() throws "FlutterMap not rendered yet" on
-  /// the very first frame — keep a local copy and only ever READ
-  /// `_mapCtrl.camera` from event callbacks (which only fire after
-  /// the map exists).
-  double _mapRotation = 0.0;
+  /// 擦除 / 补画的笔刷半径（米），只属于这一次编辑，不碰全局的轨迹粗细。
+  double _brushRadius = 50;
 
-  /// While recording, the camera auto-follows the user's location, keeping
-  /// it centred. Starts on (the default "always centred" behaviour). Any
-  /// manual pan/rotate gesture flips it off so the user can look around
-  /// without the map yanking back; tapping the locate FAB (or starting a
-  /// fresh recording) turns it back on. Outside of recording it has no
-  /// effect — the camera only ever moves on explicit user action.
-  bool _followCamera = true;
-
-  // Raw WGS-84 position — always stored in WGS-84
-  // ── AI 旅伴卡片 ──
   bool _companionOpen = false;
   final _companionKey = GlobalKey<CompanionCardState>();
 
-  double? _wgsLat;
-  double? _wgsLng;
+  /// 非空时 3D 热图盖在地图上。
+  Heat3DCamera? _heat;
 
-  /// Heading in degrees (0 = north, clockwise). Sourced from Geolocator
-  /// when moving > a small threshold; null when stationary so the arrow
-  /// collapses back to a plain dot.
-  double? _heading;
-  StreamSubscription<Position>? _posSub;
-  // 前台定位流自愈（断流退避重启 + 假活看门狗）。
-  Timer? _locWatchdog;
-  Timer? _locRestart;
-  int _locBackoffMs = 2000;
-
-  /// While recording, the map mirrors the recording pipeline's accepted
-  /// points instead of running its own GPS stream (see
-  /// [_startLocationStream]); this is that mirror.
-  StreamSubscription? _liveSub;
-  ProviderSubscription<bool>? _recSub;
-
-  /// App is backgrounded / screen off: every location source on this screen
-  /// is torn down until [AppLifecycleState.resumed]. MapScreen is the
-  /// resident home route and is never disposed, so without this the
-  /// high-accuracy stream + watchdog ran all night behind the lock screen.
-  bool _lifecycleSuspended = false;
-
-  /// 另一条整页路由压在地图上面（context.push 进设置 / 备份 / 歌单……）。
-  /// MapScreen 是常驻首页、不会 dispose，所以仅靠 [_lifecycleSuspended] 时，
-  /// 用户在设置页停留多久，高精度 GPS 流 + 看门狗就在下面开多久。语义与
-  /// [_lifecycleSuspended] 相同、来源不同：两者任一为真都不开定位流。
-  /// 只由 [didPushNext] / [didPopNext] 翻转——3D 热图、旅伴卡片这类页内
-  /// 覆盖层不是路由，不会碰它。
-  bool _routeCovered = false;
-
-  /// 已向 [mapRouteObserver] 订阅的路由；didChangeDependencies 会因主题 /
-  /// MediaQuery 变化反复进入，靠它避免重复订阅。
   PageRoute<void>? _subscribedRoute;
+  bool _explainedWeb = false;
 
-  /// Last reported fix accuracy in metres. Drives the signal-strength
-  /// chip top-center on the map. `null` = we've never received a fix
-  /// in this session (cold-start or indoors with no GPS lock).
-  double? _accuracyMeters;
-
-  /// When the last accuracy update arrived. Non-null means "we have had at
-  /// least one fix this session", which is all the signal chip needs to
-  /// distinguish "located" from "无定位". It deliberately does NOT decay
-  /// into a "no signal" state over time — a missing update means the user
-  /// is stationary, not that GPS reception was lost.
-  DateTime? _accuracyAt;
-
-  // ─── Debug simulation ───
-  bool _simActive = false;
-  double _simLat = 30.6586;
-  double _simLng = 104.0648;
-  double _simBearing = 0; // degrees, 0=north
-  Timer? _simTimer;
-  static const _simStepMeters = 9.5; // ~1 FOW pixel per tick
-
-
-  // ─── "Zoom out 3× past min → 3D globe" gesture ───
-  static const double _kMinZoom = 3.0;
-  bool _atMinZoom = false;
-  int _zoomOutTries = 0; // pinch-in attempts while already fully zoomed out
-  Timer? _zoomTriesReset;
-  double _prevZoom = 13.0; // last zoom seen in onMapEvent (web wheel detection)
-  bool _geoWarnedWeb = false; // one-shot "web location needs https" toast
-  final Map<int, Offset> _ptrs = {}; // live pointers for pinch detection
-  double? _pinchStartDist; // two-finger distance at the start of a pinch
-  bool _pinchCounted = false; // already counted this two-finger gesture?
-
-  void _onPointerDown(PointerDownEvent e) {
-    _ptrs[e.pointer] = e.position;
-    FogTileLayer.setGestureActive(true);
-    if (_ptrs.length == 2) {
-      _pinchStartDist = _twoPtrDist();
-      _pinchCounted = false;
-    }
-  }
-
-  void _onPointerMove(PointerMoveEvent e) {
-    if (!_ptrs.containsKey(e.pointer)) return;
-    _ptrs[e.pointer] = e.position;
-    // Only care about a clean two-finger pinch while already at min zoom.
-    if (_ptrs.length != 2 || _pinchStartDist == null || _pinchCounted) return;
-    if (!_atMinZoom) return;
-    final now = _twoPtrDist();
-    if (now != null && _pinchStartDist! > 0 && now < _pinchStartDist! * 0.72) {
-      _pinchCounted = true; // one count per pinch gesture
-      _registerZoomOutTry();
-    }
-  }
-
-  void _onPointerUp(PointerEvent e) {
-    _ptrs.remove(e.pointer);
-    if (_ptrs.isEmpty) FogTileLayer.setGestureActive(false);
-    if (_ptrs.length < 2) {
-      _pinchStartDist = null;
-      _pinchCounted = false;
-    }
-  }
-
-  double? _twoPtrDist() {
-    if (_ptrs.length != 2) return null;
-    final it = _ptrs.values.toList();
-    return (it[0] - it[1]).distance;
-  }
-
-  void _registerZoomOutTry() {
-    _zoomTriesReset?.cancel();
-    setState(() => _zoomOutTries++);
-    if (_zoomOutTries >= 3) {
-      _zoomOutTries = 0;
-      if (mounted) context.push('/globe');
-      return;
-    }
-    // Forget the streak if they pause — avoids accidental accumulation.
-    _zoomTriesReset = Timer(const Duration(seconds: 4), () {
-      if (mounted) setState(() => _zoomOutTries = 0);
-    });
-  }
-
-  /// 不为空就是在 3D 热图里。
-  Heat3DCamera? _tiltCam;
-
-  /// 「热图」＝3D 地图模式：用现在的相机起步，把整个地图交给 [Heat3DView]，走过的路和
-  /// 瓦片都由它自己读。
-  void _enterHeat3D() {
-    final cam = _mapCtrl.camera;
-    setState(() => _tiltCam = Heat3DCamera(
-          centerX01: HeatIndex.lngToWorldX(cam.center.longitude),
-          centerY01: HeatIndex.latToWorldY(cam.center.latitude),
-          zoom: cam.zoom,
-          viewport: Size(cam.nonRotatedSize.x, cam.nonRotatedSize.y),
-        ));
-  }
-
-  /// Leaving 3D: the 2D map lands exactly where the 3D camera was.
-  void _exitHeat3D(double lat, double lng, double zoom) {
-    if (!mounted) return;
-    setState(() {
-      _tiltCam = null;
-    });
-    try {
-      _mapCtrl.move(LatLng(lat, lng), zoom.clamp(3.0, 19.0));
-    } catch (_) {}
-  }
-
-  /// Zoom by [delta] levels via the +/- buttons (clamped to the map's range).
-  void _zoomBy(double delta) {
-    final cam = _mapCtrl.camera;
-    final z = (cam.zoom + delta).clamp(_kMinZoom, 19.0);
-    _mapCtrl.move(cam.center, z);
-  }
-
-  /// The "−" button. Deterministic globe path on web (where the wheel gesture
-  /// is unreliable): once at the zoom floor, each press counts toward the 3D
-  /// globe (3 presses, same as the mobile pinch). Above the floor it just
-  /// zooms out one level.
-  void _zoomOutOrGlobe() {
-    if (_mapCtrl.camera.zoom <= _kMinZoom + 0.05) {
-      _registerZoomOutTry();
-    } else {
-      _zoomBy(-1);
-    }
-  }
-
-  // Cached journal-pin future: rebuilt only when entries change, so we don't
-  // hit the DB on every map frame.
-  Future<List<db_t.JournalEntry>>? _journalPinsFuture;
-  int _journalPinsRev = 0;
-  // Per-session hide state for journal pins. Not persisted — re-opens reset
-  // to "all visible" so users don't lose track of where journals live.
-  final Set<int> _hiddenJournalIds = {};
-  bool _allPinsHidden = false;
-  void _reloadJournalPins() {
-    _journalPinsFuture = ref.read(dbProvider).recentJournal(limit: 100);
-    _journalPinsRev++;
-  }
-
+  // ─── 生命周期 ───
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    // Recording start/stop swaps the map's position source (own stream ↔
-    // pipeline mirror).
-    _recSub = ref.listenManual<bool>(
-        recordingActiveProvider, (_, __) => _startLocationStream());
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) setState(_reloadJournalPins);
+    // 开始 / 停止录制时，蓝点的来源在自己的定位流和录制管线之间切换。提醒也从这里给：
+    // 车机是自己开始录的，没人点过「开始记录」。
+    _recSub = ref.listenManual<bool>(recordingActiveProvider, (_, on) {
+      _loc.restart();
+      if (on) _offerPermissionWalkthrough();
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      // If a FOW import finished while this screen wasn't mounted (the common
-      // case — import runs from the backup page), fly to the revealed region
-      // now that the map exists.
-      if (!mounted) return;
-      final focus = ref.read(fogImportFocusProvider);
-      if (focus != null) _consumeFogImportFocus(focus);
-      final mf = ref.read(mapFocusProvider);
-      if (mf != null) _consumeMapFocus(mf);
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      // If a recording was in progress when the app was last killed (or the
-      // service was auto-restarted after a reboot), re-attach the pipeline
-      // and fold in whatever the background service buffered while away.
-      ref.read(recordingControllerProvider).resumeIfRecording();
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      try {
-        final pos = await ref.read(locationServiceProvider).currentOnce();
-        if (pos != null && mounted) {
-          setState(() {
-            _wgsLat = pos.latitude;
-            _wgsLng = pos.longitude;
-            _simLat = pos.latitude;
-            _simLng = pos.longitude;
-          });
-          _publishDisplayPos();
-          final display = _toDisplay(pos.latitude, pos.longitude);
-          _center = display;
-          _mapCtrl.move(_center, 15);
-        } else if (mounted && kIsWeb) {
-          // No fix on web → almost always an insecure context (http LAN IP)
-          // or a denied browser permission. Surface it instead of silently
-          // showing the default centre with no marker.
-          _warnGeoOnceWeb(ref.read(locationServiceProvider).lastError);
-        }
-        _startLocationStream();
-      } catch (_) {
-        // GPS not available (e.g. web without permission) — use default center
-        if (mounted) {
-          setState(() {
-            _wgsLat = _simLat;
-            _wgsLng = _simLng;
-          });
-          if (kIsWeb) {
-            _warnGeoOnceWeb(ref.read(locationServiceProvider).lastError);
-          }
-        }
-      }
-    });
+    _loc.fix.addListener(_onFix);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _open());
   }
 
-  /// One-shot web-only toast explaining why there's no location: the browser
-  /// Geolocation API only works in a secure context (https or localhost).
-  void _warnGeoOnceWeb(String? detail) {
-    if (!kIsWeb || _geoWarnedWeb || !mounted) return;
-    _geoWarnedWeb = true;
-    final extra = (detail != null && detail.isNotEmpty) ? '（$detail）' : '';
-    TopToast.show(
-      context,
-      'Web 定位失败：需用 HTTPS 或 localhost 打开，并允许浏览器定位权限$extra',
-    );
+  Future<void> _open() async {
+    // 上次被系统杀掉时还在录制的话，接回录制管线，补上后台服务攒下的点。
+    ref.read(recordingControllerProvider).resumeIfRecording();
+    await _restoreCamera();
+    if (!mounted) return;
+    setState(() => _cameraReady = true);
+    // 导入迷雾、时间轴点某次到访，多半发生在地图还没建起来的时候。
+    if (ref.read(mapFocusProvider) case final f?) _flyToFocus(f);
+    await _loc.begin();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     switch (state) {
       case AppLifecycleState.resumed:
-        if (!_lifecycleSuspended) return;
-        _lifecycleSuspended = false;
-        _startLocationStream(); // 若仍被路由盖着，它自己会直接返回
+        _loc.background = false;
+        ref.read(recordingControllerProvider).resumeIfRecording(ask: false);
       case AppLifecycleState.paused:
       case AppLifecycleState.hidden:
       case AppLifecycleState.detached:
-        if (_lifecycleSuspended) return;
-        _lifecycleSuspended = true;
-        _stopLocationSources();
+        _loc.background = true;
+        if (_cameraSave != null) _saveCamera();
       case AppLifecycleState.inactive:
         break;
     }
@@ -384,295 +186,378 @@ class _MapScreenState extends ConsumerState<MapScreen>
     }
   }
 
-  /// 整页路由压上来（context.push 进设置 / 歌单 / 手账详情……）：只停定位
-  /// 相关的东西，队伍 / 迷雾 / 手账等订阅照旧。录制中也一样——录制管线自己
-  /// 的 GPS 流不受影响，这里丢的只是地图上的镜像，回来时重新接上。
+  /// 整页路由压上来：只停定位，队伍、迷雾、手账的订阅照旧。录制中也一样，录制管线
+  /// 自己的 GPS 不受影响，停的只是地图上的镜像。
   @override
-  void didPushNext() {
-    if (_routeCovered) return;
-    _routeCovered = true;
-    _stopLocationSources();
-    _logRouteCover(on: false);
-  }
+  void didPushNext() => _loc.covered = true;
 
   @override
-  void didPopNext() {
-    if (!_routeCovered) return;
-    _routeCovered = false;
-    _logRouteCover(on: true);
-    if (!_lifecycleSuspended) _startLocationStream();
-  }
-
-  /// 固定格式，方便在 logcat 里 grep 验证起停配对。
-  void _logRouteCover({required bool on}) {
-    if (!kDebugMode) return;
-    debugPrint(
-        '[MAP] location stream ${on ? 'resumed' : 'suspended'} (route covered)');
-  }
-
-  /// 撤掉本页所有定位来源：自有 GPS 流、录制镜像、断流退避重启、看门狗。
-  /// 后台 / 被路由盖住两条路都走这里；重新开启统一由 [_startLocationStream]。
-  void _stopLocationSources() {
-    _posSub?.cancel();
-    _posSub = null;
-    _liveSub?.cancel();
-    _liveSub = null;
-    _locRestart?.cancel();
-    _locRestart = null;
-    _locWatchdog?.cancel();
-    _locWatchdog = null;
-  }
-
-  /// The map's own (not-recording) stream: this only feeds the blue dot the
-  /// user is looking at, so it asks the fused provider half as often as the
-  /// old hard-coded `high + distanceFilter 3` did (that spelling left the
-  /// interval at geolocator's 5 s default — verified on-device as
-  /// `ProviderRequest[@+5s0ms]`) and delivers a callback — hence a MapScreen
-  /// rebuild — only every 10 m instead of every 3 m.
-  LocationSettings _idleLocationSettings() {
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      return AndroidSettings(
-        accuracy: LocationAccuracy.high,
-        distanceFilter: 10,
-        intervalDuration: const Duration(seconds: 10),
-      );
-    }
-    return const LocationSettings(
-        accuracy: LocationAccuracy.high, distanceFilter: 10);
-  }
-
-  void _startLocationStream() {
-    _posSub?.cancel();
-    _posSub = null;
-    _liveSub?.cancel();
-    _liveSub = null;
-    // 后台 → resumed()、被路由盖住 → didPopNext() 会再叫我们一次。
-    if (_lifecycleSuspended || _routeCovered) return;
-    if (ref.read(recordingActiveProvider)) {
-      // Recording: the pipeline already owns a GPS stream (the foreground
-      // service on Android, LocationService elsewhere). Mirror the points
-      // it accepts instead of opening a second, hungrier stream alongside
-      // — that duplicate was the biggest single drain while recording.
-      _liveSub = ref.read(recordingControllerProvider).livePoints.listen((p) {
-        if (!mounted || _simActive) return;
-        setState(() {
-          _wgsLat = p.lat;
-          _wgsLng = p.lng;
-          _accuracyMeters = p.accuracy ?? _accuracyMeters;
-          _accuracyAt = DateTime.now();
-        });
-        _publishDisplayPos();
-        _maybeFollowCamera();
-      });
-      // The pipeline has its own watchdog; ours would only duplicate polls.
-      _locWatchdog?.cancel();
-      _locWatchdog = null;
-      return;
-    }
-    try {
-      _posSub = Geolocator.getPositionStream(
-        locationSettings: _idleLocationSettings(),
-      ).listen(
-        (pos) {
-          _locBackoffMs = 2000; // 有数据 = 健康，重置退避
-          if (!mounted || _simActive) return;
-          setState(() {
-            _wgsLat = pos.latitude;
-            _wgsLng = pos.longitude;
-            // Geolocator reports heading in degrees, -1 when unavailable.
-            // Only update when moving > 0.5 m/s so the arrow doesn't spin
-            // randomly when the user is standing still.
-            if (pos.heading >= 0 && pos.speed > 0.5) {
-              _heading = pos.heading;
-            }
-            _accuracyMeters = pos.accuracy;
-            _accuracyAt = DateTime.now();
-          });
-          _publishDisplayPos();
-          _maybeFollowCamera();
-        },
-        // 「高德有定位、这个 App 没有」的根因之一：流一断（provider 重启、
-        // OEM 熄屏杀流、权限瞬断）就永久死，回前台也不自愈。现在断了就
-        // 指数退避重订（后台录制那份 watchdog 早修过，前台这份补齐）。
-        onError: (_) {
-          _warnGeoOnceWeb(null);
-          _scheduleLocRestart();
-        },
-        onDone: _scheduleLocRestart,
-        cancelOnError: true,
-      );
-    } catch (_) {
-      // Geolocator stream not available on this platform
-      _warnGeoOnceWeb(null);
-      _scheduleLocRestart();
-    }
-    // 看门狗：流“假活”（订阅还在但再无回调）时兜底。3 分钟无 fix →
-    // 重订流 + 主动补一发 currentOnce，让 pin 立刻回来。（只在前台、
-    // 非录制时存在；静止 3 分钟内不动作，别把“人没动”当成“流死了”。）
-    _locWatchdog ??= Timer.periodic(const Duration(seconds: 60), (_) async {
-      if (!mounted ||
-          _simActive ||
-          kIsWeb ||
-          _lifecycleSuspended ||
-          _routeCovered) {
-        return;
-      }
-      final stale = _accuracyAt == null ||
-          DateTime.now().difference(_accuracyAt!) >
-              const Duration(minutes: 3);
-      if (!stale) return;
-      _startLocationStream();
-      final pos = await ref.read(locationServiceProvider).currentOnce();
-      if (pos == null || !mounted || _simActive) return;
-      setState(() {
-        _wgsLat = pos.latitude;
-        _wgsLng = pos.longitude;
-        _accuracyMeters = pos.accuracy;
-        _accuracyAt = DateTime.now();
-      });
-      _publishDisplayPos();
-    });
-  }
-
-  void _scheduleLocRestart() {
-    if (!mounted) return;
-    _posSub?.cancel();
-    _posSub = null;
-    _locRestart?.cancel();
-    _locRestart = Timer(Duration(milliseconds: _locBackoffMs), () {
-      if (mounted) _startLocationStream();
-    });
-    _locBackoffMs = math.min(_locBackoffMs * 2, 30000);
-  }
+  void didPopNext() => _loc.covered = false;
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     if (_subscribedRoute != null) mapRouteObserver.unsubscribe(this);
     _recSub?.close();
-    _liveSub?.cancel();
-    _posSub?.cancel();
-    _locWatchdog?.cancel();
-    _locRestart?.cancel();
-    _simTimer?.cancel();
-    _zoomTriesReset?.cancel();
+    _cameraSave?.cancel();
+    _sim.dispose();
+    _loc.dispose();
+    _globe.dispose();
+    _rotation.dispose();
+    _follow.dispose();
     super.dispose();
   }
 
-  /// Push the current real-or-simulated WGS-84 position into the shared
-  /// state so other screens (journal editor) can read it as "my current
-  /// location" without re-querying the OS. Also opportunistically warms
-  /// the geocoder cache when [AppSettings.geocodingPrewarm] is on.
-  DateTime? _lastPrewarm;
-  String? _lastPrewarmCell;
-  void _publishDisplayPos() {
-    if (_wgsLat == null || _wgsLng == null) return;
-    ref.read(currentDisplayPositionProvider.notifier).state =
-        (lat: _wgsLat!, lng: _wgsLng!);
-    if (!ref.read(settingsProvider).geocodingPrewarm) return;
-    final cell = '${(_wgsLat! / 0.01).floor()},${(_wgsLng! / 0.01).floor()}';
-    final now = DateTime.now();
-    if (cell == _lastPrewarmCell) return;
-    if (_lastPrewarm != null &&
-        now.difference(_lastPrewarm!) < const Duration(seconds: 30)) {
-      return;
-    }
-    _lastPrewarm = now;
-    _lastPrewarmCell = cell;
-    // Fire-and-forget — failures are logged inside the service.
-    ref.read(geocodingServiceProvider).resolve(_wgsLat!, _wgsLng!);
-  }
+  // ─── 定位与相机 ───
 
   LatLng _toDisplay(double lat, double lng) {
-    final provider = ref.read(settingsProvider).mapProvider;
-    if (CoordConverter.needsGcj02(provider)) {
-      final gc = CoordConverter.wgs84ToGcj02(lat, lng);
-      return LatLng(gc.lat, gc.lng);
+    if (!CoordConverter.needsGcj02(ref.read(settingsProvider).mapProvider)) {
+      return LatLng(lat, lng);
     }
-    return LatLng(lat, lng);
+    final gc = CoordConverter.wgs84ToGcj02(lat, lng);
+    return LatLng(gc.lat, gc.lng);
   }
 
-  LatLng _fromDisplay(double lat, double lng) {
-    final provider = ref.read(settingsProvider).mapProvider;
-    if (CoordConverter.needsGcj02(provider)) {
-      final wgs = CoordConverter.gcj02ToWgs84(lat, lng);
-      return LatLng(wgs.lat, wgs.lng);
+  LatLng _toWgs(double lat, double lng) {
+    if (!CoordConverter.needsGcj02(ref.read(settingsProvider).mapProvider)) {
+      return LatLng(lat, lng);
     }
-    return LatLng(lat, lng);
+    final wgs = CoordConverter.gcj02ToWgs84(lat, lng);
+    return LatLng(wgs.lat, wgs.lng);
   }
 
-  // ─── Simulation helpers ───
+  void _onFix() {
+    final fix = _loc.fix.value;
+    if (fix == null) return;
+    // 手账、组队、AI 规划都从这里取「我现在在哪」，不必各自再问一遍系统。
+    ref.read(currentDisplayPositionProvider.notifier).state =
+        (lat: fix.lat, lng: fix.lng);
+    if (!_framedUser && !_cameraTouched) {
+      _framedUser = true;
+      _centerOn(fix, zoom: 15);
+    } else if (_follow.value && ref.read(recordingActiveProvider)) {
+      _centerOn(fix);
+    }
+  }
 
-  void _simMoveTo(double lat, double lng) {
-    setState(() {
-      _simLat = lat;
-      _simLng = lng;
-      _wgsLat = lat;
-      _wgsLng = lng;
+  /// 浏览器只在 HTTPS 或本机地址下给定位，不说清楚的话用户只看到没有蓝点。
+  void _explainNoLocationOnWeb() {
+    if (!kIsWeb || _explainedWeb || !mounted) return;
+    _explainedWeb = true;
+    TopToast.show(context, '网页拿不到定位：要用 HTTPS 地址打开，并允许浏览器定位');
+  }
+
+  void _centerOn(UserFix fix, {double? zoom}) => _mapCtrl.move(
+      _toDisplay(fix.lat, fix.lng), zoom ?? _mapCtrl.camera.zoom);
+
+  Future<void> _locateMe() async {
+    _follow.value = true;
+    var fix = _loc.fix.value;
+    if (fix == null) {
+      final pos = await ref.read(locationServiceProvider).currentOnce();
+      if (!mounted) return;
+      if (pos != null) fix = UserFix(lat: pos.latitude, lng: pos.longitude);
+    }
+    if (fix == null) {
+      final location = ref.read(locationServiceProvider);
+      if (!await offerLocationSettings(context, location) && mounted) {
+        TopToast.show(context, '还没有定位', background: MapChrome.toastWarning);
+      }
+      return;
+    }
+    _framedUser = true;
+    _centerOn(fix, zoom: math.max(16, _mapCtrl.camera.zoom));
+  }
+
+  /// 去别处看：停下跟随，免得下一个定位点又把镜头拽回来。
+  void _flyTo(double lat, double lng, double zoom) {
+    _cameraTouched = true;
+    _follow.value = false;
+    final target = _toDisplay(lat, lng);
+    // 可能正处在一次重建当中，等这一帧画完再动相机。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _mapCtrl.move(target, zoom);
     });
-    _publishDisplayPos();
-    _maybeFollowCamera();
-    _feedSimToRecording(lat, lng);
   }
 
-  void _simStep() {
-    final dLat =
-        _simStepMeters / 111320.0 * math.cos(_simBearing * math.pi / 180);
-    final dLng = _simStepMeters /
-        (111320.0 * math.cos(_simLat * math.pi / 180)) *
-        math.sin(_simBearing * math.pi / 180);
-    _simMoveTo(_simLat + dLat, _simLng + dLng);
+  void _flyToFocus(({double lat, double lng, double zoom}) f) {
+    _flyTo(f.lat, f.lng, f.zoom);
+    ref.read(mapFocusProvider.notifier).state = null;
   }
 
-  void _feedSimToRecording(double lat, double lng) {
-    final recording = ref.read(recordingActiveProvider);
-    if (!recording) return;
-    final ctrl = ref.read(recordingControllerProvider);
-    ctrl.handleSimulatedSample(lat, lng);
+  void _zoomBy(double delta) {
+    _cameraTouched = true;
+    final cam = _mapCtrl.camera;
+    _mapCtrl.move(cam.center, (cam.zoom + delta).clamp(_minZoom, _maxZoom));
   }
 
-  void _toggleSimWalk() {
-    if (_simTimer != null) {
-      _simTimer!.cancel();
-      _simTimer = null;
-      setState(() {});
+  /// 已经缩到最小时，再按「−」就是在往 3D 地球走。桌面和车机没有可靠的双指捏合，
+  /// 靠它进去。
+  void _zoomOut() {
+    if (_mapCtrl.camera.zoom <= _minZoom + 0.05) {
+      _globe.attempt();
     } else {
-      _simTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
-        _simStep();
-      });
-      setState(() {});
+      _zoomBy(-1);
     }
   }
+
+  void _onMapEvent(MapEvent e) {
+    _rotation.value = e.camera.rotation;
+    final atFloor = e.camera.zoom <= _minZoom + 0.05;
+    _globe.atFloor = atFloor;
+    // 网页没有双指捏合，拿滚轮代替。
+    if (kIsWeb &&
+        atFloor &&
+        e is MapEventScrollWheelZoom &&
+        e.camera.zoom <= e.oldCamera.zoom) {
+      _globe.attempt();
+    }
+    if (_cameraReady) {
+      _cameraSave ??= Timer(const Duration(minutes: 1), _saveCamera);
+    }
+  }
+
+  /// 上次的相机位置只存在这台设备上，不进会同步的设置：手机和车机各看各的。
+  static const _cameraPref = 'map_last_camera';
+
+  Future<void> _restoreCamera() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getStringList(_cameraPref);
+      if (saved == null || !mounted || _cameraTouched) return;
+      final [lat, lng, zoom] = [for (final v in saved) double.parse(v)];
+      _mapCtrl.move(LatLng(lat, lng), zoom.clamp(_minZoom, _maxZoom));
+    } catch (e) {
+      debugPrint('[MAP] 读不到上次的相机位置：$e');
+    }
+  }
+
+  /// 每分钟最多一次，外加退到后台时：车机熄火是直接断电，等不到退出那一刻。
+  Future<void> _saveCamera() async {
+    _cameraSave?.cancel();
+    _cameraSave = null;
+    final cam = _mapCtrl.camera;
+    try {
+      await (await SharedPreferences.getInstance()).setStringList(_cameraPref, [
+        '${cam.center.latitude}',
+        '${cam.center.longitude}',
+        '${cam.zoom}',
+      ]);
+    } catch (e) {
+      debugPrint('[MAP] 存不下相机位置：$e');
+    }
+  }
+
+  // ─── 操作 ───
+
+  Future<void> _toggleRecording() async {
+    final ctrl = ref.read(recordingControllerProvider);
+    if (ref.read(recordingActiveProvider)) {
+      await ctrl.stop();
+      if (mounted) TopToast.show(context, '已停止记录');
+      return;
+    }
+    final err = await ctrl.start();
+    if (!mounted) return;
+    if (err != null) {
+      final location = ref.read(locationServiceProvider);
+      if (!await offerLocationSettings(context, location) && mounted) {
+        TopToast.show(context, err, background: MapChrome.toastDanger);
+      }
+      return;
+    }
+    // 每次开始录制都先回到自己身上，不管之前把地图拖到了哪。
+    _follow.value = true;
+    if (_loc.fix.value case final fix?) _centerOn(fix, zoom: 16);
+    TopToast.show(context, '已开始记录，走动几步看看迷雾');
+  }
+
+  /// 第一次录制时提醒一次后台权限：不设的话国内各家系统锁屏后都会停掉记录，车机熄火再上车
+  /// 也不会自己接着记。
+  Future<void> _offerPermissionWalkthrough() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool('perm_walkthrough_offered_v1') == true) return;
+    await prefs.setBool('perm_walkthrough_offered_v1', true);
+    if (!mounted) return;
+    final car = ref.read(deviceProvider).isCar;
+    final go = await confirmAction(
+      context,
+      title: car ? '熄火再上车也要接着记？' : '锁屏后也要继续记录？',
+      message: car
+          ? '车机默认不让应用自己在后台跑起来。放行以后，再上车会自动接着记，'
+              '不用每次打开应用。只需要设一次。'
+          : '系统默认会停掉后台的应用。把定位设成「始终允许」、关掉省电限制，'
+              '切到别的应用或锁屏后才不会断。只需要设一次。',
+      action: '去设置',
+      danger: false,
+    );
+    if (go && mounted) context.push('/permissions');
+  }
+
+  Future<void> _openNearby() async {
+    final here = _loc.fix.value;
+    if (here == null) {
+      TopToast.show(context, '还没有定位', background: MapChrome.toastWarning);
+      return;
+    }
+    final near = await ref.read(dbProvider).journalNear(here.lat, here.lng);
+    if (!mounted) return;
+    _showNearbyJournals(
+      context,
+      here: here,
+      near: near,
+      onNew: _newJournal,
+      onOpen: (j) {
+        _flyTo(j.lat, j.lng, 16);
+        journal_ui.openJournalDetail(context, ref, j);
+      },
+    );
+  }
+
+  Future<void> _newJournal() => journal_ui.showJournalEditor(context, ref);
+
+  Future<void> _onMapTap(LatLng at) async {
+    if (_editMode == _EditMode.none) return;
+    // 变了的迷雾块由 FogEngine.changes 直接送到地图，不用整表重读。
+    final fog = ref.read(fogEngineProvider);
+    final layerId = ref.read(effectiveActiveLayerIdProvider);
+    final wgs = _toWgs(at.latitude, at.longitude);
+    if (_editMode == _EditMode.add) {
+      // 只补迷雾：不造轨迹点，否则回放、里程和到访里会多出一个「此刻在那里」。
+      await fog.revealDisc(
+        lat: wgs.latitude,
+        lng: wgs.longitude,
+        radiusMeters: _brushRadius,
+        layerId: layerId,
+      );
+    } else {
+      await ref.read(dbProvider).erasePointsAround(
+          wgs.latitude, wgs.longitude, _brushRadius,
+          layerId: layerId);
+      await fog.erase(
+        lat: wgs.latitude,
+        lng: wgs.longitude,
+        radiusMeters: _brushRadius,
+        layerId: layerId,
+      );
+    }
+  }
+
+  void _toggleCompanion() {
+    if (_companionOpen) {
+      _companionKey.currentState?.close();
+      return;
+    }
+    setState(() => _companionOpen = true);
+    final fix = _loc.fix.value;
+    ref.read(companionProvider)
+      ..setCardOpen(true)
+      ..updatePosition(fix?.lat, fix?.lng);
+  }
+
+  /// 「热图」是 3D 地图模式：用现在的相机起步，把整个地图交给 [Heat3DView]，走过的路和
+  /// 底图都由它边看边读。
+  void _enterHeat() {
+    final cam = _mapCtrl.camera;
+    setState(() => _heat = Heat3DCamera(
+          centerX01: HeatIndex.lngToWorldX(cam.center.longitude),
+          centerY01: HeatIndex.latToWorldY(cam.center.latitude),
+          zoom: cam.zoom,
+          viewport: Size(cam.nonRotatedSize.x, cam.nonRotatedSize.y),
+        ));
+  }
+
+  /// 退出 3D 时，平面地图落在 3D 相机刚才看的地方。
+  void _exitHeat(double lat, double lng, double zoom) {
+    if (!mounted) return;
+    setState(() => _heat = null);
+    _cameraTouched = true;
+    _mapCtrl.move(LatLng(lat, lng), zoom.clamp(_minZoom, _maxZoom));
+  }
+
+  /// 返回键一层一层退：旅伴卡、编辑模式，最后才离开 App。录制中只退到后台，界面和
+  /// 录制都留着；直接退出的话，回来时要重新加载整张地图。
+  void _onBack(bool didPop, Object? _) {
+    // 3D 热图有自己的 PopScope，同一条路由上的几层会同时收到。
+    if (didPop || _heat != null) return;
+    if (_companionOpen) {
+      _toggleCompanion();
+    } else if (_editMode != _EditMode.none) {
+      setState(() => _editMode = _EditMode.none);
+    } else {
+      FlutterForegroundTask.minimizeApp();
+    }
+  }
+
+  // ─── 界面 ───
 
   @override
   Widget build(BuildContext context) {
+    final recording = ref.watch(recordingActiveProvider);
+    ref.listen(mapFocusProvider, (_, f) {
+      if (f != null) _flyToFocus(f);
+    });
+    final size = MediaQuery.sizeOf(context);
+    final rail = context.isShort && size.width > size.height;
+    final record = ref.watch(viewOnlyProvider)
+        ? null
+        : _CenterRecFab(recording: recording, onTap: _toggleRecording);
+    final nav = _heat != null
+        ? null
+        : _NavBar(
+            rail: rail,
+            record: record,
+            onJournal: _openNearby,
+            onQuickNote: _newJournal,
+          );
+    return PopScope(
+      canPop: _heat == null &&
+          !_companionOpen &&
+          _editMode == _EditMode.none &&
+          !(recording && defaultTargetPlatform == TargetPlatform.android),
+      onPopInvokedWithResult: _onBack,
+      child: Scaffold(
+        // 键盘弹出时不挤压地图，旅伴卡片自己跟着上移。
+        resizeToAvoidBottomInset: false,
+        extendBody: true,
+        floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
+        // 3D 热图盖不住 Scaffold 自己的底栏和按钮，那时直接不放。
+        floatingActionButton: nav == null || rail ? null : record,
+        bottomNavigationBar: rail ? null : nav,
+        body: Row(
+          children: [
+            if (rail && nav != null) nav,
+            // 有 key，横竖屏切换、进出 3D 时地图本身不重建。
+            Expanded(
+              key: const ValueKey('map-area'),
+              child: Stack(children: [
+                _map(context),
+                if (_heat case final camera?)
+                  Positioned.fill(
+                    child: Heat3DView(
+                      initialCamera: camera,
+                      onExit: _exitHeat,
+                    ),
+                  )
+                else
+                  ..._controls(context, rail: rail, recording: recording),
+              ]),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _map(BuildContext context) {
     final settings = ref.watch(settingsProvider);
     final layersAsync = ref.watch(layersProvider);
     final fogRefresh = ref.watch(fogRefreshProvider);
-    final recording = ref.watch(recordingActiveProvider);
-    // Re-query journal pins whenever an entry is added/imported/removed from
-    // anywhere (the journal list, a backup restore). Without this the map's
-    // cached pin future goes stale and imported entries never get pins.
-    ref.listen<int>(journalRefreshProvider, (_, __) {
-      if (mounted) setState(_reloadJournalPins);
-    });
-    // After a FOW import, fly to the freshly-revealed region (FoW has no track
-    // lines, so cleared fog far from the user is otherwise easy to miss).
-    ref.listen<({double lat, double lng, double zoom})?>(mapFocusProvider,
-        (_, next) {
-      if (next != null) _consumeMapFocus(next);
-    });
-    ref.listen<LatLng?>(fogImportFocusProvider, (_, next) {
-      if (next != null) _consumeFogImportFocus(next);
-    });
-    // Use the EFFECTIVE active id so manual reveals also go to a visible
-    // layer — see provider docs for the why.
-    final activeLayerId = ref.watch(effectiveActiveLayerIdProvider);
-    final visibleLayers = layersAsync.maybeWhen(
-      data: (rows) => rows.where((l) => l.visible).toList(),
-      orElse: () => const <db_t.TrackLayer>[],
-    );
-    final visibleLayerIds = visibleLayers.map((l) => l.id).toList();
+    final visibleLayers = [
+      for (final l in layersAsync.value ?? const <db_t.TrackLayer>[])
+        if (l.visible) l
+    ];
     // Single fog veil for everyone. Light mode = the global fog colour /
     // opacity; dark mode = a strong dark scrim. The walked corridors are
     // erased out of it to reveal the map.
@@ -681,1009 +566,132 @@ class _MapScreenState extends ConsumerState<MapScreen>
             .withValues(alpha: math.max(settings.fogOpacity, 0.62))
         : Color(settings.fogColor)
             .withValues(alpha: settings.fogOpacity.clamp(0.0, 1.0));
-    // Per-layer corridor tint. pathColor null = plain transparent reveal;
-    // set = the SAME corridor geometry rendered in that colour (opacity from
-    // pathOpacity). One path style — only the colour differs.
-    final fogTints = <int, Color>{
-      for (final l in visibleLayers)
-        if (l.pathColor != null)
-          l.id: Color(l.pathColor!)
-              .withValues(alpha: (l.pathOpacity ?? 0.6).clamp(0.0, 1.0)),
-    };
+    final simulates = kDebugMode || settings.debugMode;
 
-    final LatLng? displayPos = (_wgsLat != null && _wgsLng != null)
-        ? _toDisplay(_wgsLat!, _wgsLng!)
-        : null;
-
-    final viewOnly = ref.watch(viewOnlyProvider);
-
-    return Scaffold(
-      // 键盘弹出时不挤压地图（旅伴卡片自己跟随 viewInsets 上移）。
-      resizeToAvoidBottomInset: false,
-      extendBody: true,
-      floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
-      // Scaffold chrome floats ABOVE the body stack, so the 3D heat overlay
-      // can't cover it — hide it outright while the 3D mode is up.
-      floatingActionButton: _tiltCam != null
-          ? null
-          : _CenterRecFab(
-        recording: recording,
-        onTap: () async {
-          final ctrl = ref.read(recordingControllerProvider);
-          if (recording) {
-            await ctrl.stop();
-            if (context.mounted) TopToast.show(context, '已停止记录');
-          } else {
-            final err = await ctrl.start();
-            if (!context.mounted) return;
-            if (err == null) {
-              // Each fresh recording starts in centred-follow mode and snaps
-              // the camera onto the user, regardless of where they'd panned.
-              setState(() => _followCamera = true);
-              _recenterOnUser(zoom: 16);
-            }
-            TopToast.show(
-              context,
-              err ?? '已开始记录，走动几步看看迷雾',
-              // 这条 toast 浮在地图影像上，用固定的浮层色而不是主题色。
-              // red.shade700 配白字本来就有 4.98:1（勉强达标），换成 toastDanger
-              // 是 6.54:1，且和下面「还没有位置」那条走同一套已断言的 token。
-              background: err == null ? null : MapChrome.toastDanger,
-            );
-            // First-start nudge: if Android, prompt the user to walk
-            // through the permission + autostart checklist once.
-            // Background recording reliably fails on every major
-            // Chinese ROM without this. Gated on a SharedPreferences
-            // flag so we only ask once per install.
-            if (err == null &&
-                defaultTargetPlatform == TargetPlatform.android) {
-              _maybeOfferPermissionWalkthrough();
-            }
-          }
-        },
-      ),
-      bottomNavigationBar: _tiltCam != null
-          ? null
-          : _BottomNav(
-              onJournal: _showNearbyJournals,
-              onGroup: () => context.push('/group'),
-              onMusic: () => context.push('/music'),
-              onMenu: () => context.push('/menu'),
-              onQuickNote: _quickNewJournal,
-            ),
-      // No AppBar — every top-element is a floating Positioned widget so
-      // taps reach the buttons directly instead of being intercepted by the
-      // toolbar hit area.
-      body: Stack(
-        children: [
-          // Listener wraps the map purely to OBSERVE pointers (it doesn't
-          // absorb them — the map still gets every gesture) so we can detect
-          // the "pinch-in while already fully zoomed out" attempts that open
-          // the 3D globe.
-          Listener(
-            onPointerDown: _onPointerDown,
-            onPointerMove: _onPointerMove,
-            onPointerUp: _onPointerUp,
-            onPointerCancel: _onPointerUp,
-            // RepaintBoundary: isolates map repaints from the chrome above.
-            child: RepaintBoundary(
-              // flutter_map 的 RawGestureDetector 会往语义树里挂一个带
-              // tap / longPress / scroll 的全屏节点，自己却没有任何标签
-              // ——读屏扫到这里只会念一句空白。地图本体就是这个节点，给它一个
-              // 名字（编辑模式下 tap 会擦除/加点，所以顺带说清）。
-              child: Semantics(
-                label: '地图',
-                child: FlutterMap(
-                mapController: _mapCtrl,
-                options: MapOptions(
-                  initialCenter: _center,
-                  initialZoom: 13,
-                  initialRotation: 0,
-                  // Floor the zoom so the map always fills the screen — below
-                  // this the world is smaller than a tall viewport and the grey
-                  // backdrop showed through as a full-white screen. Combined with
-                  // the world cameraConstraint below, zoom-out stops at a filled
-                  // view (you see most of the world, not blank margins).
-                  minZoom: 3,
-                  maxZoom: 19,
-                  cameraConstraint: CameraConstraint.contain(
-                    bounds: LatLngBounds(
-                      const LatLng(-85.05, -180),
-                      const LatLng(85.05, 180),
-                    ),
-                  ),
-                  // Backdrop for not-yet-fetched tiles. Amap's day-style land
-                  // beige, NOT a cool grey: the dark fog veil multiplies over
-                  // whatever shows through, and veil-over-beige lands within a
-                  // couple of grey levels of veil-over-real-tiles — a cold area
-                  // reads as "map still sharpening", not a black hole.
-                  backgroundColor: const Color(0xFFEAE6DE),
-                  interactionOptions: InteractionOptions(
-                    // Rotation is opt-in (default off): most two-finger gestures
-                    // are just pinch-zoom, so by default we strip the rotate flag
-                    // entirely — no accidental tilt. When the user enables it, a
-                    // high rotation threshold still ignores small twists during a
-                    // pinch, and the top-right compass snaps back to north.
-                    flags: settings.allowMapRotation
-                        ? InteractiveFlag.all
-                        : InteractiveFlag.all & ~InteractiveFlag.rotate,
-                    rotationThreshold: 25.0,
-                  ),
-                  onPositionChanged: (camera, hasGesture) {
-                    // A user-driven pan/zoom/rotate breaks auto-follow so the
-                    // map stops yanking back to centre while they look around.
-                    // Programmatic moves (our own follow re-centring, the locate
-                    // FAB) report hasGesture == false, so they don't disarm it.
-                    if (hasGesture && _followCamera) {
-                      setState(() => _followCamera = false);
-                    }
-                  },
-                  onMapEvent: (e) {
-                    // Mirror the camera's rotation into local state so
-                    // build() can render the compass chip without ever
-                    // touching `_mapCtrl.camera` (which throws before
-                    // the first frame). After the first onMapReady the
-                    // camera is safe to read here.
-                    if (e is MapEventRotate ||
-                        e is MapEventRotateStart ||
-                        e is MapEventRotateEnd ||
-                        e is MapEventMoveEnd) {
-                      if (!mounted) return;
-                      // Only when the compass actually needs to turn: with
-                      // rotation off this fired a full MapScreen rebuild
-                      // (Scaffold, FABs, every map layer) at the end of EVERY
-                      // pan and pinch, to redraw an unchanged north arrow.
-                      final rot = e.camera.rotation;
-                      if (rot != _mapRotation) {
-                        setState(() => _mapRotation = rot);
-                      }
-                    }
-                    // Track whether we're pressed against the zoom floor; that's
-                    // the only time pinch-in attempts count toward the 3D globe.
-                    final atMin = e.camera.zoom <= _kMinZoom + 0.05;
-                    if (atMin != _atMinZoom) {
-                      if (mounted) setState(() => _atMinZoom = atMin);
-                    }
-                    // Zooming back in cancels the streak.
-                    if (!atMin && _zoomOutTries != 0) {
-                      _zoomTriesReset?.cancel();
-                      if (mounted) setState(() => _zoomOutTries = 0);
-                    }
-                    // Web has no two-finger pinch — count mouse-wheel zoom-out
-                    // ticks while pressed against the floor as the path into the
-                    // 3D globe (parity with the 3× pinch gesture on mobile).
-                    if (kIsWeb &&
-                        e is MapEventScrollWheelZoom &&
-                        atMin &&
-                        e.camera.zoom <= _prevZoom + 0.001) {
-                      _registerZoomOutTry();
-                    }
-                    _prevZoom = e.camera.zoom;
-                  },
-                  onTap: (tapPos, latlng) => _onMapTap(latlng, activeLayerId),
-                  onLongPress:
-                      (kDebugMode || ref.read(settingsProvider).debugMode)
-                          ? (tapPos, latlng) {
-                              final wgs =
-                                  _fromDisplay(latlng.latitude, latlng.longitude);
-                              setState(() {
-                                _simActive = true;
-                                _simLat = wgs.latitude;
-                                _simLng = wgs.longitude;
-                                _wgsLat = wgs.latitude;
-                                _wgsLng = wgs.longitude;
-                              });
-                            }
-                          : null,
-                ),
-                children: [
-                  // Tile layer — always rendered at full brightness. Dark mode
-                  // is no longer a client-side invert of the raster (which
-                  // dimmed the explored trail too); instead the fog veil below
-                  // turns dark, so walked corridors reveal the bright original
-                  // map exactly as in light mode while everything else is
-                  // pressed dark. See the FogLayer's dark veil below.
-                  buildTileLayer(
-                    provider: settings.mapProvider,
-                    style: settings.mapStyle,
-                    amapKey: settings.amapApiKey,
-                    googleKey: settings.googleMapKey,
-                    customOsmUrl: settings.customOsmTileUrl,
-                    ovitalUrl: settings.ovitalTileUrl,
-                  ),
-                  // Explored-area fog, baked into real map tiles so it pans/zooms
-                  // pixel-for-pixel with the base map (fixed thickness, no custom
-                  // per-zoom re-rasterisation). Rendered whenever there are visible
-                  // layers OR dark mode is on (empty data → a solid dark scrim).
-                  // Gated on settings.loaded: painting with the not-yet-loaded
-                  // default veil colour / widths flashed a wrong first frame on
-                  // every cold start.
-                  if (settings.loaded &&
-                      (visibleLayerIds.isNotEmpty || settings.darkMap))
-                    FogTileLayer(
-                      db: ref.read(dbProvider),
-                      layerIds: visibleLayerIds,
-                      veil: fogVeil,
-                      tints: fogTints,
-                      mapProvider: settings.mapProvider,
-                      refreshKey: fogRefresh,
-                      // Live reveal/erase rows merge into the snapshot in memory;
-                      // fogRefresh (imports, layer ops) still forces a full reload.
-                      changes: ref.read(fogEngineProvider).changes,
-                    ),
-                  // Cold-start guard: until prefs AND the layer list are loaded
-                  // we can't know the real veil/visible layers, and the frames
-                  // in between flashed a bright unfogged map ("闪一下白色地图").
-                  // Cover the map with an approximate veil for those first
-                  // frames; it's replaced by the real fog tiles the moment the
-                  // data is in.
-                  if (!settings.loaded || layersAsync.isLoading)
-                    IgnorePointer(
-                      child: ColoredBox(
-                        // Default AppSettings veil (fogColor 0xFF101820 @ 0.78)
-                        // for the pre-prefs frames; the real veil once loaded.
-                        color: settings.loaded
-                            ? fogVeil
-                            : const Color(0xC7101820),
-                        child: const SizedBox.expand(),
-                      ),
-                    ),
-                  if (displayPos != null)
-                    MarkerLayer(markers: [
-                      Marker(
-                        point: displayPos,
-                        width: 36,
-                        height: 36,
-                        child: _LocationDot(
-                            simulated: _simActive, heading: _heading),
-                      ),
-                    ]),
-                  _PeerTrailsLayer(toDisplay: _toDisplay),
-                  // Journal pins — tappable thumbnail bubbles for every recent
-                  // entry. Loaded once and refreshed on save/delete. Hidden
-                  // wholesale (when [_allPinsHidden]) or per-pin (when its id is
-                  // in [_hiddenJournalIds]).
-                  if (!_allPinsHidden)
-                    FutureBuilder<List<db_t.JournalEntry>>(
-                      key: ValueKey('journal-pins-$_journalPinsRev'),
-                      future: _journalPinsFuture,
-                      builder: (ctx, snap) {
-                        final list = (snap.data ?? const <db_t.JournalEntry>[])
-                            .where((j) => !_hiddenJournalIds.contains(j.id))
-                            .toList();
-                        if (list.isEmpty) return const SizedBox.shrink();
-                        // Pin size. On NATIVE pins scale with zoom; on WEB the
-                        // per-frame rebuild of every marker is the main zoom jank,
-                        // so pins are a FIXED size there (no camera read at all).
-                        // Native reads the camera through a QUANTISED bucket
-                        // (0.1 zoom): the builder below re-runs per frame, but it
-                        // returns the CACHED MarkerLayer instance until the bucket
-                        // actually flips, so the O(entries) marker/pin subtree —
-                        // including Image.file thumbnails — is not rebuilt while
-                        // panning or during sub-bucket zoom.
-                        if (kIsWeb) return _buildPinLayer(list, 1.0);
-                        return _ZoomBucketed(
-                          buckets: 10, // 0.1-zoom steps
-                          builder: (ctx, zoomBucket) {
-                            // Proportional with the map (like the fog paths),
-                            // but floored so a pin never shrinks past a
-                            // recognisable ~12px sprite. The old 0.5 floor
-                            // kicked in at z15 already — pins loomed huge over
-                            // a zoomed-out city view.
-                            final double scale = math
-                                .pow(2.0, zoomBucket - 16.0)
-                                .toDouble()
-                                .clamp(0.28, 3.0);
-                            return _buildPinLayer(list, scale);
-                          },
-                        );
-                      },
-                    ),
-                ],
+    // Listener 只旁观手指，不拦手势：数「缩到底后又捏了几次」，并在手指按着时让迷雾
+    // 暂缓重烘。RepaintBoundary 把地图的重绘和上面的控件隔开。
+    return Listener(
+      onPointerDown: (e) {
+        _globe.pointerDown(e);
+        FogTileLayer.setGestureActive(true);
+      },
+      onPointerMove: _globe.pointerMove,
+      onPointerUp: _onPointerUp,
+      onPointerCancel: _onPointerUp,
+      child: RepaintBoundary(
+        // flutter_map 会往语义树里挂一个带点按 / 滚动的全屏节点，自己却没有标签，
+        // 读屏扫到只念一句空白。
+        child: Semantics(
+          label: '地图',
+          child: FlutterMap(
+            mapController: _mapCtrl,
+            options: MapOptions(
+              // 只有第一次打开、又还没定位时才看得到：先看全国，不假装在某座城市。
+              initialCenter: const LatLng(35.5, 104),
+              initialZoom: 4,
+              // Floor the zoom so the map always fills the screen — below
+              // this the world is smaller than a tall viewport and the grey
+              // backdrop showed through as a full-white screen. Combined with
+              // the world cameraConstraint below, zoom-out stops at a filled
+              // view (you see most of the world, not blank margins).
+              minZoom: _minZoom,
+              maxZoom: _maxZoom,
+              cameraConstraint: CameraConstraint.contain(
+                bounds: LatLngBounds(
+                  const LatLng(-85.05, -180),
+                  const LatLng(85.05, 180),
                 ),
               ),
-            ),
-          ),
-          if (_editMode != _EditMode.none)
-            Positioned(
-              top: MediaQuery.of(context).padding.top + 60,
-              left: 16,
-              right: 16,
-              child: Container(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                decoration: BoxDecoration(
-                  // 这条模式提示横幅浮在**地图影像**上，且内含白色正文，所以
-                  // 用固定的浮层色而不是主题色。擦除态原先的 redAccent 带
-                  // 0.9 不透明度盖在雪地底图上只有 2.90:1。
-                  color: (_editMode == _EditMode.erase
-                          ? MapChrome.toastDanger
-                          : MapChrome.brandDeep)
-                      .withValues(alpha: 0.9),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      _editMode == _EditMode.erase
-                          ? '点击地图擦除 ${settings.fogPenRadius.toInt()}m 半径'
-                          : '点击地图新增 ${settings.fogPenRadius.toInt()}m 半径',
-                      style: const TextStyle(
-                          color: Colors.white, fontWeight: FontWeight.w500),
-                    ),
-                    SliderTheme(
-                      data: SliderTheme.of(context).copyWith(
-                        trackHeight: 2,
-                        thumbShape:
-                            const RoundSliderThumbShape(enabledThumbRadius: 8),
-                        overlayShape:
-                            const RoundSliderOverlayShape(overlayRadius: 14),
-                        activeTrackColor: Colors.white,
-                        inactiveTrackColor: Colors.white.withValues(alpha: 0.3),
-                        thumbColor: Colors.white,
-                        overlayColor: Colors.white24,
-                      ),
-                      child: Slider(
-                        // Both the FOW bitmap reveal *and* the
-                        // on-screen smooth stroke use this. Bitmap
-                        // floor of 1 m rounds to ≥1 storage pixel
-                        // (~9.5 m); the stroke uses the value in
-                        // METERS via a screen-pixel conversion, so
-                        // values below the storage resolution are
-                        // still rendered correctly — the trail just
-                        // gets thinner on-screen as the user dials
-                        // it down.
-                        value: settings.fogPenRadius,
-                        min: 1,
-                        max: 200,
-                        divisions: 199,
-                        onChanged: (v) => ref
-                            .read(settingsProvider.notifier)
-                            .update((p) => p.copyWith(fogPenRadius: v)),
-                      ),
-                    ),
-                  ],
-                ),
+              // Backdrop for not-yet-fetched tiles. Amap's day-style land
+              // beige, NOT a cool grey: the dark fog veil multiplies over
+              // whatever shows through, and veil-over-beige lands within a
+              // couple of grey levels of veil-over-real-tiles — a cold area
+              // reads as "map still sharpening", not a black hole.
+              backgroundColor: const Color(0xFFEAE6DE),
+              // 旋转默认关：两指手势绝大多数只是缩放。开了也留 25° 的门槛，捏合时
+              // 手腕带一点角度不算。
+              interactionOptions: InteractionOptions(
+                flags: settings.allowMapRotation
+                    ? InteractiveFlag.all
+                    : InteractiveFlag.all & ~InteractiveFlag.rotate,
+                rotationThreshold: 25.0,
               ),
-            ),
-          // (PTT moved to group screen — private chat / call view only.)
-          // Right-side floating column: layers, my location, edit modes.
-          // Sits above the signal chip now docked at the bottom-right.
-          Positioned(
-            right: 16,
-            bottom: 168,
-            child: Column(
-              children: [
-                // Explicit zoom controls — the only reliable way to zoom on a
-                // desktop browser (and the −, at the floor, is the path into
-                // the 3D globe where the scroll-wheel gesture is unreliable).
-                _MapFab(
-                    icon: Icons.add_rounded,
-                    semanticLabel: '放大',
-                    onTap: () => _zoomBy(1)),
-                const SizedBox(height: 10),
-                _MapFab(
-                  icon: Icons.remove_rounded,
-                  // 已经贴着缩放下限时，这颗按钮的意义变成「再按进 3D 地球」，
-                  // 读屏得跟着变（视觉上是靠变色提示的）。
-                  semanticLabel: _atMinZoom && _zoomOutTries > 0
-                      ? '缩小，再按 ${3 - _zoomOutTries} 次进入 3D 地球'
-                      : '缩小',
-                  active: _atMinZoom && _zoomOutTries > 0,
-                  activeColor: const Color(0xFF26A69A),
-                  onTap: _zoomOutOrGlobe,
-                ),
-                const SizedBox(height: 10),
-                // Editing tools (modify fog / add points) — hidden in the
-                // read-only web viewer.
-                if (!viewOnly) ...[
-                  _MapFab(
-                    icon: Icons.cleaning_services_rounded,
-                    semanticLabel: _editMode == _EditMode.erase
-                        ? '退出擦除迷雾'
-                        : '擦除迷雾',
-                    active: _editMode == _EditMode.erase,
-                    // _MapFab 的图标是 MapChrome.onChrome（白）。跟它一起亮起来
-                    // 的那条提示横幅同色，两个部件读成一组。
-                    activeColor: MapChrome.toastDanger,
-                    onTap: () => setState(() => _editMode =
-                        _editMode == _EditMode.erase
-                            ? _EditMode.none
-                            : _EditMode.erase),
-                  ),
-                  const SizedBox(height: 10),
-                  _MapFab(
-                    icon: Icons.add_location_alt_rounded,
-                    semanticLabel: _editMode == _EditMode.add
-                        ? '退出添加记录点'
-                        : '添加记录点',
-                    active: _editMode == _EditMode.add,
-                    // 与它点亮的那条横幅同色（见上面 erase 的同款注释）。
-                    activeColor: MapChrome.brandDeep,
-                    onTap: () => setState(() => _editMode =
-                        _editMode == _EditMode.add
-                            ? _EditMode.none
-                            : _EditMode.add),
-                  ),
-                  const SizedBox(height: 10),
-                  // Import record points from photos' GPS — lights up the trail
-                  // at each picked photo's location. Same flow as the layers
-                  // page; lives here so it's reachable from the home map too.
-                  // Tooltip 不再包在外面：_MapFab 自己就会用 semanticLabel 挂
-                  // tooltip（并把它排除在语义外），包两层只会被读两遍。
-                  _MapFab(
-                    icon: Icons.add_photo_alternate_rounded,
-                    semanticLabel: '从照片定位点亮记录点',
-                    onTap: () => TrackImportFlow.fromPhotos(context, ref),
-                  ),
-                  const SizedBox(height: 10),
-                ],
-                _MapFab(
-                  // Highlighted while actively following during a recording.
-                  // If you've panned away mid-recording it switches to the
-                  // hollow "searching" icon — a cue that one tap re-centres
-                  // and resumes following. Unchanged when not recording.
-                  icon: (recording && !_followCamera)
-                      ? Icons.location_searching_rounded
-                      : Icons.my_location_rounded,
-                  // 三种状态在视觉上靠图标空心/实心 + 高亮区分，读屏只能靠这句。
-                  semanticLabel: recording
-                      ? (_followCamera
-                          ? '正在跟随我的位置'
-                          : '回到我的位置并继续跟随')
-                      : '回到我的位置',
-                  active: recording && _followCamera,
-                  activeColor: const Color(0xFF26A69A),
-                  onTap: _gotoCurrent,
-                ),
-              ],
-            ),
-          ),
-          // ── Top-left: map style + provider toggles ──
-          Positioned(
-            top: MediaQuery.of(context).padding.top + 8,
-            left: 12,
-            child: Row(
-              children: [
-                _MapChip(
-                  icon: _satellite ? Icons.satellite_alt : Icons.map_outlined,
-                  semanticLabel: _satellite
-                      ? '底图：卫星影像，点按切换为标准地图'
-                      : '底图：标准地图，点按切换为卫星影像',
-                  onTap: () {
-                    setState(() => _satellite = !_satellite);
-                    ref.read(settingsProvider.notifier).update((p) =>
-                        p.copyWith(
-                            mapStyle: _satellite
-                                ? MapStyle.satellite
-                                : MapStyle.standard));
-                  },
-                ),
-                _MapChip(
-                  icon: Icons.public,
-                  label: switch (settings.mapProvider) {
-                    MapProvider.osm => 'OSM',
-                    MapProvider.amap => '高德',
-                    MapProvider.google => 'G',
-                    MapProvider.ovital => '奥维',
-                  },
-                  // 可见标签是缩写（「G」/「OSM」），语义要说全称 + 这是什么。
-                  semanticLabel: '地图源：${switch (settings.mapProvider) {
-                    MapProvider.osm => 'OpenStreetMap',
-                    MapProvider.amap => '高德地图',
-                    MapProvider.google => '谷歌地图',
-                    MapProvider.ovital => '奥维地图',
-                  }}，点按切换',
-                  onTap: () {
-                    final providers = MapProvider.values;
-                    final next = providers[
-                        (settings.mapProvider.index + 1) % providers.length];
-                    ref
-                        .read(settingsProvider.notifier)
-                        .update((p) => p.copyWith(mapProvider: next));
-                  },
-                ),
-                _MapChip(
-                  icon: settings.darkMap
-                      ? Icons.dark_mode_rounded
-                      : Icons.light_mode_outlined,
-                  semanticLabel: settings.darkMap
-                      ? '地图夜间配色已开，点按关闭'
-                      : '地图夜间配色已关，点按开启',
-                  onTap: () => ref
-                      .read(settingsProvider.notifier)
-                      .update((p) => p.copyWith(darkMap: !p.darkMap)),
-                ),
-                // 热图＝3D 地图模式：一点就切入 3D 热力山脊（人生点点式），
-                // 长按打开样式面板（色板 / 曝光 / 粗细 / 时间范围）。
-                _MapChip(
-                  icon: Icons.local_fire_department_rounded,
-                  semanticLabel: '进入 3D 热力图',
-                  longPressHint: '调整热图样式',
-                  onTap: _enterHeat3D,
-                  onLongPress: () => showHeatStyleSheet(context),
-                ),
-                // Rotation lock toggle — lives in the existing top-left chip
-                // row so it doesn't cover any other control. Default state
-                // (off) shows a "locked" icon; tapping enables two-finger
-                // rotation.
-                _MapChip(
-                  icon: settings.allowMapRotation
-                      ? Icons.screen_rotation_rounded
-                      : Icons.screen_lock_rotation_rounded,
-                  semanticLabel: settings.allowMapRotation
-                      ? '双指旋转已开启，点按锁定朝北'
-                      : '地图已锁定朝北，点按允许双指旋转',
-                  onTap: () {
-                    final next = !settings.allowMapRotation;
-                    ref
-                        .read(settingsProvider.notifier)
-                        .update((p) => p.copyWith(allowMapRotation: next));
-                    // Snap back to north when locking, so we don't leave the
-                    // map stuck at an angle the user can no longer correct.
-                    if (!next) _mapCtrl.rotate(0);
-                  },
-                ),
-                // Compass — only visible when the map has been rotated
-                // off-north. Reads from `_mapRotation` (mirrored from
-                // controller via onMapEvent), NOT `_mapCtrl.camera`,
-                // because the camera throws before first render.
-                if (_mapRotation.abs() > 0.5)
-                  _CompassChip(
-                    bearingDeg: _mapRotation,
-                    onTap: () => _mapCtrl.rotate(0),
-                  ),
-              ],
-            ),
-          ),
-          // ── Bottom-right: signal-strength chip (always visible) ──
-          //    Moved out of the top-center where it sat over the map and
-          //    obscured content. Anchored above the 64px bottom nav bar,
-          //    below the right-hand FAB column.
-          Positioned(
-            right: 12,
-            bottom: 110,
-            child: IgnorePointer(
-              child: _SignalChip(
-                accuracyMeters: _accuracyMeters,
-                reportedAt: _accuracyAt,
-              ),
-            ),
-          ),
-          // (REC pill removed — the centre record button already shows the
-          // live recording state, so a second top-centre indicator was
-          // redundant and covered the map.)
-          // ── Top-left: layer selector chip. Sits BELOW the existing
-          //    map-style/provider chips at +8 so it doesn't overlap them.
-          //    The "active" layer is where new fog reveals get written;
-          //    visibility controls which layers FogLayer renders.
-          Positioned(
-            top: MediaQuery.of(context).padding.top + 56,
-            left: 12,
-            child: _LayerChip(
-              activeId: activeLayerId,
-              layers: layersAsync.maybeWhen(
-                data: (rows) => rows,
-                orElse: () => const <db_t.TrackLayer>[],
-              ),
-              onSelectActive: (id) =>
-                  ref.read(activeLayerProvider.notifier).select(ref
-                      .read(layersProvider)
-                      .requireValue
-                      .firstWhere((l) => l.id == id)),
-              onToggleVisible: (l) async {
-                // copyWith preserves the per-layer style columns; building
-                // a fresh TrackLayer would null them out.
-                await ref
-                    .read(dbProvider)
-                    .updateLayer(l.copyWith(visible: !l.visible));
-                // Force fog re-render after visibility change.
-                ref.read(fogRefreshProvider.notifier).state++;
+              onPositionChanged: (camera, hasGesture) {
+                if (!hasGesture) return;
+                _cameraTouched = true;
+                _follow.value = false;
               },
-              onManage: () => context.push('/layers'),
+              onMapEvent: _onMapEvent,
+              onTap: (_, at) => _onMapTap(at),
+              onLongPress: simulates
+                  ? (_, at) {
+                      final wgs = _toWgs(at.latitude, at.longitude);
+                      _sim.start(wgs.latitude, wgs.longitude);
+                    }
+                  : null,
             ),
-          ),
-          // ── Top-right: Profile / stats chip (FOW style) ──
-          Positioned(
-            top: MediaQuery.of(context).padding.top + 8,
-            right: 12,
-            child: _ProfileCard(
-              compact: false,
-              onTap: () => showProfileSheet(context),
-            ),
-          ),
-          // ── Pin visibility toggle (sits just below the profile chip). ──
-          // When any pins are hidden (either everything, or individually),
-          // a "show" badge appears so the user can recover. Otherwise it's
-          // a single quick-hide button.
-          Positioned(
-            top: MediaQuery.of(context).padding.top + 64,
-            right: 16,
-            // Tooltip 交给 _MapFab 自己挂（见那里的注释），这里只给标签。
-            child: _MapFab(
-              icon: (_allPinsHidden || _hiddenJournalIds.isNotEmpty)
-                  ? Icons.visibility_outlined
-                  : Icons.visibility_off_outlined,
-              semanticLabel: (_allPinsHidden || _hiddenJournalIds.isNotEmpty)
-                  ? '恢复显示手账气泡'
-                  : '隐藏全部手账气泡',
-              onTap: () => setState(() {
-                if (_allPinsHidden || _hiddenJournalIds.isNotEmpty) {
-                  _allPinsHidden = false;
-                  _hiddenJournalIds.clear();
-                } else {
-                  _allPinsHidden = true;
-                }
-              }),
-            ),
-          ),
-          // ─── Debug simulation panel ───
-          if ((kDebugMode || ref.watch(settingsProvider).debugMode) &&
-              _simActive)
-            Positioned(
-              left: 12,
-              bottom: 80,
-              child: _SimPanel(
-                bearing: _simBearing,
-                walking: _simTimer != null,
-                onStep: _simStep,
-                onBearingChanged: (b) => setState(() => _simBearing = b),
-                onToggleWalk: _toggleSimWalk,
-                onStop: () {
-                  _simTimer?.cancel();
-                  _simTimer = null;
-                  setState(() => _simActive = false);
-                },
-              ),
-            ),
-          if ((kDebugMode || ref.watch(settingsProvider).debugMode) &&
-              !_simActive)
-            Positioned(
-              left: 12,
-              bottom: 80,
-              child: _MapFab(
-                icon: Icons.bug_report_rounded,
-                semanticLabel: '打开模拟行走面板',
-                onTap: () => setState(() {
-                  _simActive = true;
-                  if (_wgsLat != null) _simLat = _wgsLat!;
-                  if (_wgsLng != null) _simLng = _wgsLng!;
-                }),
-              ),
-            ),
-          // ── AI 旅伴：像素头像入口（debug 按钮上方）。通话中呼吸发光，
-          //    收起卡片有新回复时亮一颗琥珀像素点。──
-          Positioned(
-            left: 12,
-            bottom: 136,
-            // CompanionAvatarButton 是一张像素脸（CustomPaint），自己没有标签；
-            // 它不在本次改动范围内，所以在调用点补上语义。
-            child: Semantics(
-              button: true,
-              label: _companionOpen ? 'AI 旅伴，点按收起' : 'AI 旅伴',
-              child: CompanionAvatarButton(
-                onTap: () {
-                  if (_companionOpen) {
-                    _companionKey.currentState?.close();
-                  } else {
-                    setState(() => _companionOpen = true);
-                    final c = ref.read(companionProvider);
-                    c.setCardOpen(true);
-                    c.updatePosition(_wgsLat, _wgsLng);
-                  }
-                },
-              ),
-            ),
-          ),
-          // Read-only badge (web / 展示模式). Enable debug mode to unlock
-          // recording — see viewOnlyProvider (the backdoor).
-          if (ref.watch(viewOnlyProvider))
-            Positioned(
-              top: MediaQuery.of(context).padding.top + 8,
-              left: 0,
-              right: 0,
-              child: IgnorePointer(
-                child: Center(
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.55),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: const Text('只读 · 展示模式',
-                        style: TextStyle(color: Colors.white, fontSize: 12)),
-                  ),
-                ),
-              ),
-            ),
-          // Hint that appears once the user starts pinching at the zoom
-          // floor, guiding them into the 3D globe.
-          if (_atMinZoom && _zoomOutTries > 0)
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: MediaQuery.of(context).padding.bottom + 90,
-              child: IgnorePointer(
-                child: Center(
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.62),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text(
-                      kIsWeb
-                          ? '🌐 再点「−」缩小 ${3 - _zoomOutTries} 次进入 3D 地球'
-                          : '🌐 再捏合缩小 ${3 - _zoomOutTries} 次进入 3D 地球',
-                      style: const TextStyle(color: Colors.white, fontSize: 13),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          // ── AI 旅伴侧吸卡片：左缘滑入，悬浮在地图上；键盘弹出时跟随
-          //    viewInsets 上移（Scaffold 不再 resize）。──
-          if (_companionOpen)
-            Positioned(
-              // -6 让贴边侧的像素阶梯角滑出屏外，卡片看起来是“吸”在左缘的。
-              left: -6,
-              bottom: MediaQuery.of(context).viewInsets.bottom > 0
-                  ? MediaQuery.of(context).viewInsets.bottom + 8
-                  : 136,
-              width: math.min(342.0, MediaQuery.of(context).size.width * 0.92),
-              height: math.min(
-                  470.0,
-                  MediaQuery.of(context).size.height -
-                      MediaQuery.of(context).padding.top -
-                      56 -
-                      (MediaQuery.of(context).viewInsets.bottom > 0
-                          ? MediaQuery.of(context).viewInsets.bottom + 8
-                          : 136)),
-              child: CompanionCard(
-                key: _companionKey,
-                onClosed: () {
-                  if (mounted) setState(() => _companionOpen = false);
-                  ref.read(companionProvider).setCardOpen(false);
-                },
-              ),
-            ),
-          // ── 3D 热图模式：实时瓦片 3D 地图，全屏覆盖（FAB/底栏此时隐藏）。──
-          if (_tiltCam != null)
-            Positioned.fill(
-              child: Heat3DView(
-                initialCamera: _tiltCam!,
-                onExit: _exitHeat3D,
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  /// First-recording nudge — once per install, on Android only.
-  /// Pops a soft dialog explaining the background-recording pitfalls
-  /// and offering to take the user to the permission walkthrough.
-  /// Skipped silently after the first acknowledgement so it never
-  /// becomes nagware.
-  Future<void> _maybeOfferPermissionWalkthrough() async {
-    final prefs = await SharedPreferences.getInstance();
-    if (prefs.getBool('perm_walkthrough_offered_v1') == true) return;
-    await prefs.setBool('perm_walkthrough_offered_v1', true);
-    if (!mounted) return;
-    final go = await showDialog<bool>(
-      context: context,
-      builder: (dctx) => AlertDialog(
-        icon: const Icon(Icons.shield_outlined),
-        title: const Text('后台记录会被系统杀掉'),
-        content: const Text(
-          '安卓手机厂商默认会限制后台 App。如果你想锁屏 / 切后台后还能继续记录轨迹，'
-          '需要授予「始终允许定位」、加入电池豁免、打开自启动开关。\n\n'
-          '这一步只需要做一次。',
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(dctx, false),
-              child: const Text('稍后')),
-          FilledButton(
-              onPressed: () => Navigator.pop(dctx, true),
-              child: const Text('去设置')),
-        ],
-      ),
-    );
-    if (go == true && mounted) context.push('/permissions');
-  }
-
-  /// Read the live camera zoom, falling back to [fallback] before the map
-  /// has rendered its first frame (reading `_mapCtrl.camera` then throws).
-  double _safeZoom([double fallback = 16]) {
-    try {
-      return _mapCtrl.camera.zoom;
-    } catch (_) {
-      return fallback;
-    }
-  }
-
-  /// Re-centre the camera on the user's current position. Keeps the current
-  /// zoom unless [zoom] is given (the locate FAB passes a fixed zoom so a
-  /// deliberate tap always frames the user nicely).
-  void _recenterOnUser({double? zoom}) {
-    if (_wgsLat == null || _wgsLng == null) return;
-    _mapCtrl.move(_toDisplay(_wgsLat!, _wgsLng!), zoom ?? _safeZoom());
-  }
-
-  /// Fly the camera to the centre of a just-imported FOW region and clear the
-  /// one-shot focus provider. Disarms follow so a live fix doesn't immediately
-  /// yank the camera back off the imported area.
-  void _consumeFogImportFocus(LatLng wgs) {
-    _followCamera = false;
-    final display = _toDisplay(wgs.latitude, wgs.longitude);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      try {
-        _mapCtrl.move(display, 10);
-      } catch (_) {
-        // Map controller not attached yet — safe to ignore; the user can
-        // still pan there manually.
-      }
-    });
-    ref.read(fogImportFocusProvider.notifier).state = null;
-  }
-
-  /// Fly to a place / visit picked on another page (timeline, stats).
-  void _consumeMapFocus(({double lat, double lng, double zoom}) f) {
-    _followCamera = false;
-    final display = _toDisplay(f.lat, f.lng);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      try {
-        _mapCtrl.move(display, f.zoom);
-      } catch (_) {}
-    });
-    ref.read(mapFocusProvider.notifier).state = null;
-  }
-
-  /// Called on every position update. While recording and follow is armed,
-  /// the camera tracks the user. A no-op otherwise, so panning the map when
-  /// not recording (or after a manual gesture) stays put.
-  void _maybeFollowCamera() {
-    if (!_followCamera) return;
-    if (!ref.read(recordingActiveProvider)) return;
-    _recenterOnUser();
-  }
-
-  Future<void> _gotoCurrent() async {
-    // Tapping locate always restores the default centred-follow behaviour.
-    if (!_followCamera) setState(() => _followCamera = true);
-    if (_wgsLat != null && _wgsLng != null) {
-      final display = _toDisplay(_wgsLat!, _wgsLng!);
-      _mapCtrl.move(display, 16);
-      return;
-    }
-    final pos = await ref.read(locationServiceProvider).currentOnce();
-    if (pos != null) {
-      final display = _toDisplay(pos.latitude, pos.longitude);
-      _mapCtrl.move(display, 16);
-    }
-  }
-
-  Future<void> _showNearbyJournals() async {
-    if (_wgsLat == null || _wgsLng == null) {
-      // Top toast so this doesn't dock to the bottom Scaffold and
-      // hide the centred REC button. Same UX as "已开始记录" etc.
-      // orange.shade700 配 TopToast 写死的白字只有 2.70:1，是这一轮里最糟的
-      // 一处；toastWarning 同色相压深到 6.51:1。
-      TopToast.show(context, '还没有位置',
-          background: MapChrome.toastWarning);
-      return;
-    }
-    final db = ref.read(dbProvider);
-    final all = await db.recentJournal(limit: 200);
-    // 5 km approximate filter using lat/lng deltas.
-    final lat = _wgsLat!;
-    final lng = _wgsLng!;
-    const km5 = 0.045; // ~5 km
-    final near = all
-        .where((j) => (j.lat - lat).abs() < km5 && (j.lng - lng).abs() < km5)
-        .toList()
-      ..sort((a, b) {
-        final da = (a.lat - lat).abs() + (a.lng - lng).abs();
-        final db = (b.lat - lat).abs() + (b.lng - lng).abs();
-        return da.compareTo(db);
-      });
-    if (!mounted) return;
-    showModalBottomSheet<void>(
-      useRootNavigator: true,
-      context: context,
-      showDragHandle: true,
-      backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(10)),
-      ),
-      builder: (sheetCtx) => SafeArea(
-        child: SizedBox(
-          height: MediaQuery.of(context).size.height * 0.55,
-          child: Column(
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 12, 10),
-                child: Row(
-                  children: [
-                    Icon(Icons.near_me_rounded,
-                        size: 20, color: Theme.of(context).colorScheme.primary),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Text('附近的旅行手账',
-                              style: TextStyle(
-                                  fontSize: 17, fontWeight: FontWeight.w700)),
-                          Text(
-                              near.isEmpty
-                                  ? '~5km 内暂无'
-                                  : '~5km 内 ${near.length} 条',
-                              style: TextStyle(
-                                  fontSize: 12,
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .onSurfaceVariant)),
-                        ],
-                      ),
-                    ),
-                    FilledButton.icon(
-                      icon: const Icon(Icons.add_rounded, size: 18),
-                      label: const Text('新建'),
-                      onPressed: () {
-                        Navigator.pop(sheetCtx);
-                        _quickNewJournal();
-                      },
-                    ),
-                  ],
+              // 设置没读完时不知道用户选的是哪家底图，先画默认的等于白下一屏。
+              //
+              // 底图始终按原亮度画：夜间配色压暗的是上面的迷雾，走过的路露出来的
+              // 仍是明亮的原图。
+              if (settings.loaded && _cameraReady)
+                buildTileLayer(
+                  provider: settings.mapProvider,
+                  style: settings.mapStyle,
+                  customOsmUrl: settings.customOsmTileUrl,
+                  ovitalUrl: settings.ovitalTileUrl,
                 ),
+              // Cold-start guard: until prefs AND the layer list are loaded
+              // we can't know the real veil/visible layers, and the frames
+              // in between flashed a bright unfogged map ("闪一下白色地图").
+              // Cover the map with the veil (the default one until prefs are
+              // in) for those first frames; the real fog takes over the
+              // moment the data is in. Never both at once: two veils stacked
+              // read as a dark flash.
+              if (!settings.loaded || layersAsync.isLoading)
+                IgnorePointer(
+                  child: ColoredBox(
+                    color: fogVeil,
+                    child: const SizedBox.expand(),
+                  ),
+                )
+              // Explored-area fog. Rendered whenever there are visible layers
+              // OR dark mode is on (empty data → a solid dark scrim).
+              else if (visibleLayers.isNotEmpty || settings.darkMap)
+                FogTileLayer(
+                  db: ref.read(dbProvider),
+                  layerIds: [for (final l in visibleLayers) l.id],
+                  veil: fogVeil,
+                  // 设了颜色的图层，走过的路按那个颜色罩一层；没设的就只是露出底图。
+                  tints: {
+                    for (final l in visibleLayers)
+                      if (l.pathColor != null)
+                        l.id: Color(l.pathColor!).withValues(
+                            alpha: (l.pathOpacity ?? 0.6).clamp(0.0, 1.0)),
+                  },
+                  trailLevel: settings.trailLevel,
+                  mapProvider: settings.mapProvider,
+                  refreshKey: fogRefresh,
+                  // Live reveal/erase rows only re-bake the tiles they touch;
+                  // fogRefresh (imports, layer ops) still forces a full reload.
+                  changes: ref.read(fogEngineProvider).changes,
+                ),
+              ValueListenableBuilder(
+                valueListenable: _loc.fix,
+                builder: (_, fix, __) => MarkerLayer(markers: [
+                  if (fix != null)
+                    Marker(
+                      point: _toDisplay(fix.lat, fix.lng),
+                      width: 36,
+                      height: 36,
+                      child: _LocationDot(
+                          simulated: fix.simulated, heading: fix.heading),
+                    ),
+                ]),
               ),
-              const Divider(height: 1),
-              Expanded(
-                child: near.isEmpty
-                    ? Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Text('附近 5km 还没有手账'),
-                            const SizedBox(height: 12),
-                            FilledButton.tonalIcon(
-                              icon: const Icon(Icons.add_rounded),
-                              label: const Text('在这里写下第一条'),
-                              onPressed: () {
-                                Navigator.pop(sheetCtx);
-                                _quickNewJournal();
-                              },
-                            ),
-                          ],
-                        ),
-                      )
-                    : ListView.builder(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 8),
-                        itemCount: near.length,
-                        itemBuilder: (_, i) {
-                          final j = near[i];
-                          final distance =
-                              haversineMeters(lat, lng, j.lat, j.lng);
-                          return _JournalCard(
-                            entry: j,
-                            distanceMeters: distance,
-                            onTap: () async {
-                              Navigator.pop(context);
-                              _mapCtrl.move(_toDisplay(j.lat, j.lng), 16);
-                              await journal_ui.openJournalDetail(
-                                  context, ref, j);
-                              if (mounted) setState(_reloadJournalPins);
-                            },
-                          );
-                        },
-                      ),
-              ),
+              _PeerTrailsLayer(toDisplay: _toDisplay),
+              _JournalPinsLayer(toDisplay: _toDisplay, toWgs: _toWgs),
             ],
           ),
         ),
@@ -1691,125 +699,286 @@ class _MapScreenState extends ConsumerState<MapScreen>
     );
   }
 
-  void _showPinHideMenu(db_t.JournalEntry j) {
-    showModalBottomSheet<void>(
-      useRootNavigator: true,
-      context: context,
-      builder: (sheetCtx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+  void _onPointerUp(PointerEvent e) {
+    _globe.pointerUp(e);
+    if (!_globe.touching) FogTileLayer.setGestureActive(false);
+  }
+
+  /// 左上角：底图、夜间、热图、指南针，和正在记录的图层。
+  Widget _topLeft(AppSettings settings, {required bool oneRow}) {
+    final satellite = settings.mapStyle == MapStyle.satellite;
+    void update(AppSettings Function(AppSettings) f) =>
+        ref.read(settingsProvider.notifier).update(f);
+    return Flex(
+      // 横屏高度金贵，图层胶囊并进同一行；竖屏另起一行。
+      direction: oneRow ? Axis.horizontal : Axis.vertical,
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 8,
+      children: [
+        // 手机分屏时只有三百多宽，一行放不下就换行，不然会被资料卡盖住。
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
           children: [
-            ListTile(
-              leading: const Icon(Icons.visibility_off_outlined),
-              title: Text('隐藏这条手账气泡（"${j.title}"）'),
-              onTap: () {
-                Navigator.pop(sheetCtx);
-                setState(() => _hiddenJournalIds.add(j.id));
-              },
+            _MapFab(
+              icon: satellite ? Icons.satellite_alt : Icons.map_outlined,
+              semanticLabel:
+                  satellite ? '底图：卫星影像，点按切换为标准地图' : '底图：标准地图，点按切换为卫星影像',
+              onTap: () => update((p) => p.copyWith(
+                  mapStyle: satellite ? MapStyle.standard : MapStyle.satellite)),
             ),
-            ListTile(
-              leading: const Icon(Icons.visibility_off_rounded),
-              title: const Text('隐藏全部手账气泡'),
-              onTap: () {
-                Navigator.pop(sheetCtx);
-                setState(() => _allPinsHidden = true);
-              },
+            _MapFab(
+              icon: settings.darkMap
+                  ? Icons.dark_mode_rounded
+                  : Icons.light_mode_outlined,
+              semanticLabel: settings.darkMap ? '地图夜间配色已开，点按关闭' : '地图夜间配色已关，点按开启',
+              onTap: () => update((p) => p.copyWith(darkMap: !p.darkMap)),
+            ),
+            _MapFab(
+              icon: Icons.local_fire_department_rounded,
+              semanticLabel: '进入 3D 热力图',
+              longPressHint: '调整热图样式',
+              onTap: _enterHeat,
+              onLongPress: () => showHeatStyleSheet(context),
+            ),
+            ValueListenableBuilder(
+              valueListenable: _rotation,
+              builder: (_, degrees, __) => degrees.abs() <= 0.5
+                  ? const SizedBox.shrink()
+                  : _CompassButton(
+                      bearingDeg: degrees,
+                      onTap: () => _mapCtrl.rotate(0),
+                    ),
             ),
           ],
         ),
-      ),
+        // 名字长了就截短，不压到资料卡上。
+        if (oneRow) const Flexible(child: _LayerChip()) else const _LayerChip(),
+      ],
     );
   }
 
-  Future<void> _quickNewJournal() async {
-    // Reuse the same editor as the 旅行手账 page so the user gets one
-    // consistent journal-creation flow (title + rich text + media + EXIF
-    // GPS) instead of two separate dialogs that go out of sync.
-    final changed = await journal_ui.showJournalEditor(context, ref);
-    if (changed && mounted) setState(_reloadJournalPins);
-  }
+  /// 地图上的控件。每颗至少 48dp、两两不重叠，常见的三种屏幕各有一条测试看着。
+  ///
+  /// 横屏时左上角被竖栏挡开，右上角再让出一块：车机的系统悬浮球就停在最上方两角，
+  /// 放在那里的按钮点不到。
+  List<Widget> _controls(BuildContext context,
+      {required bool rail, required bool recording}) {
+    final settings = ref.watch(settingsProvider);
+    final viewOnly = ref.watch(viewOnlyProvider);
+    final pad = MediaQuery.viewPaddingOf(context);
+    final top = pad.top + 8;
+    final right = pad.right + (rail ? 24.0 : 16.0);
+    final bottom = pad.bottom + (rail ? 16.0 : kNavBarHeight + 12);
+    final editing = _editMode != _EditMode.none;
+    // 车机分屏又把界面放大时，横屏也只有五百多宽：图层另起一行，资料卡只留头像。
+    final narrow = MediaQuery.sizeOf(context).width < 640;
+    // 窄窗里编辑条要占满底下一行，旅伴头像和信号读数先让开。
+    final squeezed = editing && rail && narrow;
 
-  /// The actual journal-pin MarkerLayer at a given pin [scale]. Extracted so
-  /// the zoom-bucketed wrapper can cache the whole subtree between bucket
-  /// flips (pin thumbnails use Image.file — rebuilding them per frame was
-  /// needless decode-cache churn).
-  Widget _buildPinLayer(List<db_t.JournalEntry> list, double scale) {
-    return MarkerLayer(
-      markers: list.map((j) {
-        final p = _toDisplay(j.lat, j.lng);
-        return Marker(
-          point: p,
-          width: 44 * scale,
-          height: 54 * scale,
-          alignment: Alignment.bottomCenter,
-          // Counter-rotate so the pin always stays upright
-          // (tip pointing down) however the map is rotated.
-          rotate: true,
-          // 标签在 _JournalPin 里给（「手账：标题」）；这里补上「是颗按钮」与
-          // 长按能做什么——长按菜单在视觉上没有任何提示。
-          child: Semantics(
-            button: true,
-            onLongPressHint: '隐藏这条手账气泡',
-            child: GestureDetector(
-              onTap: () async {
-                await journal_ui.openJournalDetail(context, ref, j);
-                if (mounted) setState(_reloadJournalPins);
-              },
-              onLongPress: () => _showPinHideMenu(j),
-              // Each pin is a blurred shadow + anti-aliased circular clip +
-              // photo: cache its raster so panning only translates the layer
-              // instead of re-painting every visible pin per frame.
-              child: RepaintBoundary(
-                child: FittedBox(
-                  fit: BoxFit.contain,
-                  child: _JournalPin(entry: j),
+    return [
+      Positioned(
+        top: top,
+        left: 12,
+        right: pad.right + (rail ? 88.0 : 12.0),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: 8,
+          children: [
+            Expanded(
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: _topLeft(settings, oneRow: rail && !narrow),
+              ),
+            ),
+            _ProfileCard(
+                compact: rail && narrow,
+                onTap: () => showProfileSheet(context)),
+          ],
+        ),
+      ),
+      Positioned(
+        right: right,
+        bottom: bottom,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          spacing: 8,
+          children: [
+            _MapFab(
+              icon: Icons.add_rounded,
+              semanticLabel: '放大',
+              onTap: () => _zoomBy(1),
+            ),
+            ValueListenableBuilder(
+              valueListenable: _globe,
+              builder: (_, tries, __) => _MapFab(
+                icon: Icons.remove_rounded,
+                // 已经缩到底时，这颗按钮的意思变成「再按几次进地球」。
+                semanticLabel:
+                    tries == 0 ? '缩小' : '缩小，再按 ${_globe.left} 次进入 3D 地球',
+                active: tries > 0,
+                onTap: _zoomOut,
+              ),
+            ),
+            if (!viewOnly)
+              _MapFab(
+                icon: editing ? Icons.close_rounded : Icons.edit_rounded,
+                semanticLabel: editing ? '退出编辑' : '编辑足迹',
+                active: editing,
+                activeColor: MapChrome.brandDeep,
+                onTap: () => setState(() => _editMode =
+                    editing ? _EditMode.none : _EditMode.erase),
+              ),
+            ValueListenableBuilder(
+              valueListenable: _follow,
+              builder: (_, follow, __) => _MapFab(
+                // 录制中把地图拖开后换成空心图标，提示点一下就回来继续跟着。
+                icon: recording && !follow
+                    ? Icons.location_searching_rounded
+                    : Icons.my_location_rounded,
+                semanticLabel: !recording
+                    ? '回到我的位置'
+                    : follow
+                        ? '正在跟随我的位置'
+                        : '回到我的位置并继续跟随',
+                active: recording && follow,
+                onTap: _locateMe,
+              ),
+            ),
+            if (!squeezed)
+              ValueListenableBuilder(
+                valueListenable: _loc.fix,
+                builder: (_, fix, __) =>
+                    IgnorePointer(child: _SignalChip(fix: fix)),
+              ),
+          ],
+        ),
+      ),
+      if (!squeezed)
+        Positioned(
+          left: 12,
+          bottom: bottom,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 8,
+            children: [
+              if (kDebugMode || settings.debugMode)
+                ListenableBuilder(
+                  listenable: _sim,
+                  builder: (_, __) => _sim.active
+                      ? _SimPanel(sim: _sim)
+                      : _MapFab(
+                          icon: Icons.bug_report_rounded,
+                          semanticLabel: '打开模拟行走面板',
+                          onTap: () {
+                            final c = _mapCtrl.camera.center;
+                            final at = _loc.fix.value;
+                            final wgs = _toWgs(c.latitude, c.longitude);
+                            _sim.start(at?.lat ?? wgs.latitude,
+                                at?.lng ?? wgs.longitude);
+                          },
+                        ),
                 ),
+              Semantics(
+                button: true,
+                label: _companionOpen ? 'AI 旅伴，点按收起' : 'AI 旅伴',
+                child: CompanionAvatarButton(onTap: _toggleCompanion),
+              ),
+            ],
+          ),
+        ),
+      if (editing)
+        Positioned(
+          top: rail ? null : top + 112,
+          bottom: rail ? bottom : null,
+          left: rail && !narrow ? 84 : 12,
+          right: rail ? (narrow ? right + 56 : 148) : 12,
+          child: Center(
+            heightFactor: 1,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: _EditPanel(
+                mode: _editMode,
+                radius: _brushRadius,
+                onMode: (m) => setState(() => _editMode = m),
+                onRadius: (r) => setState(() => _brushRadius = r),
               ),
             ),
           ),
-        );
-      }).toList(),
-    );
-  }
-
-  Future<void> _onMapTap(LatLng latlng, int layerId) async {
-    final fog = ref.read(fogEngineProvider);
-    final db = ref.read(dbProvider);
-    final wgs = _fromDisplay(latlng.latitude, latlng.longitude);
-    final radius = ref.read(settingsProvider).fogPenRadius;
-    if (_editMode == _EditMode.add) {
-      // The visible trail is drawn from track_points, so a manual dab has
-      // to insert a point (not just paint the fog bitmap) to show up. We
-      // still reveal the fog bitmap so exploration stats stay correct.
-      // Width = brush diameter so the dab renders at the brush radius.
-      await db.insertManualPoint(
-        lat: wgs.latitude,
-        lng: wgs.longitude,
-        layerId: layerId,
-        width: radius * 2,
-      );
-      await fog.revealDisc(
-        lat: wgs.latitude,
-        lng: wgs.longitude,
-        radiusMeters: radius,
-        layerId: layerId,
-      );
-      ref.read(fogRefreshProvider.notifier).state++;
-    } else if (_editMode == _EditMode.erase) {
-      // Delete the actual track points under the brush — that's what the
-      // render reads now — then clear the fog bitmap for stats. Without
-      // the point delete the trail would just redraw on the next refresh.
-      await db.erasePointsAround(wgs.latitude, wgs.longitude, radius,
-          layerId: layerId);
-      await fog.erase(
-        lat: wgs.latitude,
-        lng: wgs.longitude,
-        radiusMeters: radius,
-        layerId: layerId,
-      );
-      ref.read(fogRefreshProvider.notifier).state++;
-    }
+        ),
+      // 底部正中的说明：只读模式，以及「再缩几次进 3D 地球」。
+      Positioned(
+        left: 84,
+        right: 84,
+        bottom: bottom + (rail ? 0 : 40),
+        child: IgnorePointer(
+          child: ValueListenableBuilder(
+            valueListenable: _globe,
+            builder: (_, tries, __) => Column(
+              spacing: 8,
+              children: [
+                if (tries > 0)
+                  _MapNote(kIsWeb
+                      ? '再点 ${_globe.left} 次「−」进入 3D 地球'
+                      : '再缩小 ${_globe.left} 次进入 3D 地球'),
+                if (viewOnly) const _MapNote('只读 · 展示模式'),
+              ],
+            ),
+          ),
+        ),
+      ),
+      if (_companionOpen)
+        Builder(builder: (context) {
+          // 只有这一小块跟着键盘动画重建。
+          final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+          final size = MediaQuery.sizeOf(context);
+          final card = CompanionCard(
+            key: _companionKey,
+            onClosed: () {
+              if (mounted) setState(() => _companionOpen = false);
+              ref.read(companionProvider).setCardOpen(false);
+            },
+          );
+          // -6 让贴边侧的像素阶梯角滑出屏外，卡片看起来是“吸”在左缘的。
+          //
+          // 横屏的高度本来就不多，弹出键盘后更是只剩一百多 dp，所以那时贴满整个
+          // 高度；竖屏悬在头像上方，把地图尽量让出来。
+          if (rail) {
+            return Positioned(
+              left: -6,
+              top: pad.top,
+              bottom: math.max(keyboard, pad.bottom),
+              width: math.min(400.0, size.width * 0.5),
+              child: card,
+            );
+          }
+          final lift = keyboard > 0 ? keyboard + 8 : bottom + 60;
+          return Positioned(
+            left: -6,
+            bottom: lift,
+            width: math.min(342.0, size.width * 0.92),
+            height: math.min(470.0, size.height - top - lift),
+            child: card,
+          );
+        }),
+    ];
   }
 }
 
-enum _EditMode { none, add, erase }
+/// 压在地图上的一句短说明。
+class _MapNote extends StatelessWidget {
+  final String text;
+  const _MapNote(this.text);
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: MapChrome.readout,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Text(text,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: MapChrome.onChrome, fontSize: 13)),
+      );
+}

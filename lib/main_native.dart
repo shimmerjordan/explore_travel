@@ -2,9 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'services/location/background_task.dart';
 
-void initPlatform() {
+void initPlatform({required bool car}) {
   FlutterForegroundTask.initCommunicationPort();
-  BackgroundLocation.init();
+  BackgroundLocation.init(car: car);
 }
 
 Widget wrapWithForegroundTask({required Widget child}) {

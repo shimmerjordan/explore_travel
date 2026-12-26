@@ -155,8 +155,6 @@ String rasterTileUrl({
 Widget buildTileLayer({
   required MapProvider provider,
   required MapStyle style,
-  String? amapKey,
-  String? googleKey,
 
   /// 自定义的 OSM 镜像地址，国内直连 tile.openstreetmap.org 常打不开。
   String? customOsmUrl,

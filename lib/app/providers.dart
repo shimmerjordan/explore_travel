@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:latlong2/latlong.dart';
 import 'package:uuid/uuid.dart';
 import '../core/prefs.dart';
 import '../data/db/database.dart';
@@ -11,6 +10,7 @@ import '../services/ai/companion_controller.dart';
 import '../services/ai/stt_service.dart';
 import '../services/ai/trip_plan.dart';
 import '../services/ai/tts_service.dart';
+import '../services/device/app_update.dart';
 import '../services/fog/fog_engine.dart';
 import '../services/location/location_service.dart';
 import '../services/map/tile_providers.dart' show normalizeTileTemplate;
@@ -43,7 +43,7 @@ final prefsStoreProvider = Provider((_) => PrefsStore());
 ///
 /// **Backdoor**: enabling debug mode disables read-only — so a developer can
 /// unlock recording/editing on web by toggling debug mode (tap the version
-/// label 10× on the menu screen). `&&` short-circuits on native, so this never
+/// label 10× on the About page). `&&` short-circuits on native, so this never
 /// reads settings there (and stays test-safe).
 final viewOnlyProvider =
     Provider<bool>((ref) => kIsWeb && !ref.watch(settingsProvider).debugMode);
@@ -130,6 +130,15 @@ final dbProvider = Provider<AppDb>((ref) {
 
 final fogEngineProvider =
     Provider<FogEngine>((ref) => FogEngine(ref.watch(dbProvider)));
+
+/// 应用内更新，只在安卓上有意义。
+final updateProvider = StateNotifierProvider<AppUpdater, UpdateState>((ref) {
+  final facts = ref.read(deviceProvider).facts;
+  return AppUpdater(
+      server: () => ref.read(settingsProvider).nasServerUrl,
+      abis: facts.abis,
+      sdk: facts.sdk);
+});
 
 final locationServiceProvider = Provider((ref) =>
     LocationService(isGcj02: () => ref.read(deviceProvider).gpsIsGcj02));
@@ -304,14 +313,6 @@ final fogRefreshProvider = StateProvider<int>((ref) => 0);
 /// backup restore) land in the DB but the map's cached pin list goes stale
 /// and they silently never appear as pins.
 final journalRefreshProvider = StateProvider<int>((ref) => 0);
-
-/// When a FOW import finishes, the centre (WGS-84) of the imported fog. The
-/// map watches this and flies there so the freshly-revealed region is on
-/// screen. FoW Sync data carries ONLY the fog bitmap (no GPS tracks), so the
-/// only visible effect of an import is cleared fog — which is otherwise easy
-/// to miss when it's far from the user's current location. Reset to null
-/// after the map has moved.
-final fogImportFocusProvider = StateProvider<LatLng?>((ref) => null);
 
 /// Last position rendered as the user's "current location pin" on the map.
 /// Updated by [MapScreen]'s location-stream listener (and by the debug
