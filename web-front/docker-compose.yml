@@ -50,9 +50,6 @@ services:
     environment:
       EJ_LISTEN: "0.0.0.0:48080"
       EJ_DATA_DIR: "/data"
-      # Read proxy for private images / CORS-less hosts (off by default).
-      EJ_PROXY_ENABLED: "${EJ_PROXY_ENABLED:-false}"
-      EJ_PROXY_ALLOW_HOSTS: "${EJ_PROXY_ALLOW_HOSTS:-}"
       EJ_TOKEN_TTL_SECS: "${EJ_TOKEN_TTL_SECS:-3600}"
       # 经 frp / Cloudflare / 任何反代暴露时**必须**设为 1，否则所有访客共享
       # 同一个限流桶（限流是按客户端 IP 分桶的，不开这个的话看到的 IP 永远是
@@ -64,9 +61,6 @@ services:
       # 指标采样间隔（秒，上限 86400）。落盘是每 10 个采样点一次，所以调小它
       # 会让机械盘更频繁地转。
       EJ_METRICS_INTERVAL_SECS: "${EJ_METRICS_INTERVAL_SECS:-60}"
-      # 工作线程数。服务是 thread-per-request 的，见 README 的威胁模型一节：
-      # 无论调多大都要置于带读写超时的反代之后。
-      EJ_WORKERS: "${EJ_WORKERS:-8}"
 
 volumes:
   # Used unless EJ_DATA_PATH points at a host directory.

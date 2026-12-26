@@ -59,6 +59,37 @@ RUN set -eux; \
     cargo build --release --locked --target "$TRIPLE"; \
     cp "target/$TRIPLE/release/web-front" /web-front
 
+# ── 网页产物打包（Node）─────────────────────────────────────────────────────
+# 预先压好、换上小字体、把补字用的字体放到自己站上，见 web-front/scripts/pack-web.mjs。
+# Flutter web 产物由 CI 在 Docker 之外构建（它与架构无关，放进来只会把 Flutter SDK 也
+# 拖进镜像构建），拷到 web-front/web-dist/。安卓安装包和更新清单同理，在 web-front/app-dist/。
+# 两个目录在仓库里都只有 .gitkeep：没有产物时镜像也必须能构建，网页给一页安装说明，
+# `/app/` 回 404。
+#
+# NEED_FONTS=1 是发布用的：补字字体下不全就失败。本机构建不设，下不到只提醒一声。
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS webpack
+ARG NEED_FONTS=
+WORKDIR /src
+COPY web-front/scripts/pack-web.mjs ./
+COPY web-front/web-dist/ ./web-dist/
+COPY web-front/app-dist/ /new/app-dist/
+# 画图组件和补字字体四十多兆，换 Flutter 版本才会变。它们单独成一层（/same）、时间抹平，
+# 内容没变层就没变，升级镜像时不用重新拉。
+#
+# 没东西可挪就别建目录：/web 里多一个空文件夹，服务端就当网页已经装好了，不给安装说明。
+#
+# 权限统一成谁都能读：产物带着构建机上的权限位进来，0600 的文件 nonroot 读不了。
+RUN --mount=type=cache,target=/fonts \
+    set -eux; \
+    EJ_FONT_CACHE=/fonts node pack-web.mjs web-dist /new/web ${NEED_FONTS:+--need-fonts}; \
+    mkdir /same; cd /new/web; \
+    for d in canvaskit-* fonts/noto; do \
+      [ -d "$d" ] || continue; \
+      mkdir -p "/same/web/$(dirname "$d")"; mv "$d" "/same/web/$d"; \
+    done; \
+    chmod -R a+rX,go-w /new /same; \
+    find /same -exec touch -d @0 {} +
+
 # ── 运行阶段 ────────────────────────────────────────────────────────────────
 # node:22-bookworm-slim 而不是 alpine：Rust 二进制是动态链接 glibc 的（原先跑在
 # distroless/cc 上），alpine 的 musl 跑不了它。换成 musl 目标能省 ~150 MB，但那
@@ -76,6 +107,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd -g 65532 nonroot && \
     useradd -u 65532 -g 65532 -M -s /usr/sbin/nologin nonroot
 
+# 网页产物里不随版本变的那一半，见 webpack 阶段。要排在每次都会变的层前面：老一些的
+# Docker 按「从底往上一样到第几层」判断本机有没有，前面变了后面就得全部重拉。
+COPY --from=webpack /same/ /
+
 WORKDIR /app
 
 # 后端零 npm 依赖，拷进来就能跑（没有 npm install / node_modules / lock 漂移）。
@@ -84,19 +119,13 @@ COPY backends/package.json ./
 
 COPY --from=rustbuild /web-front /usr/local/bin/web-front
 
-# Flutter web 产物。CI 在 Docker 之外构建（web 产物与架构无关，放进镜像构建
-# 只会把 Flutter SDK 也拖进来），再拷到 web-front/web-dist/ 供这里 COPY。
-# 仓库里用 .gitkeep 保住这个目录：没有 web 产物时镜像也必须能构建，服务会为
-# 一个只有占位文件的目录提供安装引导页。
+# 网页产物（/web）和安卓安装包（/app-dist，约 20 MB，每个版本都不一样）。
 #
 # 刻意**不** --chown 给 nonroot：默认 COPY 留 root:root，运行期读它的服务
 # （web-front 以 65532 跑）对自己的静态资源没有写权限。万一服务被攻破，可写的
-# /web 就能被塞一个改过的 main.dart.js 去钓下一个登录的管理员；这里只读没有任何
-# 代价，运行期本来就不需要往 /web 写东西。
-#
-# 也刻意**不**加 --chmod=0644：那个标志对目录同样生效，而丢了执行位的目录再也
-# 无法遍历，assets/、canvaskit/ 等嵌套资源会整片打不开。
-COPY web-front/web-dist/ /web/
+# /web 就能被塞一个改过的 main.dart.js 去钓下一个登录的管理员，可写的 /app-dist 能换掉
+# 手机要装的包；这里只读没有任何代价，运行期本来就不需要往里写东西。
+COPY --from=webpack /new/ /
 
 COPY deploy/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY deploy/entrypoint.sh /entrypoint.sh

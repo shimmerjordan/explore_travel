@@ -54,10 +54,6 @@ services:
     environment:
       EJ_LISTEN: "0.0.0.0:48080"
       EJ_DATA_DIR: "/data"
-      # 只读 WebDAV 代理。用 WebDAV 当云盘的话必须打开（改成 "1"）：浏览器直连
-      # WebDAV 会被 CORS 拦死。默认关闭，且关闭时连「这个功能存在」都不暴露。
-      EJ_PROXY_ENABLED: "false"
-      EJ_PROXY_ALLOW_HOSTS: ""
       EJ_TOKEN_TTL_SECS: "3600"
       # 经 frp / Cloudflare / 任何反代暴露时**必须**是 "1"，否则所有访客共享
       # 同一个限流桶（限流是按客户端 IP 分桶的，不开这个的话看到的 IP 永远是
@@ -67,8 +63,8 @@ services:
       # ⚠ 反过来也要小心：**没有任何反代、直接把端口暴露出去时请改回 "0"**。
       # 那种情形下转发头是调用方随便写的，信任它等于让每个来访者自选限流桶，
       # 登录那条 10 次/分钟的爆破防护就形同虚设。只在局域网里用也建议 "0"。
-      # （服务优先读 CF-Connecting-IP，回退 X-Forwarded-For 最左项——Cloudflare
-      # 是把真实 IP 追加在 XFF 末尾的，所以只看 XFF 会被伪造值带偏。）
+      # （服务取 X-Forwarded-For 里最后一个公网地址：每过一层代理就在末尾添上它看到的
+      # 来源，最前面的是来访者自己写的。）
       EJ_TRUST_PROXY: "1"
       # 静态产物目录。镜像里已经带了一份 web 产物；挂一个同名目录可以覆盖它
       # （例如临时换一个前端版本而不重建镜像）。
@@ -76,9 +72,6 @@ services:
       # 指标采样间隔（秒，上限 86400）。落盘是每 10 个采样点一次，所以调小它
       # 会让机械盘更频繁地转。
       EJ_METRICS_INTERVAL_SECS: "60"
-      # 工作线程数。服务是 thread-per-request 的，见 README 的威胁模型一节：
-      # 无论调多大都要置于带读写超时的反代之后。
-      EJ_WORKERS: "8"
     # 没有 healthcheck：镜像是 distroless（无 shell、无 wget/curl），二进制也没有
     # 自探子命令。从宿主探：curl localhost:48080/healthz → {"status":"ok"}
     mem_limit: 256m

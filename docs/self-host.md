@@ -1,14 +1,13 @@
 # 自建服务器 · 部署与接入
 
-Explore Journal 的排行榜与组队（位置共享 / 聊天 / 对讲 / 音乐同步）默认走
-去中心化方案（P2P gossip、局域网、frp 打洞），**不强制任何后端**。但自建一台
-后端可以让「互不见面」的用户也能同步排行榜、让组队在任何网络下都能连通。
+Explore Journal **不强制任何后端**：排行榜能靠二维码和组队互换，同一个 Wi-Fi 或手机
+热点下组队直接互连。自建一台后端，不在一起的人也能同步排行榜，组队在任何网络下都能连通。
 
 项目有**两个功能上互不相关的自建服务**，别把地址填串：
 
 | 服务 | 默认端口 | 干什么 | 本文对应部分 |
 |---|---|---|---|
-| `ej-backend` | **48081** | 社区排行榜 + 组队云中继 | 第一、二部分 |
+| `ej-backend` | **48081** | 社区排行榜 + 组队中继 | 第一、二部分 |
 | `web-front` | **48080** | 浏览器里回看足迹（配置保管 + 看板 + 静态托管） | 只在本文第三部分「Web 展示版接入」出现；部署见 [web-display-deploy.md](web-display-deploy.md) |
 
 下文里「**服务器地址**」在排行榜与组队两节指 ej-backend（如 `http://1.2.3.4:48081`），
@@ -31,11 +30,10 @@ Explore Journal 的排行榜与组队（位置共享 / 聊天 / 对讲 / 音乐�
 
 | 模块 | 协议 | 端点 | 开关 |
 |---|---|---|---|
-| 排行榜 | HTTP JSON | `/entries` `/monthly/{yyyy-MM}` `/index` | `EJ_MODULE_LEADERBOARD` |
-| 组队中继 | WebSocket | `/group/v1/ws` | `EJ_MODULE_GROUP` |
+| 排行榜 | HTTP JSON | `/entries` `/avatars/<编号>.jpg` | `EJ_MODULE_LEADERBOARD` |
+| 组队中继 | WebSocket | `/group/v2/ws` | `EJ_MODULE_GROUP` |
 
-资源占用极小：常驻内存 ~40 MB、空闲 CPU≈0、闲时每成员带宽 ~10 B/s，
-最低配 ECS（1核1G 甚至更小）即可长期运行。
+资源占用极小：常驻内存 ~40 MB、空闲 CPU≈0，最低配 ECS（1核1G 甚至更小）即可长期运行。
 
 ---
 
@@ -82,8 +80,8 @@ curl http://localhost:48081/api/status   # 模块状态 / 内存 / 在线人数
 
 ### 数据存哪
 
-排行榜数据是 `/data/leaderboard.json`（防抖原子写，SIGTERM 时自动落盘）。
-备份它等于备份全部服务端状态。两份 compose 的默认位置**刻意不同**：
+排行榜数据是 `/data/leaderboard.json`：有变化就攒 5 秒写一次，正常停容器时会先写完再退；
+突然断电最多丢这 5 秒，下次有人刷新又会交上来。备份它等于备份全部服务端状态。两份 compose 的默认位置**刻意不同**：
 
 | compose | 默认 | 首次启动前要做的事 |
 |---|---|---|
@@ -121,10 +119,13 @@ sudo chown -R 1000:1000 /share/Web/ej_data/backend
 |---|---|---|
 | `EJ_MODULE_LEADERBOARD` / `EJ_MODULE_GROUP` | 都开 | 设 `0`（或 `false`/`no`/`off`）只跑其中一半。见下方「只跑一半」 |
 | `LB_WRITE_TOKEN` | 空 | 设置后提交成绩需令牌；读取始终公开 |
-| `GROUP_TOKEN` | 空 | 设置后组队连接需令牌 |
-| `GROUP_MAX_ROOM_SIZE` | 32 | 单房间人数上限 |
-| `TRUST_PROXY` | `1`（compose 内） | 经 frp/CF 暴露时信任转发头做限流分桶 |
+| `GROUP_TOKEN` | 空 | 设置后组队要带口令才能连，对应 App 里的「服务器的访问口令」 |
+| `GROUP_MAX_ROOM_SIZE` | 32 | 一个房间最多同时在线几人 |
+| `TRUST_PROXY` | `1`（compose 内） | 限流按来源 IP 分桶，`1` 是不管谁带来的转发头都信。直接放行端口时改成 `0`，原因见第三节方式 3 的说明 |
 | `LOG_LEVEL` | info | trace / info / warn / error |
+
+组队的其余几项（总人数、内存、限速）见 [backends/README.md](../backends/README.md) 的
+「配置项」，一般不用动。
 
 ### 只跑一半
 
@@ -135,14 +136,14 @@ sudo chown -R 1000:1000 /share/Web/ej_data/backend
 # 只要排行榜（不需要组队中继）
 environment:
   EJ_MODULE_GROUP: "0"
-# 结果：/entries /monthly /index 正常；WebSocket 升级被拒；/api/status 里只有 leaderboard
+# 结果：/entries 正常；WebSocket 升级被拒；/api/status 里只有 leaderboard
 ```
 
 ```yaml
 # 只要组队中继（不需要排行榜）
 environment:
   EJ_MODULE_LEADERBOARD: "0"
-# 结果：/group/v1/ws 正常；/entries /monthly /index 返回 404
+# 结果：/group/v2/ws 正常；/entries 返回 404
 ```
 
 两个都关会**拒绝启动并以非零码退出**：带零个模块占着端口会通过所有健康检查，却对
@@ -156,8 +157,8 @@ environment:
 ### 方式 1：直接放行端口
 
 安全组放行 `48081/tcp`，客户端填 `http://ECS公网IP:48081`。
-最简单，但没有 TLS——建议只在配合共享口令（组队端到端加密）时使用，
-或前面自套 Nginx/Caddy 做 HTTPS。
+最简单，但没有 TLS——建议只在设了群组口令（组队端到端加密）时使用，
+或前面自套 Nginx / Caddy 做 HTTPS，两种写法都在下面「弱网与省流量」里。
 
 家宽 / NAS 部署要注意：运营商普遍封禁**入方向**的 80 / 443 / 8080，
 所以本服务固定用高端口 48081（web-front 用 48080），别改回那三个。
@@ -173,10 +174,12 @@ docker compose --profile frp up -d
 ```
 
 样例里提供两种代理：
-- `tcp`：客户端填 `http://frps主机:18080`
+- `tcp`：客户端填 `http://frps主机:18080`。它不会告诉后端来的是谁，按来源的限流挡不住有心人，
+  只给自己人用就行；地址要公开就用下面的 `http`
 - `http` 虚拟主机（frps 需开 `vhostHTTPPort`）：客户端填 `http://ej.example.com`
 
-建议开 `transport.tls.enable = true` 保护 frpc→frps 链路。
+建议开 `transport.tls.enable = true` 保护 frpc→frps 链路。这一段丢包高时换个传输方式能快
+好几倍，见下面「弱网与省流量」。
 
 ### 方式 3：Cloudflare Tunnel（推荐）
 
@@ -203,17 +206,113 @@ docker compose --profile cloudflare up -d
 它用 `network_mode: "service:backend"`，所以面板里的 Public hostname 填
 `HTTP://localhost:48081`。
 
-客户端侧：排行榜的 `Base URL` 与组队的**服务器地址**都填
-`https://ej-backend.<你的域名>`，App 会自己把组队那条转成 `wss://…/group/v1/ws`
-（Cloudflare 默认放行 WebSocket，不用额外配置；组队心跳约 25 秒一条，够不上
-Cloudflare 的空闲断连线）。
+客户端侧：排行榜和组队的**服务器地址**都填
+`https://ej-backend.<你的域名>`（Cloudflare 默认放行 WebSocket，不用额外配置）。
 
-> 经 frp / Cloudflare / 任何反代暴露时，`TRUST_PROXY` 必须是 `1`（compose 里已经是），
-> 否则限流看到的来源永远是反代自己，**所有用户共享同一个桶**。反之**直接暴露端口时应设
-> `0`**：那时转发头是调用方可伪造的，信任它等于让每个来访者自选限流桶。
-> 取值次序是 `cf-connecting-ip` 优先、回退 `x-forwarded-for`——Cloudflare 把真实 IP
-> 追加在 XFF 末尾，只看 XFF 会被调用方自带的伪造值带偏（web-front 的 `client_ip()`
-> 同样是这个次序）。
+> 限流按来源 IP 分桶，隔着反代要看转发头才知道来的是谁。从本机、内网连过来的
+> （cloudflared、frpc、同一台机器上的 nginx）后端总会看转发头；`TRUST_PROXY=1`（compose
+> 里的默认值）是连公网直接进来的也看，反代在公网另一台机器上时才非它不可。**直接放行端口时
+> 应设 `0`**：那时转发头谁都能伪造，信它等于让每个来访者自选限流桶。
+> 看的是 `x-forwarded-for` 里最后一个公网地址：每过一层代理就在末尾添上它看到的来源，最前面
+> 的是来访者自己写的，可以随便编。里面只有内网地址时才看 `cf-connecting-ip`。IPv6 按前 64 位
+> 算一家。
+
+### 弱网与省流量
+
+两个服务自己会压缩、会告诉手机和浏览器哪些不用再下，大文件断了能接着下，慢的人也占不住
+别人的位置，这些都不用配。能不能再快一点，看丢包出在哪一段、那一段是谁在发数据：
+
+| 你的走法 | 直接和手机说话的 | 用得上的 |
+|---|---|---|
+| 直接放行端口 | 跑服务的这台 | BBR |
+| 自己的 Nginx / Caddy | 反向代理那台 | BBR、反向代理怎么写 |
+| frp | frps 那台；frpc 到 frps 另算一段 | BBR、frp 换传输方式 |
+| Cloudflare Tunnel | Cloudflare | 下面 Cloudflare 那一条 |
+
+下面的数字是在一台机器上模拟丢包量的，你的线路会有出入，看倍数就好。
+
+**BBR：丢包时别把速度降得太狠。** 开在往手机发数据的那台 Linux 上，只管从它发出去的 TCP：
+
+```bash
+sudo tee /etc/sysctl.d/99-bbr.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+sudo sysctl --system
+cat /proc/sys/net/ipv4/tcp_congestion_control    # 要显示 bbr
+```
+
+不是 `bbr` 就是这台机器的内核没带它，删掉这个文件即可。新进来的连接马上就用它，不用重启
+服务；Docker 容器另算，要重启一下容器。
+
+**反向代理：原样转发就好。** 压缩和缓存两个服务已经做了，反向代理只要把 `Accept-Encoding`、
+`If-None-Match`、`Range` 送过去，把 `Content-Encoding`、`ETag`、`Cache-Control`、`Vary` 带
+回来。下面两份就是这样。端口 48081 是排行榜和组队，48080 是网页版，各写一份：
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      '';
+}
+server {
+    listen 443 ssl;                                 # 别加 http2，原因见下
+    server_name ej-backend.example.com;
+    ssl_certificate     /path/fullchain.pem;
+    ssl_certificate_key /path/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:48081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;     # 组队靠这两行
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 120s;                    # 默认 60 秒，对组队太紧
+    }
+}
+```
+
+```caddyfile
+{
+    servers {
+        protocols h1 h3    # 去掉 h2，原因见下
+    }
+}
+ej-backend.example.com {
+    reverse_proxy 127.0.0.1:48081
+}
+```
+
+- **别开 `proxy_cache`**，它会把 `If-None-Match` 和 `Range` 拦下来，「没变就不下」和断点续传
+  都没了。也别写 `proxy_set_header Accept-Encoding ""`，网页会从 1.5 MB 变回 7 MB。
+- **HTTP/2 在丢包时反而慢**：所有东西挤在一条 TCP 里，丢一个包后面全得等。往返 300 毫秒、
+  每个方向丢 5% 时第一次打开网页，HTTP/1.1 要 45～65 秒，HTTP/2 要 92～123 秒，HTTP/3 要
+  63 秒；网络好时三种一样快。HTTP/3 走 UDP，记得放行 443/udp。
+- **WebSocket**：App 在前台每 20 秒、后台每 45 秒问一次「还在吗」，中间这层的读超时要比它长，
+  120 秒够用。Caddy 没有这个超时，不用写；它重新加载配置时会断开所有人，App 会自己连回来。
+
+**frp：frpc 到 frps 这段丢包时，换 `transport.protocol`。** 默认的 `tcp` 把所有人的流量放进同
+一条 TCP，一起变慢。frp 0.69 实测下载速度（一个人下，和六个人一起下的总和）：
+
+| 往返、每个方向丢包 | `tcp` | `quic` | `kcp` |
+|---|---|---|---|
+| 100 毫秒、不丢 | 1.3～14 MB/s | 1.6～11 MB/s | 1.4～1.6 MB/s |
+| 50 毫秒、2% | 200～240 KB/s | 480～680 KB/s | 2300～2600 KB/s |
+| 100 毫秒、5% | 60～80 KB/s | 150～200 KB/s | 1350～1470 KB/s |
+| 300 毫秒、10% | 14 KB/s，会断开 | 12 KB/s，会断开 | 230～390 KB/s |
+| 多花的流量 | 3% | 4% | 26～38% |
+
+不丢包就别动，`kcp` 反而封了顶（往返 100 毫秒时约 1.5 MB/s）；丢一点用 `quic`；丢得多、又不
+心疼那三成流量，用 `kcp`。frps 那头写上 `quicBindPort = 7000` 或 `kcpBindPort = 7000`，防火墙
+和安全组放行 7000/udp，再改 frpc 的 `transport.protocol`。换成这两种以后走的是 UDP，这一段就
+不归 BBR 管了。
+
+**Cloudflare Tunnel**：和手机说话的是 Cloudflare，自己机器上的 BBR 管不到那一段。
+
+- 面板里 Speed → Settings → Protocol Optimization，把 **HTTP/3** 打开，免费版就有，道理同上。
+- cloudflared 自己默认先走 QUIC，UDP 连不通才改用 HTTP/2，一般不用动。要是老断、又怀疑宽带
+  压 UDP，给那个容器加环境变量 `TUNNEL_TRANSPORT_PROTOCOL: http2` 比一比；那时走的是 TCP，
+  这台机器上的 BBR 就用得上了。
 
 ## 四、运维
 
@@ -238,8 +337,8 @@ docker exec ej-app supervisorctl -c /etc/supervisor/conf.d/supervisord.conf rest
 
 - 排行榜条目自带 **Ed25519 签名**，服务器验签 + TOFU 公钥锁定 + LWW 时间戳，
   客户端拉取时还会再验一遍——服务器作恶只会被客户端丢弃数据；
-- 组队消息在客户端设置共享口令后为 **端到端加密**，服务器零知识转发，
-  只能看到房间名和 peerId；
+- 组队在 App 里设了群组口令就是 **端到端加密**：服务器只看得到房间号（群组 ID 的
+  哈希）、每个人的身份号、消息的长短和时间；
 - 双令牌 + 每 IP 限流（读 60/分、写 10/分、连接 30/分）+ 单连接限速，
   防止公网扫描和滥用。
 
@@ -261,19 +360,19 @@ docker exec ej-app supervisorctl -c /etc/supervisor/conf.d/supervisord.conf rest
 
 ## 六、排行榜接入
 
-1. 打开 **排行榜** 页 → 右上角 `⋮` 菜单 → **配置社区服务器**
-2. `Base URL` 填服务器地址（不要带尾部斜杠以外的路径）
-3. 服务器设置了 `LB_WRITE_TOKEN` 的话，把令牌填进 `Token`
-4. 回到菜单点 **同步社区服务器**：
-   - 先拉取全部远端条目并本地验签合并（假条目自动丢弃）
-   - 再把自己的最新签名成绩推上去
+1. 打开 **排行榜** 页 → 右上角 **排行榜服务器**
+2. **服务器地址** 填到端口为止（`http://1.2.3.4:48081`），后面不带路径
+3. 服务器设置了 `LB_WRITE_TOKEN` 的话，填进 **访问口令**
 
-之后每次手动点同步即可；本地与服务器都按「同一 peerId 取 `statsAt`
-最新者」合并，多设备/多服务器混用不会乱。
+以后每次打开排行榜页自动同步一次：先把别人的成绩取回来，再把自己的交上去。右上角的
+**刷新** 可以随时再来一次。
 
-> 提示：你的成绩由本机私钥签名，服务器和其他用户都改不了；换手机请先
-> 用备份功能迁移，否则新私钥会被服务器按 TOFU 规则拒绝（需换 peerId）。
->
+- 只取前 100 名和你自己这一行，没变化就不重新下。100 个人都带头像时，第一次约 19 KB 加
+  头像 0.9 MB，以后没变化 0.2 KB；交一次成绩 0.4 KB。
+- 每条成绩都由本人手机上的钥匙签名，服务器和别人都改不了；取回来的每一条 App 都会再验一遍。
+- 换手机请用备份功能搬过去，否则新手机的钥匙和第一次上榜时不一样，服务器不收。真丢了钥匙，
+  请管服务器的人停掉服务，从 `leaderboard.json` 里删掉你那一条，再打开排行榜页就行。
+
 > 排行榜私钥是**刻意不参与备份脱敏**的——备份是把这个身份带到新手机的唯一途径。
 > 其余凭据（WebDAV 口令、各家令牌、地图与 AI 的 API 密钥）则相反：它们会从设置里
 > 被剔除，只在有钥匙时才以单独加密的成员随文件走。两条路各有各的钥匙：
@@ -286,42 +385,40 @@ docker exec ej-app supervisorctl -c /etc/supervisor/conf.d/supervisord.conf rest
 > 这个同步口令本身也算凭据：不随明文设置外传，但**会**被封进带口令的备份——所以
 > 在新设备上恢复一次带口令的备份，等于把这把钥匙也带过去了，不用两边各输一遍。
 
-## 七、组队（云中继）接入
+## 七、组队接入
 
-1. **组队设置** → 联机方式选 **云中继服务器（自建后端）**
-2. **服务器地址** 填同一个地址（App 自动转成 `wss://…/group/v1/ws`）
-3. 服务器设置了 `GROUP_TOKEN` 的话，填 **中继令牌**
-4. **强烈建议**设置 **共享口令**（所有成员填同一个）：
-   - 消息端到端加密（AES-GCM，口令派生密钥）
-   - 服务器只见密文——零知识转发
-5. 所有成员填 **相同的群组 ID**，开启联机开关即可互见
+1. **组队** 页 → 连接方式选 **服务器中转**
+2. **服务器地址** 填同一个地址
+3. 服务器设置了 `GROUP_TOKEN` 的话，填进 **服务器的访问口令**
+4. 所有人填 **一样的群组 ID**。**群组口令**也要一样，强烈建议设一个：内容端到端加密，
+   服务器只见密文
+5. 点 **连接**。以后打开 App 会自己连上，点「断开」才停
 
-连上后可用能力与局域网模式完全一致：
-
-| 能力 | 说明 |
+| 能做什么 | 说明 |
 |---|---|
-| 位置/路径共享 | 成员实时位置 + 彩色轨迹画在你的地图上 |
-| 群聊 / 私聊 | 私聊走定向路由，不经过其他成员 |
-| PTT 对讲 | 按住说话，语音只发给房间成员 |
-| 音乐同步 | 广播正在播放的歌，成员端跟播 |
-| 排行榜 gossip | 成员间自动互换签名成绩（无需社区服务器） |
+| 看到彼此的位置 | 队友和他走过的轨迹画在你的地图上 |
+| 群聊 / 私聊 | 断网时照样能发，连上自动补；对方暂时不在，24 小时内回来也收得到 |
+| 对讲 | 按住说话，松手发出，最长 60 秒 |
+| 一起听歌 | 把正在放的歌发给队友，开了跟播的人一起听 |
+| 排行榜 | 自动互换各自的签名成绩，不用填排行榜服务器 |
 
-连不上时：**组队设置 → 「测试连接」**先跑一遍（它会检查服务可达、服务端的组队模块是否
-启用、WebSocket 能否升级）；仍不清楚再看 **诊断日志**。
-常见原因：地址少了 `http(s)://`、令牌不一致、两端口令不一致（能连上但看不到消息，
-日志会提示「解密失败」——这一项测试**测不出来**，只能从日志看）。
+同一个 Wi-Fi 或同一个手机热点下，连接方式选「同一个 Wi-Fi」就不用服务器。
 
-> 令牌不对时 WebSocket 升级那一步**会失败，但报不出「是令牌的问题」**：服务端回的是
-> 一个裸的 `HTTP/1.1 401`，而 Dart 的 WebSocket 客户端在升级被拒时不把状态码交出来。
-> 所以那一步只会告诉你「被拒绝」，并把**令牌不一致列为首要嫌疑**、反代没转发
-> `Upgrade` 头列为次要。要确认是哪一个，对比 App 里的中继令牌与服务端 compose 里的
-> `GROUP_TOKEN` 是最快的一步。
+连不上先点 **「测试连接」**，它走的就是真正连接时那整条路，会直接说是哪里的问题：
+
+| 提示 | 怎么办 |
+|---|---|
+| 访问口令不对 | 和服务端的 `GROUP_TOKEN` 对一下，两边要一字不差 |
+| 服务器在，但它前面的反向代理没有转发 WebSocket | 给反向代理加上 `Upgrade` 那几行，见「方式 1」 |
+| 服务器版本太旧 | 更新服务端镜像。App 和服务端要一起升级 |
+| 连不上服务器 / 安全证书有问题 | 查地址、端口、域名和证书 |
+| 队友名字下写着「群组口令和你不一样」 | 两边改成同一个，再重新连接 |
 
 ## 八、Web 展示版（web-front）接入
 
 这条链路的方向和上面两节相反：**手机是配置的权威，往服务端推**；浏览器只读。
 
-1. **备份** 页 → 最下面的 **「Web 前端 · 配置推送」**
+1. **设置 → 同步与备份 → 高级 → 「网页版」**
 2. **服务器地址** 填 web-front 的地址（`http://<NAS>:48080`）
 3. **用户名** 默认 `admin`；**密码**是服务端的 admin 口令（新部署是 `admin`）
 4. 点 **「登录并推送当前配置」**
@@ -329,28 +426,31 @@ docker exec ej-app supervisorctl -c /etc/supervisor/conf.d/supervisord.conf rest
 几件需要先知道的事：
 
 - **密码不会存在手机上**，只有会话令牌会。换设备或重装要重新输入。
-- 这个动作会**先与服务器上已有的配置合并**（服务器已有的值优先），再整份上传。
-  所以刚在手机上改完还没推的值可能被服务器上的旧值覆盖——成功提示会告诉你有几项
-  被改写了。想让手机侧的值赢，改完立刻推。
+- 登录时会先拿一次服务器上已有的配置，**只补这台手机上没设过的**，手机自己填过、选过的
+  不动，再整份上传。
 - **服务端仍是默认口令 `admin`/`admin` 时会显眼提醒你去改**。手机端没有改密入口，
   改密在浏览器打开 `http://<NAS>:48080/admin` 里做（顶部横幅内联了表单）。
 - 会话是绑定到某一台服务器的。改了服务器地址，界面会自动要求重新登录——这是刻意的，
   否则凭据会被推到旧主机上还显示成功。
-- **语音与音乐凭据刻意不参与漫游**（语音识别/合成密钥、音乐平台凭据）：只读 web 端
-  不需要它们，上传只会扩大 admin 口令被攻破时的影响面。
+- **语音和组队的密钥不上传**：只读的网页用不到它们，传上去只会让 admin 口令一旦失守丢得更多。
 
-推完之后刷新浏览器，web 端登录就能拉到这份配置。**WebDAV 用户**还需要在服务端打开
-`EJ_PROXY_ENABLED=1`——浏览器无法直连 WebDAV（没有 CORS 头），要走服务端的只读代理。
+推完之后刷新浏览器，web 端登录就能拉到这份配置。**WebDAV 用户**记得先改掉默认口令：
+浏览器无法直连 WebDAV（没有 CORS 头），由服务端代读，而默认口令下它不代读。
 web-front 的部署、排错、安全上下文限制详见 [web-display-deploy.md](web-display-deploy.md)。
 
 ## 九、流量与省电
 
-- 空闲时每成员仅 ~25 秒一条心跳（~10 B/s），移动网络可长期挂着
-- 位置广播频率跟随录制设置；纯挂机不录制时不发位置
-- 断线自动重连（2→30 s 退避），息屏恢复后无需手动操作
+- 只共享位置时，每人每小时约 0.2 MB；每个方向丢两成包的烂网里也不到 0.25 MB。记录模式选
+  「高性能」时约 0.4 MB。聊天几乎不占，对讲一分钟约 200 KB
+- 走动时位置最快 5 秒发一次，停着不动 5 分钟一次；没在记录、也没开着地图时不发
+- 切到后台后，别人的位置改成一分钟收一次，心跳放慢到 45 秒
+- 断网了照样能说话，恢复后几秒到二十几秒自动补齐，不丢不重
+
+怎么测的、和旧版比省多少，见 [backends/README.md](../backends/README.md) 的
+「流量与弱网实测」。
 
 ## 十、多人共用一台服务器
 
 - 不同群组之间完全隔离（按群组 ID 分房间）
 - 一个服务器可同时服务排行榜与任意多个组队房间
-- 单房间默认上限 32 人（服务器 `GROUP_MAX_ROOM_SIZE` 可调）
+- 一个房间默认最多 32 人同时在线（服务器 `GROUP_MAX_ROOM_SIZE` 可调）

@@ -1,6 +1,6 @@
 # 部署与测试：Web 展示版
 
-在浏览器里回看自己的足迹。数据仍然在**你自己的云**（WebDAV / OneDrive / GitHub）里，
+在浏览器里回看自己的足迹。数据仍然在**你自己的云**（WebDAV / OneDrive）里，
 这个服务只做三件事：托管 web 产物、保管一份「怎么访问你的云」的配置、以及替浏览器
 去读它自己读不到的 WebDAV。
 
@@ -70,14 +70,12 @@ environment:
 每个来访者都能自选分桶，登录那条 10 次/分钟的爆破防护就形同虚设。只在局域网里直连
 端口用，请改回 `0`。
 
-服务优先读 `CF-Connecting-IP`，取不到才回退 `X-Forwarded-For` 的最左项。这个次序是
-必须的，不是偏好：**Cloudflare 是把真实 IP 追加在 `X-Forwarded-For` 末尾的**，调用方
-自带的伪造值留在最左，只看 XFF 会被它带偏（`ej-backend` 的 `clientIp()` 同样是这个
-次序，两个服务在同一条隧道后面应当分桶一致）。
+服务取 `X-Forwarded-For` 里**最后一个公网地址**：每过一层代理就在末尾添上它看到的来源，
+最前面的是来访者自己写的，可以随便编。里面只有内网地址时才看 `CF-Connecting-IP`——自己的
+Nginx / Caddy 不会擦掉来访者自带的那个，不能先信它。IPv6 按前 64 位算一家。
 
-其余可调项（都有合理默认，不必动）：`EJ_WEB_ROOT`（覆盖镜像里自带的 web 产物）、
-`EJ_METRICS_INTERVAL_SECS`（采样间隔）、`EJ_WORKERS`（工作线程数）。
-两个 compose 文件里都已列出并写了说明。
+其余可调项（`EJ_WEB_ROOT`、`EJ_MAX_CONNS`、`EJ_METRICS_INTERVAL_SECS` 等）都有合理默认，
+不必动，说明见 [web-front/README.md](../web-front/README.md) 的「配置项」。
 
 ### 经 Cloudflare Tunnel 暴露到公网（推荐）
 
@@ -167,9 +165,8 @@ curl https://ej-backend.<你的域名>/healthz      # → ok
 ```
 
 之后：浏览器开 `https://ej-front.<你的域名>/`（看板在 `/admin`）；手机 App 的
-「Web 前端 · 配置推送」服务器地址填 `https://ej-front.<你的域名>`；排行榜与
-组队中继填 `https://ej-backend.<你的域名>`（组队的 `wss://…/group/v1/ws` 由
-App 自己转换，Cloudflare 默认放行 WebSocket，不用额外配置）。
+「同步与备份 → 高级 → 网页版」里的服务器地址填 `https://ej-front.<你的域名>`；排行榜与
+组队填 `https://ej-backend.<你的域名>`（Cloudflare 默认放行 WebSocket，不用额外配置）。
 
 **换成 https 之后白捡的东西**：整站进入**安全上下文**，于是地理定位、PWA「安装到桌面」、
 `crypto.subtle` 全部可用——这些在 `http://<局域网IP>:48080` 下是拿不到的（见下面 E 节）。
@@ -182,8 +179,10 @@ App 自己转换，Cloudflare 默认放行 WebSocket，不用额外配置）。
   没有别的强度策略，也没有第二因素。**改一个真正强的口令**，否则等于把全部云凭据
   挂在公网上赌 10 次/分钟的限流。想加一层就在 Cloudflare 面板给 `/admin` 挂一条
   Access 策略（邮箱 OTP），它不影响 App 推配置与浏览器登录 API。
-- **单次 HTTP 请求有超时**（免费版约 100 秒，超时给 524）。日常 API 都在毫秒级，唯一
-  可能撞上的是 WebDAV 只读代理拉一个很大的媒体文件。
+- **源站 125 秒没回话会给 524**，只有企业版能改。本服务碰不到：接口都在毫秒级，WebDAV
+  代理是边收边发，你的 WebDAV 25 秒没回话它就先报错了。
+- **手机信号差时想更快**：把面板里的 HTTP/3 打开，道理和实测数字见
+  [self-host.md](self-host.md) 的「弱网与省流量」。
 - **请求体上限 100 MB**（免费版）。配置推送 ≤ 256 KiB，够不着。
 - **别拿它当视频分发**：大量非 HTML 大文件走 CDN 属于 Cloudflare 服务条款的灰区。
   照片级别的 WebDAV 回读没问题。
@@ -254,19 +253,17 @@ sudo chown -R 65532:65532 /share/Web/ej_data/front
 
 web 端**不能**配置云——它是只读展示端。配置的权威在手机上：
 
-**手机 App → 备份 → 「Web 前端 · 配置推送」**
+**手机 App → 设置 → 同步与备份 → 高级 → 「网页版」**
 
 填服务器地址（`http://<NAS>:48080`）、用户名、口令，点「登录并推送当前配置」。
 
 几件值得先知道的事：
 
 - 口令**不存在手机上**，只有会话令牌会存。换设备或重装要重新输入。
-- 这个动作会**先与服务器上已有的配置合并**（服务器已有的值优先），再整份上传。
-  所以刚在手机上改完还没推的值可能被服务器上的旧值覆盖——成功提示里会告诉你有
-  几项被改写了。想让手机侧的值赢，就改完立刻推。
-- 语音与音乐凭据**刻意不参与漫游**（`sttApiKey` / `ttsApiKey` / `volcTtsToken` /
-  `musicCredentials`）：只读 web 端不需要它们，上传只是扩大 admin 口令被攻破时的
-  影响面。
+- 登录时会先拿一次服务器上已有的配置，**只补这台手机上没设过的**，手机自己填过、选过的不动，
+  再整份上传。所以换了新手机也能先登录、把配置拿回来，而刚改好的密钥不会被服务器上的旧值盖掉。
+- 语音和组队的密钥**不上传**（`sttApiKey` / `ttsApiKey` / `volcTtsToken` / `relayToken`）：
+  只读的网页用不到它们，传上去只会让 admin 口令一旦失守丢得更多。
 - 服务器地址改了必须重新登录——会话是绑定到某一台服务器的，界面会自动要求重登。
 
 推完刷新浏览器，web 端登录后就会拉到这份配置。
@@ -280,22 +277,17 @@ web 端**不能**配置云——它是只读展示端。配置的权威在手机
 | 云 | 浏览器能否直连 | 说明 |
 |---|---|---|
 | **OneDrive** | 能 | Microsoft Graph 发 CORS 头。见 D2 |
-| **GitHub** | 能 | Contents API 发 CORS 头 |
 | **WebDAV** | **不能** | 几乎没有 WebDAV 服务端发 CORS 头 → 走 web-front 的只读代理 |
 
-### D1. WebDAV 要打开代理
+### D1. WebDAV 先改掉默认口令
 
-```yaml
-# docker-compose 的 environment 里
-EJ_PROXY_ENABLED: "1"
-```
+不用额外打开什么：网页版读 WebDAV 都走 `PROPFIND|GET|HEAD|OPTIONS /proxy/dav/<path>`，
+账号口令由服务端从配置里取出填上。要登录才能用，而且**还是默认口令 `admin`/`admin` 时
+不代读**（403）——不然任何人登录进来填个地址，就能借这台服务器看你家局域网里的东西。
 
-打开后 `PROPFIND|GET|HEAD|OPTIONS /proxy/dav/<path>` 可用；凭据由服务端从配置里取出
-注入，**不下发给浏览器**。写动词（PUT/DELETE/MKCOL/MOVE/PROPPATCH）一律 405——
-这是只读代理，一次 XSS 不能抹掉你的云备份。目标路径被约束在配置的 `webdavUrl`
-前缀内（字面 `../`、`%2f` 单编码、`%252f` 双编码三种穿越都拒绝）。
-
-代理默认关闭，且关闭时连「这个功能存在」都不暴露（返回 404 而不是 401）。
+写动词（PUT/DELETE/MKCOL/MOVE/PROPPATCH）一律 405——这是只读代理，一次 XSS 不能抹掉你的
+云备份。目标路径被约束在配置的 `webdavUrl` 前缀内（字面 `../`、`%2f` 单编码、`%252f`
+双编码三种穿越都拒绝）。
 
 ### D2. OneDrive 需要在 Azure 里加重定向 URI
 
@@ -333,17 +325,16 @@ https://<你的域名>/app/auth.html                ← 宣传站部署（应用
 `http://localhost:48080`；或前面自套带证书的 Caddy / Nginx；或者只看数据不需要定位，
 接受上表缺失。
 
-> **另一件必须做的事**：web-front 是 thread-per-request 的，`tiny_http` 不暴露读写
-> 超时。8 个慢速连接就能把全部 worker 占死（`curl --limit-rate 1k` 拉一个大资源即可），
-> 连 `/healthz` 都会超时。所以**要置于带超时的反代之后**，而且反代需要**同时**有
-> 读超时与响应写超时（或做响应缓冲）——只有读超时挡不住慢读者。
+> 前面不套反向代理也行，慢连接占不住别人的位置。要自己套，Nginx 和 Caddy 的写法见
+> [self-host.md](self-host.md) 的「弱网与省流量」，端口换成 48080，并把上面那个
+> `EJ_TRUST_PROXY` 设成 `1`。
 
 ---
 
 ## F. Web 端的行为与限制
 
-1. **只读 · 展示模式**：地图顶部居中有徽标，记录/编辑入口隐藏。
-   *后门*：菜单页连点版本号 10 次开调试模式 → 解除只读（用于调试）。
+1. **只读 · 展示模式**：地图底部居中有说明，记录/编辑入口隐藏。
+   *后门*：「设置 → 关于」连点版本号 10 次开调试模式 → 解除只读（用于调试）。
 2. **自动推送在 web 端是关闭的**。web 拉下配置后本地设置会变化，若还挂着自动推送，
    浏览器里任何本地改动都会覆盖手机推上来的权威配置。
 3. **进入 3D 地球**：桌面没有双指捏合——把地图滚轮缩到最小后再向下滚 3 次
@@ -364,7 +355,8 @@ https://<你的域名>/app/auth.html                ← 宣传站部署（应用
 | 服务端逻辑 | `cd web-front && cargo test --offline` |
 | 整个镜像（真容器、完整链路） | `cd web-front && BUILD=1 ./scripts/docker-smoke.sh` |
 | 客户端逻辑 | `flutter test` |
-| web 能编译 | `flutter build web --release` |
+| web 能编译、打包 | `flutter build web --release --no-web-resources-cdn && node web-front/scripts/pack-web.mjs build/web /tmp/web` |
+| 第一次打开要下多少 | 浏览器开发者工具的「网络」，勾上「停用缓存」：约 3.9 MB（局域网 http 地址约 5.6 MB），且只连自己这个地址 |
 | 登录门 + 配置往返 | 浏览器走 B、C 两节 |
 | 改密后配置没丢 | 改密 → 用新口令登录 → 配置内容仍在（smoke 里也有这一条） |
 | 手机 → web 全链路 | C 节推配置 → 刷新浏览器 |
@@ -385,12 +377,14 @@ https://<你的域名>/app/auth.html                ← 宣传站部署（应用
 ### 登录成功但看不到数据
 
 1. 配置推上来了吗？看板上看 `/api/config` 是否有内容（或用导出看）。
-2. 用的是 WebDAV 吗？`EJ_PROXY_ENABLED` 打开了吗？
-3. 看 `docker logs web-front` 里 `/proxy/dav/...` 的状态码：
-   - `404` = 代理没打开；
+2. 用的是 WebDAV 的话，看 `docker logs web-front` 里 `/proxy/dav/...` 的状态码：
+   - `403` = 还是默认口令，先在 `/admin` 改掉（或者目标路径越出了配置的前缀）；
    - `409` = 配置里没有可用的 `webdavUrl`，重推配置；
-   - `403` = 目标路径越出了配置的前缀；
    - `502` = 上游 WebDAV 没应答。
+
+### 升级了服务器，网页还是旧的
+
+过一会儿再刷新一次。来过的浏览器会先把新版下全再换过去，网慢时这次仍开旧版，在后台接着下。
 
 ### 容器起不来
 

@@ -338,29 +338,64 @@ void main() {
           reason: '否则界面会以为自己还绑在某台主机上');
     });
 
-    test('login 先让服务端旧值赢，紧接着的 force push 把旧值固化回服务端', () async {
-      // The behaviour the console-push button's subtitle now discloses. It is
-      // deliberate — the web build's login is this same call and it MUST pull —
-      // so the UI's job is to stop calling itself a one-way publish.
+    test('发布配置的设备登录：自己填过的不动，只补空着的', () async {
       client.stored = {
         '_schema': 1,
         'webdavUrl': 'https://dav.old.example.com',
         'webdavUser': 'old-user',
+        'githubOwner': 'me',
       };
-      await build(autoPush: false);
-      // A change made on the phone that was never published.
+      await build();
+      // 在手机上改过、还没推上去的。
       await container.read(settingsProvider.notifier).update((p) => p.copyWith(
           webdavUrl: 'https://dav.new.example.com', webdavUser: 'new-user'));
 
       await ctrl.login(username: 'admin', password: 'pw');
-      expect(container.read(settingsProvider).webdavUrl,
-          'https://dav.old.example.com',
-          reason: 'applyTo 对任意非空远端值执行 m[k]=v —— 远端赢，不是本地优先');
+      final s = container.read(settingsProvider);
+      expect((s.webdavUrl, s.webdavUser, s.githubOwner),
+          ('https://dav.new.example.com', 'new-user', 'me'));
 
       expect(await ctrl.pushNow(force: true), isTrue);
-      expect(client.pushes.last['webdavUrl'], 'https://dav.old.example.com',
-          reason: '手机上的新值先被服务端旧值覆盖，再被原样固化回服务端 —— '
-              '两端都成了旧值，而用户读到的是「已推送」');
+      expect(client.pushes.last['webdavUrl'], 'https://dav.new.example.com',
+          reason: '推上去的得是刚改的，不能把服务器上的旧值又传回去');
+    });
+
+    test('没动过的设置也听服务器的，出厂默认不会被推上去', () async {
+      client.stored = {
+        '_schema': 1,
+        'syncBackend': 'webdav',
+        'aiBaseUrl': 'https://ai.example.com/v1',
+        'aiModel': 'big-model',
+      };
+      await build();
+      // 特意选过的，哪怕选的就是出厂那个，也算这台设备自己的。
+      await container
+          .read(settingsProvider.notifier)
+          .update((p) => p.copyWith(aiModel: 'other'));
+      await container
+          .read(settingsProvider.notifier)
+          .update((p) => p.copyWith(aiModel: const AppSettings().aiModel));
+
+      await ctrl.login(username: 'admin', password: 'pw');
+      await ctrl.pushNow(force: true);
+      final pushed = client.pushes.last;
+      expect(
+          (pushed['syncBackend'], pushed['aiBaseUrl'], pushed['aiModel']),
+          (
+            'webdav',
+            'https://ai.example.com/v1',
+            const AppSettings().aiModel,
+          ));
+    });
+
+    test('网页登录：服务器上的配置说了算', () async {
+      client.stored = {'_schema': 1, 'webdavUrl': 'https://dav.phone'};
+      await build(autoPush: false);
+      await container
+          .read(settingsProvider.notifier)
+          .update((p) => p.copyWith(webdavUrl: 'https://left-in-browser'));
+      await ctrl.login(username: 'admin', password: 'pw');
+      expect(container.read(settingsProvider).webdavUrl, 'https://dav.phone');
     });
   });
 
@@ -400,44 +435,17 @@ void main() {
     // disposes `ctrl`/`container` — so give it something to dispose.
     setUp(() => build(autoPush: false));
 
-    test('only the NESTED key order differs → same digest', () {
-      // musicCredentials is the payload's one nested value. Sorting just the
-      // top level was enough only because the console hands the raw request
-      // bytes back verbatim; the day it round-trips through a JSON value type
-      // (which sorts keys) the dedupe would silently stop working and every
-      // launch would re-upload a byte-identical config.
-      final a = <String, dynamic>{
-        '_schema': 1,
-        'webdavUrl': 'https://dav.x',
-        'musicCredentials': {'netease': 'n', 'spotify': 's', 'joox': 'j'},
-      };
-      final b = <String, dynamic>{
-        'musicCredentials': {'spotify': 's', 'joox': 'j', 'netease': 'n'},
-        'webdavUrl': 'https://dav.x',
-        '_schema': 1,
-      };
-      expect(ConfigSyncController.configDigest(a),
-          ConfigSyncController.configDigest(b));
-    });
-
-    test('nested CONTENT still changes the digest', () {
+    test('键的先后不算改动，内容才算', () {
+      final digest = ConfigSyncController.configDigest(
+          {'_schema': 1, 'webdavUrl': 'https://dav.x', 'webdavUser': 'u'});
       expect(
-        ConfigSyncController.configDigest({
-          '_schema': 1,
-          'musicCredentials': {'netease': 'n'},
-        }),
-        isNot(ConfigSyncController.configDigest({
-          '_schema': 1,
-          'musicCredentials': {'netease': 'CHANGED'},
-        })),
-      );
-    });
-
-    test('list ORDER is content and must change the digest', () {
+          ConfigSyncController.configDigest(
+              {'webdavUser': 'u', 'webdavUrl': 'https://dav.x', '_schema': 1}),
+          digest);
       expect(
-        ConfigSyncController.configDigest({'k': ['a', 'b']}),
-        isNot(ConfigSyncController.configDigest({'k': ['b', 'a']})),
-      );
+          ConfigSyncController.configDigest(
+              {'_schema': 1, 'webdavUrl': 'https://dav.x', 'webdavUser': 'v'}),
+          isNot(digest));
     });
   });
 

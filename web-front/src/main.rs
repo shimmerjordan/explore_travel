@@ -1,4 +1,5 @@
 mod admin_file;
+mod app_release;
 mod atomic_file;
 mod auth;
 mod config;
@@ -6,22 +7,27 @@ mod config_store;
 mod dashboard;
 mod dav;
 mod export;
+mod files;
+mod http;
 mod metrics;
 mod proxy;
 mod session;
 mod static_files;
+#[cfg(test)]
+mod testdir;
 
 use admin_file::AdminFile;
 use config::Config;
+use http::{Body, BodyError, Out, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::Write;
+use std::net::{IpAddr, TcpListener};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tiny_http::{Header, Request, Response, Server};
 
 // POST /api/session and PUT /api/password bodies are small, fixed-shape JSON
 // objects and share this tight cap. PUT /api/config carries the user's actual
@@ -58,12 +64,8 @@ const MAX_API_BODY: u64 = 8 << 10; // 8 KiB
 struct AppState {
     cfg: Config,
     limiter: Mutex<Limiter>,
-    agent: ureq::Agent,
-    /// Separate from `agent` because the two proxies must NOT share an address
-    /// predicate: see `proxy::is_lan_or_public_ip` for why a LAN WebDAV host
-    /// has to be reachable while `/proxy/url` must keep refusing private
-    /// ranges.
-    dav_agent: ureq::Agent,
+    dav: ureq::Agent,
+    site: static_files::Site,
     sessions: session::Sessions,
     admin: Mutex<AdminFile>,
     /// Serializes writers of `config.json`: `PUT /api/config`'s `save` and
@@ -107,37 +109,6 @@ struct AppState {
     started: Instant,
 }
 
-/// A fully-formed response.
-struct Out {
-    status: u16,
-    content_type: String,
-    body: Vec<u8>,
-    extra: Vec<(String, String)>,
-}
-
-impl Out {
-    fn json(status: u16, v: Value) -> Out {
-        Out {
-            status,
-            content_type: "application/json; charset=utf-8".into(),
-            body: serde_json::to_vec(&v).unwrap_or_default(),
-            extra: Vec::new(),
-        }
-    }
-    fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Out {
-        Out {
-            status,
-            content_type: content_type.into(),
-            body,
-            extra: Vec::new(),
-        }
-    }
-    fn with(mut self, k: &str, v: &str) -> Out {
-        self.extra.push((k.to_string(), v.to_string()));
-        self
-    }
-}
-
 /// A 500 whose *detail* stays on the server.
 ///
 /// The internal error strings these handlers deal with are built for an
@@ -157,6 +128,16 @@ fn server_error(context: &str, detail: &str) -> Out {
 }
 
 fn main() {
+    // Every connection is its own thread, and glibc gives each new thread its
+    // own heap which then keeps what was freed: one login (Argon2, 19 MB) per
+    // heap adds up. Two heaps are plenty here, and anything big goes straight
+    // back to the system.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
+
     let cfg = match Config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -167,7 +148,7 @@ fn main() {
     println!("explore_journal web-front — {}", cfg.redacted());
 
     let listen = cfg.listen.clone();
-    let workers = cfg.workers;
+    let limits = http::Limits::for_conns(cfg.max_conns);
 
     let data_dir = std::path::PathBuf::from(&cfg.data_dir);
     if let Err(e) = std::fs::create_dir_all(&data_dir) {
@@ -185,12 +166,12 @@ fn main() {
 
     let sample_interval = Duration::from_secs(cfg.metrics_interval_secs);
     let state = Arc::new(AppState {
+        site: static_files::Site::new(Path::new(&cfg.web_root)),
         sessions,
         admin: Mutex::new(admin),
         cfg,
         limiter: Mutex::new(Limiter::new()),
-        agent: proxy::safe_agent(),
-        dav_agent: proxy::lan_agent(),
+        dav: proxy::agent(),
         config_write: Mutex::new(()),
         metrics: metrics::Metrics::load_or_new(data_dir.clone()),
         started: Instant::now(),
@@ -198,29 +179,15 @@ fn main() {
 
     spawn_metrics_sampler(state.clone(), sample_interval);
 
-    let server = match Server::http(&listen) {
-        Ok(s) => Arc::new(s),
+    let listener = match TcpListener::bind(&listen) {
+        Ok(l) => l,
         Err(e) => {
             eprintln!("listen on {listen}: {e}");
             std::process::exit(1);
         }
     };
     println!("listening on {listen}");
-
-    let mut handles = Vec::new();
-    for _ in 0..workers {
-        let server = server.clone();
-        let state = state.clone();
-        handles.push(thread::spawn(move || loop {
-            match server.recv() {
-                Ok(req) => serve(&state, req),
-                Err(_) => break,
-            }
-        }));
-    }
-    for h in handles {
-        let _ = h.join();
-    }
+    http::run(listener, limits, state)
 }
 
 /// Start the metrics sampler: one detached thread that appends a point to the
@@ -266,18 +233,11 @@ fn spawn_metrics_sampler(state: Arc<AppState>, interval: Duration) {
     });
 }
 
-fn header(req: &Request, name: &str) -> Option<String> {
-    req.headers()
-        .iter()
-        .find(|h| h.field.to_string().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
-}
-
 /// Extract the session token from a request: `Authorization: Bearer <token>`
 /// takes priority (native/mobile clients), falling back to the `ej_session`
 /// cookie (the browser client).
 fn session_token(req: &Request) -> Option<String> {
-    if let Some(auth) = header(req, "Authorization") {
+    if let Some(auth) = req.header("Authorization") {
         if let Some(tok) = auth.strip_prefix("Bearer ") {
             let tok = tok.trim();
             if !tok.is_empty() {
@@ -285,7 +245,7 @@ fn session_token(req: &Request) -> Option<String> {
             }
         }
     }
-    if let Some(cookie) = header(req, "Cookie") {
+    if let Some(cookie) = req.header("Cookie") {
         for part in cookie.split(';') {
             if let Some(v) = part.trim().strip_prefix("ej_session=") {
                 if !v.is_empty() {
@@ -303,64 +263,67 @@ fn has_valid_session(state: &AppState, req: &Request) -> bool {
         .unwrap_or(false)
 }
 
+/// Who this request is billed to, in the log and in every limit.
 fn client_ip(state: &AppState, req: &Request) -> String {
-    if state.cfg.trust_proxy_header {
-        let cf = header(req, "CF-Connecting-IP");
-        let xff = header(req, "X-Forwarded-For");
-        if let Some(ip) = forwarded_client_ip(cf.as_deref(), xff.as_deref()) {
-            return ip;
-        }
-    }
-    req.remote_addr()
-        .map(|a| a.ip().to_string())
-        .unwrap_or_default()
+    let told = |name: &str| -> Vec<&str> {
+        // A proxy that appends may do it as a second header of the same name.
+        let of = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
+        of.flat_map(|(_, v)| v.split(',')).collect()
+    };
+    let forwarded = if state.cfg.trust_proxy_header {
+        forwarded_client_ip(&told("CF-Connecting-IP"), &told("X-Forwarded-For"))
+    } else {
+        None
+    };
+    forwarded.or(req.peer).map(household).unwrap_or_default()
 }
 
-/// The client address a trusted proxy reported, if it reported one.
+/// The client address a trusted proxy reported, if it reported one. Same rule as
+/// `clientIp()` in `backends/server/lib/ratelimit.js`: the two services sit
+/// behind the same proxy and should bucket identically.
 ///
-/// `CF-Connecting-IP` FIRST, and this ordering is load-bearing rather than a
-/// preference. Cloudflare *appends* the real peer to `X-Forwarded-For`, so a
-/// request that arrives carrying a forged `X-Forwarded-For: 1.2.3.4` reaches the
-/// origin as `1.2.3.4, <real ip>` — and taking the leftmost entry (the usual
-/// convention, and what this did before) hands the caller its own choice of
-/// rate-limit bucket. That defeats the 10/min auth bucket, i.e. the brute-force
-/// defence on the admin password, which is the one limit worth attacking.
-/// `CF-Connecting-IP` is a single address written by the edge and not
-/// concatenated with anything the client sent, so it can't be steered that way.
-/// Same precedence as `clientIp()` in `backends/server/lib/ratelimit.js`; the
-/// two services sit behind the same tunnel and should bucket identically.
+/// Every proxy APPENDS the peer it saw to `X-Forwarded-For`, and what stands
+/// before that is the client's own text. So the answer is the LAST public
+/// address: taking the leftmost (the usual convention) lets a caller pick its
+/// own bucket, i.e. try the admin password without a limit. Trailing private
+/// addresses are our own proxies one layer further in.
 ///
-/// The `X-Forwarded-For` fallback keeps the RIGHTMOST entry, for the same
-/// reason. Appending is what proxies actually do: Caddy's `reverse_proxy` and
-/// Nginx's ubiquitous `$proxy_add_x_forwarded_for` both append the peer they saw
-/// to whatever the client sent, so the rightmost entry is the only one written by
-/// something we trust — everything to its left is client-supplied text. A proxy
-/// configured to *replace* the header instead leaves exactly one entry, where
-/// rightmost and leftmost are the same value, so this is strictly safer across
-/// every supported shape and worse in none. (This used to take the leftmost
-/// entry on the assumption that a self-hosted proxy replaces; that assumption is
-/// the opposite of both defaults, and the GHCR compose now ships
-/// `EJ_TRUST_PROXY=1`, so "paste the compose, put your own Nginx in front" would
-/// have shipped a self-selectable bucket.)
+/// `CF-Connecting-IP` only comes second. Cloudflare writes both headers and they
+/// agree, but the operator's own Nginx or Caddy passes on whatever
+/// `CF-Connecting-IP` the client made up. It is needed when such a proxy stands
+/// BEHIND a Cloudflare tunnel and reports nothing but the tunnel's private
+/// address.
 ///
-/// Note what remains true: with `trust_proxy_header` on and NO proxy actually in
-/// front, the bucket key is client-controlled no matter which end we take —
-/// nothing in a forged header is trustworthy when nothing rewrites it. That's
-/// why the flag exists at all, and why the compose comments insist on turning it
-/// on only when something really is in front.
-fn forwarded_client_ip(cf: Option<&str>, xff: Option<&str>) -> Option<String> {
-    if let Some(cf) = cf {
-        let cf = cf.trim();
-        if !cf.is_empty() {
-            return Some(cf.to_string());
+/// With `trust_proxy_header` on and NO proxy in front, all of this is the
+/// client's own text. That is why the flag exists, and why the compose comments
+/// insist on turning it on only when something really is in front.
+fn forwarded_client_ip(cf: &[&str], xff: &[&str]) -> Option<IpAddr> {
+    let parse = |s: &&str| s.trim().parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+    let hops: Vec<IpAddr> = xff.iter().filter_map(parse).collect();
+    let public = hops.iter().rfind(|ip| !is_private(ip)).copied();
+    public.or_else(|| cf.iter().find_map(parse)).or(hops.first().copied())
+}
+
+fn is_private(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
         }
     }
-    let last = xff?
-        .rsplit(',')
-        .map(str::trim)
-        .find(|s| !s.is_empty())?
-        .to_string();
-    Some(last)
+}
+
+/// One household, or one rented server, holds a whole IPv6 /64. Counting single
+/// addresses would hand each of them as many buckets as they care to have.
+fn household(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+        }
+    }
 }
 
 /// Which rate-limit bucket (and per-minute cap) a request counts against.
@@ -385,40 +348,36 @@ fn forwarded_client_ip(cf: Option<&str>, xff: Option<&str>) -> Option<String> {
 ///   check -- making the container look unhealthy purely because someone
 ///   else is using it. 120/min is generous for any sane probe interval (a
 ///   1-second interval is 60/min).
-/// - `"proxy"` (600/min) -- `/proxy/gh/*` and `/proxy/url`. These already
-///   require a valid admin session (`guard_proxy`), so the cap here isn't a
-///   brute-force defence -- it bounds how hard one browser tab can hammer an
-///   upstream host (GitHub, a WebDAV server, ...) through this process,
-///   since paging through photos or dragging a map across fog tiles can fire
-///   a request per tile. 600/min (10/sec) covers that comfortably without
+/// - `"proxy"` (600/min) -- `/proxy/dav/*`. It requires a valid admin session
+///   (`handle_dav`), so the cap here isn't a brute-force defence -- it bounds
+///   how hard one browser tab can hammer the WebDAV server through this
+///   process, since paging through photos or syncing fog tiles can fire a
+///   request per file. 600/min (10/sec) covers that comfortably without
 ///   leaving the upstream connection effectively uncapped.
 /// - `"static"` (1200/min) -- every other `GET`, i.e. the web build served at
 ///   the bottom of `route`. This traffic is a local disk read with no
 ///   credential and no upstream dependency, so it's the one bucket that can
 ///   be sized for the *shape* of the traffic instead of for abuse
-///   resistance: a cold Flutter web load is 20-30 requests, a hard refresh
-///   doubles that, and a few concurrent tabs behind the same NAT'd IP stack
-///   on top of it -- 1200/min (20/sec) leaves headroom over all of that at
-///   once.
+///   resistance: a cold Flutter web load is about 20 requests plus one per
+///   fallback font piece a page turns out to need, a hard refresh doubles
+///   that, and a few concurrent tabs behind the same NAT'd IP stack on top of
+///   it -- 1200/min (20/sec) leaves headroom over all of that at once.
 /// - `"other"` (60/min) -- everything that matched none of the above, which
 ///   after the `GET` arm above means non-`GET` methods on unrouted paths
 ///   (`POST /foo`, `DELETE /foo`, `OPTIONS /anything`). `route` answers all
-///   of them with a 404, but `serve` reads a capped body off the socket for
-///   `POST`/`PUT` before it gets there, so these are NOT free to repeat. They
-///   must not inherit the static bucket's 1200/min: nothing legitimate sends
-///   them at all, so the tight cap costs a real client nothing. Restricting
-///   the wide bucket to `GET` is what keeps this arm from being dead code --
-///   with a bare `_ =>` catch-all for static, an unauthenticated `POST` flood
-///   was landing in the 1200/min bucket.
+///   of them with a 404. They must not inherit the static bucket's 1200/min:
+///   nothing legitimate sends them at all, so the tight cap costs a real client
+///   nothing. Restricting the wide bucket to `GET` is what keeps this arm from
+///   being dead code -- with a bare `_ =>` catch-all for static, an
+///   unauthenticated `POST` flood was landing in the 1200/min bucket.
 ///
 /// Keeping `"auth"` in its own bucket remains the load-bearing part: config
 /// reads and writes must not be able to spend the login budget, or a client
 /// that polls its config would lock the admin out of the login form -- which
 /// is exactly what a single shared `/api/*` bucket did before that split.
 ///
-/// `HEAD` never reaches here as itself: `serve` maps it onto `GET` before
-/// calling this, so a `HEAD` for a static asset is billed to `"static"` like
-/// the `GET` it mirrors.
+/// `HEAD` never reaches here as itself: `answer` maps it onto `GET` first, so a
+/// `HEAD` for a static asset is billed to `"static"` like the `GET` it mirrors.
 fn bucket_for(method: &str, path: &str) -> (&'static str, u32) {
     match (method, path) {
         ("POST", "/api/session") | ("PUT", "/api/password") => ("auth", 10),
@@ -429,6 +388,10 @@ fn bucket_for(method: &str, path: &str) -> (&'static str, u32) {
         // 1200/min, i.e. roughly 60 MB/min of unauthenticated egress per IP.
         // A human opens this page a handful of times; a scanner does not.
         ("GET", "/admin") => ("console", 60),
+        // Anyone may fetch the installer, and it is 40 MB of the owner's uplink.
+        // Resuming on a bad line takes many requests, a scanner has no use for
+        // more than this.
+        ("GET", p) if p.starts_with("/app/") => ("app", 60),
         (_, p) if p.starts_with("/proxy/") => ("proxy", 600),
         ("GET", _) => ("static", 1200),
         _ => ("other", 60),
@@ -462,10 +425,10 @@ const LIMITER_SWEEP_THRESHOLD: usize = 512;
 /// distinct keys inside one window leaves the table holding N entries that
 /// are all still live: every subsequent request then re-scans all N of them
 /// under the global mutex and frees nothing, turning an O(1) `allow` into
-/// O(n) for every worker at once. That is reachable without a session --
-/// with `EJ_TRUST_PROXY=1` the key comes from `X-Forwarded-For`, which the
-/// client picks (see `allow`) -- and it measurably collapses throughput
-/// (~24k req/s at 10k keys, ~280 req/s at 500k).
+/// O(n) for every request at once. That is reachable without a session -- with
+/// `EJ_TRUST_PROXY=1` and no proxy in front the client picks its own key (see
+/// `forwarded_client_ip`) -- and it measurably collapses throughput (~24k req/s
+/// at 10k keys, ~280 req/s at 500k).
 ///
 /// Gating on elapsed time caps the cost at one scan per interval no matter
 /// how the table got big. Half the window is the natural value: anything
@@ -511,14 +474,10 @@ fn sweep_expired(m: &mut HashMap<String, (Instant, u32)>, now: Instant, window: 
 /// so exhausting one can't spill over into another -- see `bucket_for` for
 /// which routes land where, and why that isolation is what makes this safe.
 ///
-/// With `EJ_TRUST_PROXY=1` (the frp/Cloudflare deployment default) the key is
-/// derived from `X-Forwarded-For`, a header the client fully controls -- a
-/// caller that varies it on every request mints a fresh table entry each
-/// time. Without eviction those entries were never removed, only reset in
-/// place once their window passed, so the table grew for as long as the
-/// process ran. `sweep_expired`, triggered once the table is big enough to
-/// matter AND not more often than `LIMITER_MIN_SWEEP_INTERVAL`, is what
-/// bounds it -- both conditions are load-bearing, see each constant's doc.
+/// Every visitor leaves a table entry behind. `sweep_expired`, triggered once
+/// the table is big enough to matter AND not more often than
+/// `LIMITER_MIN_SWEEP_INTERVAL`, is what bounds it -- both conditions are
+/// load-bearing, see each constant's doc.
 fn allow(state: &AppState, ip: &str, bucket: &str, limit: u32) -> bool {
     let mut l = state.limiter.lock().unwrap();
     let now = Instant::now();
@@ -546,135 +505,118 @@ fn allow(state: &AppState, ip: &str, bucket: &str, limit: u32) -> bool {
     true
 }
 
-fn serve(state: &AppState, mut req: Request) {
-    // The method verbatim, uppercased -- NOT collapsed into a known-methods
-    // enum. The WebDAV proxy needs `PROPFIND` and `OPTIONS` to survive as
-    // themselves: folding every unrecognised verb into one `"OTHER"` bucket
-    // erased the method before routing ever saw it, so a PROPFIND could not be
-    // routed at all, only 404'd. Uppercasing means a lowercase verb can't slip
-    // past a match arm; an unknown verb still falls through to the unrouted
-    // arm exactly as before, it just does so under its own name (and shows up
-    // that way in the access log, which is strictly more useful when
-    // diagnosing a client).
-    let method = req.method().as_str().to_ascii_uppercase();
+impl http::Service for AppState {
+    fn handle(&self, req: &mut Request) -> Out {
+        req.client = client_ip(self, req);
+        let (path, query) = split_target(&req.target);
+        let out = answer(self, req, &path, &query);
+        log_access(&req.client, &req.method, &path, out.status);
+        compress(req, out)
+    }
 
-    let raw_url = req.url().to_string();
-    let (path, query) = match raw_url.split_once('?') {
+    /// Counted once the response is out, with the bytes that really left: a
+    /// download abandoned halfway is not a whole file served.
+    fn sent(&self, req: &Request, status: u16, bytes: u64) {
+        let (path, _) = split_target(&req.target);
+        self.metrics.record_access(&path, status, bytes, &req.client);
+    }
+}
+
+fn split_target(target: &str) -> (String, String) {
+    match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (raw_url.clone(), String::new()),
-    };
-    let ip = client_ip(state, &req);
+        None => (target.to_string(), String::new()),
+    }
+}
 
-    // A `HEAD` is a `GET` whose body is discarded, so it is routed and rate
-    // limited as one -- anything this server answers with a `GET` must answer
-    // the same headers to a `HEAD`, which is what uptime probes and reverse
-    // proxies send by default. Falling into the unrouted arm instead produced
-    // `HEAD / -> 404` next to `GET / -> 200`.
-    //
-    // The body is deliberately still built and NOT cleared here: tiny_http
-    // suppresses it on the wire for `HEAD` (`Request::respond` passes
-    // `do_not_send_body = method == Head`) while still emitting the
-    // `Content-Length`/`Transfer-Encoding` the `GET` would have used, which
-    // is exactly the required behaviour. Emptying `out.body` ourselves would
-    // instead advertise `Content-Length: 0` and lie about the resource. The
-    // cost is that a `HEAD` reads the file it will not send; the alternative
-    // is a second response path that can drift from the `GET` one.
-    let routed_method = if method == "HEAD" { "GET" } else { method.as_str() };
+fn answer(state: &AppState, req: &mut Request, path: &str, query: &str) -> Out {
+    // A `HEAD` is a `GET` whose body is discarded (`http::send` drops it and
+    // keeps the headers), so it is routed and rate limited as one. Falling into
+    // the unrouted arm instead produced `HEAD / -> 404` next to `GET / -> 200`,
+    // which is what uptime probes send by default.
+    let method = if req.method == "HEAD" { "GET".to_string() } else { req.method.clone() };
 
-    let (bucket, limit) = bucket_for(routed_method, &path);
-    if !allow(state, &ip, bucket, limit) {
-        let out = Out::json(429, json!({"error":"rate limited"})).with("Retry-After", "60");
-        finish(state, req, &ip, &method, &path, out);
-        return;
+    let (bucket, limit) = bucket_for(&method, path);
+    if !allow(state, &req.client, bucket, limit) {
+        return Out::json(429, json!({"error":"rate limited"})).with("Retry-After", "60");
     }
 
-    // Read the body (capped) for methods that carry one. POST /api/session
-    // and PUT /api/password use the small MAX_API_BODY cap; PUT /api/config
-    // uses config_store::MAX_CONFIG_BYTES instead (see `body_cap`).
+    // Only routes that take a body get one read. Anything else keeps its bytes
+    // in the socket and `http` closes the connection after answering.
     let mut body = Vec::new();
-    if method == "POST" || method == "PUT" {
-        // PUT /api/config's cap is far larger than the others, so before
-        // paying for that read, reject a missing/invalid session up front --
-        // this check only needs the Authorization/Cookie header, not the
-        // body. This both avoids reading a large payload that would be
-        // rejected anyway, and makes 401 win over 413 when both would
-        // apply, which is the check order this route promises: session
-        // before size.
-        if method == "PUT" && path == "/api/config" && !has_valid_session(state, &req) {
-            let out = Out::json(401, json!({"error":"unauthorized"}));
-            finish(state, req, &ip, &method, &path, out);
-            return;
-        }
-        let cap = body_cap(&method, &path);
-        // `take(cap + 1)` bounds how many bytes are ever pulled off the
-        // socket -- an oversized body is never fully materialized in memory
-        // just to be thrown away by the length check below.
-        let _ = req.as_reader().take(cap + 1).read_to_end(&mut body);
-        if body.len() as u64 > cap {
-            let out = Out::json(413, json!({"error":"body too large"}));
-            finish(state, req, &ip, &method, &path, out);
-            return;
+    if let Some(cap) = body_cap(&method, path) {
+        // Without a session only the login form gets to send anything. A body
+        // may take minutes to arrive, and until then its connection is taken:
+        // a stranger could hold all of them that way. The route itself does the
+        // refusing. It also makes 401 win over 413 when both would apply.
+        if path == "/api/session" || has_valid_session(state, req) {
+            body = match req.read_body(cap) {
+                Ok(b) => b,
+                Err(BodyError::TooLarge) => return Out::json(413, json!({"error":"body too large"})),
+                Err(BodyError::Broken) => return Out::json(400, json!({"error":"incomplete body"})),
+            };
         }
     }
-
-    let out = route(state, &req, routed_method, &path, &query, &body);
-    finish(state, req, &ip, &method, &path, out);
+    route(state, req, &method, path, query, &body)
 }
 
-/// The single exit from `serve`: log the request, count it, send it.
-///
-/// Every early return above funnels through here rather than logging and
-/// responding on its own. When those three steps were spelled out per exit,
-/// each new observability concern had to be added in four places, and the
-/// exits most worth watching -- the 429 and the 413, i.e. exactly the ones
-/// that fire when something is going wrong -- were the easiest to miss.
-///
-/// The send is inlined here rather than kept as its own `respond(req, out)`
-/// helper, and that is the point: consuming the `Request` is the only way to
-/// answer it, so with no other function willing to take one by value, a future
-/// exit *cannot* be written that skips the log and the counter. Had `respond`
-/// survived as a callable function, `respond(req, out); return;` would compile,
-/// pass the end-to-end suites (they assert status codes), and only show up as
-/// one missing `docker logs` line. Same technique as `Persisted` and
-/// `write_json` below in metrics.rs: make the wrong state unrepresentable
-/// instead of documenting it.
-///
-/// `method` is the verb the client actually sent, not the one the request was
-/// routed as, so `HEAD /` and `GET /` stay distinguishable in the log; that is
-/// the pre-existing `log_access` format and operators read it in
-/// `docker logs`, so it is unchanged.
-fn finish(state: &AppState, req: Request, ip: &str, method: &str, path: &str, out: Out) {
-    log_access(ip, method, path, out.status);
-    // Body length, not bytes on the wire: response headers aren't counted, and
-    // a `HEAD` is billed for the body tiny_http suppresses (see the routing
-    // note above). Both are knowingly approximate -- this number exists to
-    // show which routes move data, and a second accounting path just to make
-    // `HEAD` exact would be more machinery than the answer is worth.
-    state
-        .metrics
-        .record_access(path, out.status, out.body.len() as u64, ip);
-
-    let mut resp = Response::from_data(out.body).with_status_code(out.status);
-    if let Ok(h) = Header::from_bytes(b"Content-Type".as_ref(), out.content_type.as_bytes()) {
-        resp = resp.with_header(h);
+/// gzip a text answer worth the trouble. Static files come pre-compressed (see
+/// `static_files`) and are never touched here.
+fn compress(req: &Request, mut out: Out) -> Out {
+    const MIN: usize = 1024;
+    let level = flate2::Compression::new(6);
+    let text = ["application/json", "text/", "application/xml"]
+        .iter()
+        .any(|t| out.content_type.starts_with(t));
+    // Part of a file has to stay part of that file, and a file served from disk
+    // already is what it should be.
+    let whole = matches!(out.status, 200 | 207) || out.status >= 400;
+    let worth = match &out.body {
+        Body::Bytes(b) => b.len() >= MIN,
+        Body::Stream(_, len) => len.is_none_or(|n| n >= MIN as u64),
+        Body::File(..) => false,
+    };
+    if !text || !whole || !worth || req.method == "HEAD" {
+        return out;
     }
-    for (k, v) in out.extra.iter() {
-        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
-            resp = resp.with_header(h);
+    if static_files::accepts(req.header("Accept-Encoding"), "gzip") {
+        let coded = match std::mem::replace(&mut out.body, Body::Bytes(Vec::new())) {
+            Body::Bytes(plain) => {
+                let mut gz = flate2::write::GzEncoder::new(Vec::new(), level);
+                // Writing into a Vec has nothing to fail on.
+                gz.write_all(&plain).and_then(|()| gz.finish()).map(Body::Bytes).ok()
+            }
+            Body::Stream(from, _) => {
+                let gz = flate2::read::GzEncoder::new(from, level);
+                Some(Body::Stream(Box::new(gz), None))
+            }
+            Body::File(..) => None,
+        };
+        let Some(coded) = coded else {
+            return server_error("compress", "gzip failed");
+        };
+        out.body = coded;
+        // These bytes are not the ones the upstream's validator vouches for,
+        // only the same content.
+        for (k, v) in &mut out.extra {
+            if k == "ETag" && !v.starts_with("W/") {
+                v.insert_str(0, "W/");
+            }
         }
+        out = out.with("Content-Encoding", "gzip");
     }
-    let _ = req.respond(resp);
+    out.with("Vary", "Accept-Encoding")
 }
 
-/// Per-route cap on the request body `serve` reads before dispatch. Every
-/// body-carrying route besides `PUT /api/config` shares the small,
-/// fixed-shape `MAX_API_BODY` cap; `PUT /api/config` carries the user's
-/// actual config JSON and gets the larger `config_store::MAX_CONFIG_BYTES`.
-fn body_cap(method: &str, path: &str) -> u64 {
-    if method == "PUT" && path == "/api/config" {
-        config_store::MAX_CONFIG_BYTES as u64
-    } else {
-        MAX_API_BODY
+/// How much request body a route may read; `None` for routes that take none.
+/// Everything but `PUT /api/config` is a small fixed-shape JSON object (or a
+/// PROPFIND's property list).
+fn body_cap(method: &str, path: &str) -> Option<u64> {
+    match (method, path) {
+        ("PUT", "/api/config") => Some(config_store::MAX_CONFIG_BYTES as u64),
+        ("POST", "/api/session") | ("PUT", "/api/password") => Some(MAX_API_BODY),
+        ("PROPFIND", p) if p.starts_with("/proxy/dav") => Some(MAX_API_BODY),
+        _ => None,
     }
 }
 
@@ -686,7 +628,7 @@ fn log_access(ip: &str, method: &str, path: &str, status: u16) {
 fn route(state: &AppState, req: &Request, method: &str, path: &str, query: &str, body: &[u8]) -> Out {
     match (method, path) {
         ("GET", "/healthz") => Out::json(200, json!({"status":"ok"})),
-        ("POST", "/api/session") => handle_login(state, body),
+        ("POST", "/api/session") => handle_login(state, req, body),
         ("DELETE", "/api/session") => handle_logout(state, req),
         ("PUT", "/api/password") => handle_change_password(state, req, body),
         ("GET", "/api/config") => handle_get_config(state, req),
@@ -698,7 +640,7 @@ fn route(state: &AppState, req: &Request, method: &str, path: &str, query: &str,
         // reach it.
         (m, p) if p.starts_with("/proxy/dav/") || p == "/proxy/dav" => {
             let rest = p.strip_prefix("/proxy/dav").unwrap_or("");
-            guard_proxy(state, req, || handle_dav(state, req, m, rest, body))
+            handle_dav(state, req, m, rest, query, body)
         }
         // The console is a page, so it deliberately does NOT require a session
         // to be served -- it renders its own login form and then talks to the
@@ -706,12 +648,6 @@ fn route(state: &AppState, req: &Request, method: &str, path: &str, query: &str,
         // nothing (it is a constant compiled into the binary) and is what lets
         // an operator reach the login form at all.
         ("GET", "/admin") => no_cache_html(dashboard::DASHBOARD_HTML),
-        ("GET", p) if p.starts_with("/proxy/gh/") => {
-            guard_proxy(state, req, || handle_proxy_gh(state, req, &p["/proxy/gh/".len()..]))
-        }
-        ("GET", "/proxy/url") => {
-            guard_proxy(state, req, || handle_proxy_url(state, req, query))
-        }
         // Anything left under these two prefixes is a missing *endpoint*, not
         // a missing page, and must 404 as JSON instead of falling through to
         // the SPA shell below. Without this arm the catch-all served
@@ -724,7 +660,15 @@ fn route(state: &AppState, req: &Request, method: &str, path: &str, query: &str,
         ("GET", p) if p.starts_with("/api/") || p.starts_with("/proxy/") => {
             Out::json(404, json!({"error":"not found"}))
         }
-        ("GET", p) => handle_static(state, req, p),
+        ("GET", p) if p.starts_with("/app/") => {
+            let dirs = [
+                Path::new(&state.cfg.data_dir).join("app"),
+                Path::new(&state.cfg.app_dir).to_path_buf(),
+            ];
+            let version = query_get(query, "v");
+            app_release::serve(req, &dirs, &p["/app/".len()..], version.as_deref())
+        }
+        ("GET", p) => handle_static(state, req, p, query),
         _ => Out::json(404, json!({"error":"not found"})),
     }
 }
@@ -733,105 +677,46 @@ fn route(state: &AppState, req: &Request, method: &str, path: &str, query: &str,
 /// above. This has to sit at the very bottom of `route`'s match, after every
 /// `/api/*`, `/proxy/*` and `/healthz` arm, so none of those can be shadowed
 /// by a same-named static asset.
-fn handle_static(state: &AppState, req: &Request, path: &str) -> Out {
-    let root = Path::new(&state.cfg.web_root);
-    let if_none_match = header(req, "If-None-Match");
-    match static_files::serve(root, path, if_none_match.as_deref()) {
-        static_files::Served::File { bytes, mime, etag } => Out::bytes(200, mime, bytes)
-            .with("Cache-Control", static_cache_control(path, mime))
-            .with("ETag", &etag)
-            .with("X-Content-Type-Options", "nosniff"),
-        // A 304 carries no body but must repeat the caching headers, or the
-        // client has nothing to refresh its cache entry's freshness with and
-        // revalidates again on the very next request.
-        static_files::Served::NotModified { etag, mime } => Out::bytes(304, mime, Vec::new())
-            .with("Cache-Control", static_cache_control(path, mime))
-            .with("ETag", &etag)
-            .with("X-Content-Type-Options", "nosniff"),
-        static_files::Served::NotConfigured => {
-            if expects_a_page(path) {
-                Out::bytes(
-                    200,
-                    "text/html; charset=utf-8",
-                    static_files::SETUP_HTML.as_bytes().to_vec(),
-                )
-                // `no-store`, not just `no-cache`: this page is a transient
-                // description of a misconfiguration, and once the operator
-                // fixes the mount the page must not be what a reload shows.
-                .with("Cache-Control", "no-store")
-                .with("X-Content-Type-Options", "nosniff")
-            } else {
-                Out::json(404, json!({"error":"not found"})).with("X-Content-Type-Options", "nosniff")
+fn handle_static(state: &AppState, req: &Request, path: &str, query: &str) -> Out {
+    let version = query_get(query, "v");
+    match static_files::serve(&state.site, path, version.as_deref(), req.header("Accept-Encoding")) {
+        static_files::Served::File(f) => {
+            let mut out = files::answer(req, f.file, f.len, &f.etag, f.mime).with(
+                "Cache-Control",
+                match f.life {
+                    static_files::Life::Forever => "public, max-age=31536000, immutable",
+                    static_files::Life::Ask => "no-cache",
+                    static_files::Life::Hour => "public, max-age=3600",
+                },
+            );
+            if let Some(coding) = f.encoding {
+                out = out.with("Content-Encoding", coding);
             }
+            if f.varies {
+                out = out.with("Vary", "Accept-Encoding");
+            }
+            out
         }
-        static_files::Served::NotFound => {
+        // Answering the setup page for *every* path is worse than a 404 for
+        // the paths that aren't pages: a script or a JSON file made of HTML
+        // fails with an unrelated parse error, and nothing says the mount is
+        // gone.
+        static_files::Served::NotConfigured if static_files::expects_a_page(path) => {
+            Out::bytes(
+                200,
+                "text/html; charset=utf-8",
+                static_files::SETUP_HTML.as_bytes().to_vec(),
+            )
+            // `no-store`, not just `no-cache`: this page is a transient
+            // description of a misconfiguration, and once the operator
+            // fixes the mount the page must not be what a reload shows.
+            .with("Cache-Control", "no-store")
+            .with("X-Content-Type-Options", "nosniff")
+        }
+        static_files::Served::NotConfigured | static_files::Served::NotFound => {
             Out::json(404, json!({"error":"not found"})).with("X-Content-Type-Options", "nosniff")
         }
     }
-}
-
-/// Whether a request that found no web build at all should get the setup page
-/// instead of a 404.
-///
-/// Answering the setup page for *every* path is worse than a 404 for the
-/// paths that aren't pages. The case that bites: the build was mounted once,
-/// a browser installed `flutter_service_worker.js`, then a reboot lost the
-/// bind mount. The service worker's update check fetches `/version.json`, and
-/// handing it a 200 full of HTML fails that check with an unrelated JSON
-/// parse error -- the app keeps running from its cache and nothing anywhere
-/// says the mount is gone. A 404 is a signal the client can act on.
-///
-/// The test is "does the last segment look like a filename": a Flutter build
-/// asks for `/version.json`, `/canvaskit/canvaskit.wasm`,
-/// `/flutter_service_worker.js` -- all with extensions -- while `/` and SPA
-/// deep links like `/settings/sync` have none and are genuinely expecting a
-/// page.
-fn expects_a_page(path: &str) -> bool {
-    let last = path.rsplit('/').next().unwrap_or("");
-    last.is_empty() || !last.contains('.')
-}
-
-/// Which `Cache-Control` a served static asset gets.
-///
-/// `index.html` is the SPA shell -- every route in the app, including one
-/// this server only reached by falling back to it (see
-/// `static_files::serve`), ends up serving those exact bytes -- so it's
-/// identified by MIME (`text/html`) rather than by the literal request path:
-/// a deep link like `/some/route` serves the same shell and must get the
-/// same treatment, or a stale shell would keep pointing at assets from the
-/// previous deploy. `flutter_service_worker.js` is the other file that must
-/// never be cached -- it's how the app discovers a new deploy at all -- and
-/// it's matched by name since its own MIME type doesn't distinguish it from
-/// any other script. Every other asset in a Flutter web build is
-/// content-hashed, so a long `max-age` is safe: a new deploy gets new
-/// filenames rather than overwriting bytes an old cache entry already points
-/// at.
-///
-/// Matching on MIME does mean any *other* `.html` in the build -- a hand
-/// written `about.html`, say -- also gets `no-cache`. A Flutter build has no
-/// second HTML file, and `no-cache` on a rarely-changing page costs one
-/// conditional request that the `ETag` answers with a 304, so the false
-/// positive is cheaper than the alternative failure (a cached shell pointing
-/// at a previous deploy's assets).
-fn static_cache_control(path: &str, mime: &str) -> &'static str {
-    if mime == "text/html; charset=utf-8" || path.ends_with("/flutter_service_worker.js") {
-        "no-cache"
-    } else {
-        "public, max-age=3600"
-    }
-}
-
-/// Gate a proxy call on BOTH the config toggle and a valid admin session.
-/// Without the session check, `/proxy/gh/*` and `/proxy/url` are an open
-/// relay to any allowlisted host for anyone who can reach this port.
-fn guard_proxy<F: FnOnce() -> Out>(state: &AppState, req: &Request, f: F) -> Out {
-    if !state.cfg.proxy_enabled {
-        return Out::json(404, json!({"error":"not found"}));
-    }
-    if !has_valid_session(state, req) {
-        return Out::json(401, json!({"error":"unauthorized"}));
-    }
-    f()
 }
 
 #[derive(Deserialize)]
@@ -845,7 +730,7 @@ struct LoginBody {
 /// Failure is always a single undifferentiated 401 -- it never distinguishes
 /// "unknown username" from "wrong password", so the response can't be used
 /// to enumerate the (single, fixed) admin username.
-fn handle_login(state: &AppState, body: &[u8]) -> Out {
+fn handle_login(state: &AppState, req: &Request, body: &[u8]) -> Out {
     let req_body: LoginBody = match serde_json::from_slice(body) {
         Ok(b) => b,
         Err(_) => return Out::json(400, json!({"error":"bad request"})),
@@ -886,19 +771,23 @@ fn handle_login(state: &AppState, body: &[u8]) -> Out {
     // longer matches the stored config.
     let token = state.sessions.create(key);
     drop(admin);
-    let ttl = state.cfg.token_ttl_secs;
+    let cookie = session_cookie(state, req, &token);
     Out::json(
         200,
         json!({"ok": true, "is_default_password": is_default, "token": token}),
     )
-    .with(
-        "Set-Cookie",
-        // Deliberately no `Secure` attribute: LAN access over plain HTTP is
-        // this project's normal deployment mode (self-hosted NAS, no TLS),
-        // and `Secure` would make browsers silently refuse to store the
-        // cookie at all under http://, breaking login outright.
-        &format!("ej_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl}"),
-    )
+    .with("Set-Cookie", &cookie)
+}
+
+fn session_cookie(state: &AppState, req: &Request, token: &str) -> String {
+    let ttl = state.cfg.token_ttl_secs;
+    // Not always `Secure`: LAN access over plain HTTP is this project's normal
+    // deployment mode (self-hosted NAS, no TLS), and there the browser would
+    // silently refuse to store the cookie, breaking login outright.
+    let https = state.cfg.trust_proxy_header
+        && req.header("X-Forwarded-Proto").is_some_and(|p| p.eq_ignore_ascii_case("https"));
+    let secure = if https { "; Secure" } else { "" };
+    format!("ej_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl}{secure}")
 }
 
 /// `DELETE /api/session`: drop only the caller's own session (a sibling
@@ -1126,10 +1015,16 @@ fn handle_change_password(state: &AppState, req: &Request, body: &[u8]) -> Out {
 /// undo the encryption at the other end of the wire: an attacker with the
 /// user's laptop wouldn't need the admin password at all. `nosniff` rides
 /// along because this hands back a body whose bytes the client supplied.
+///
+/// The page asks for this every time it opens, with the token it keeps itself.
+/// Using a session extends it, so the cookie has to be extended here too: it
+/// would otherwise run out a fixed time after login, and `/proxy/dav`, which
+/// has nothing but the cookie to go by, would start answering 401 to a browser
+/// that is still logged in.
 fn handle_get_config(state: &AppState, req: &Request) -> Out {
-    let key = match session_token(req).and_then(|t| state.sessions.get_key(&t)) {
-        Some(k) => k,
-        None => return no_store(Out::json(401, json!({"error":"unauthorized"}))),
+    let session = session_token(req).and_then(|t| Some((state.sessions.get_key(&t)?, t)));
+    let Some((key, token)) = session else {
+        return no_store(Out::json(401, json!({"error":"unauthorized"})));
     };
     let dir = Path::new(&state.cfg.data_dir);
     no_store(match config_store::load(dir, &key) {
@@ -1137,6 +1032,7 @@ fn handle_get_config(state: &AppState, req: &Request) -> Out {
         Ok(Some(plaintext)) => Out::bytes(200, "application/json; charset=utf-8", plaintext),
         Err(e) => Out::json(500, json!({"error": e})),
     })
+    .with("Set-Cookie", &session_cookie(state, req, &token))
 }
 
 /// Mark a response as never-cacheable. See `handle_get_config`.
@@ -1273,10 +1169,18 @@ fn handle_export(state: &AppState, req: &Request, query: &str) -> Out {
 /// The order of the checks below is the security design, not an accident:
 /// session first (so an unauthenticated caller learns nothing, not even
 /// whether WebDAV is configured), then method (so a write verb is refused
-/// before any config is decrypted), then config, then path confinement. Each
-/// step's failure is a different status precisely so an operator can tell
-/// "not logged in" from "not configured" from "that path is not allowed".
-fn handle_dav(state: &AppState, req: &Request, method: &str, rest: &str, body: &[u8]) -> Out {
+/// before any config is decrypted), then the password, then config, then path
+/// confinement. Each step's failure is a different status precisely so an
+/// operator can tell "not logged in" from "not configured" from "that path is
+/// not allowed". The reasons are in Chinese because the web page shows them.
+fn handle_dav(
+    state: &AppState,
+    req: &Request,
+    method: &str,
+    rest: &str,
+    query: &str,
+    body: &[u8],
+) -> Out {
     let key = match session_token(req).and_then(|t| state.sessions.get_key(&t)) {
         Some(k) => k,
         None => return no_store(Out::json(401, json!({"error":"unauthorized"}))),
@@ -1287,6 +1191,15 @@ fn handle_dav(state: &AppState, req: &Request, method: &str, rest: &str, body: &
             json!({"error":"this proxy is read-only", "allowed": dav::ALLOWED_METHODS}),
         ))
         .with("Allow", &dav::ALLOWED_METHODS.join(", "));
+    }
+    // Whoever is logged in decides which address this server fetches from. With
+    // the password everybody knows, that is anybody, and the server would be a
+    // window into the network it stands in.
+    if state.admin.lock().unwrap().is_default {
+        return no_store(Out::json(
+            403,
+            json!({"error": "这台服务器还在用默认口令，先在 /admin 改掉，才能读 WebDAV 里的数据"}),
+        ));
     }
 
     let cfg = match dav::load_config(Path::new(&state.cfg.data_dir), &key) {
@@ -1303,47 +1216,60 @@ fn handle_dav(state: &AppState, req: &Request, method: &str, rest: &str, body: &
     };
 
     let target = match dav::resolve_target(&dc.base, rest) {
+        // Paged listings carry their cursor in the query; it cannot move the
+        // path, which is all the confinement above is about.
+        Ok(t) if !query.is_empty() => format!("{t}?{query}"),
         Ok(t) => t,
         Err(why) => return no_store(Out::json(403, json!({"error": why}))),
     };
-    let depth_hdr = header(req, "Depth");
-    let depth = match dav::depth_or_default(depth_hdr.as_deref()) {
+    let depth_hdr = req.header("Depth");
+    let depth = match dav::depth_or_default(depth_hdr) {
         Ok(d) => d,
         Err(why) => return no_store(Out::json(400, json!({"error": why}))),
     };
 
-    let relayed = dav::relay(
-        &state.dav_agent,
-        method,
-        &target,
-        dav::basic_auth(&dc.user, &dc.pass).as_deref(),
-        (method == "PROPFIND").then_some(depth),
-        header(req, "Range").as_deref(),
-        body,
-    );
-    match relayed {
-        None => no_store(Out::json(
-            502,
-            json!({"error":"the WebDAV server did not answer"}),
+    let mut up = state.dav.request(req.method.as_str(), &target);
+    if let Some(auth) = dav::basic_auth(&dc.user, &dc.pass) {
+        up = up.set("Authorization", &auth);
+    }
+    if method == "PROPFIND" {
+        up = up.set("Depth", depth).set("Content-Type", "application/xml; charset=utf-8");
+    } else {
+        // The file as it is stored, so that its length, validator and ranges
+        // are the ones the upstream talks about.
+        up = up.set("Accept-Encoding", "identity");
+    }
+    for name in dav::FORWARDED_REQUEST_HEADERS {
+        if let Some(v) = req.header(name) {
+            up = up.set(name, v);
+        }
+    }
+    match proxy::relay(up, body, dav::FORWARDED_RESPONSE_HEADERS) {
+        Err(why) => no_store(Out::json(
+            why.status(),
+            json!({"error":"WebDAV 服务器没有应答"}),
         )),
-        Some(r) => {
-            let mime = r
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
-                .map(|(_, v)| v.clone())
-                .unwrap_or_else(|| "application/octet-stream".into());
-            let mut out = Out::bytes(r.status, &mime, r.body);
+        Ok(r) => {
+            let mut out = Out::new(r.status, "application/octet-stream", r.body);
+            let mut checkable = false;
             for (k, v) in r.headers {
-                // Content-Type is already the response's own; re-adding it
-                // would emit the header twice.
-                if !k.eq_ignore_ascii_case("Content-Type")
-                    && !k.eq_ignore_ascii_case("Content-Length")
-                {
+                if k == "Content-Type" {
+                    out.content_type = v;
+                } else {
+                    checkable |= k == "ETag" || k == "Last-Modified";
                     out = out.with(&k, &v);
                 }
             }
-            no_store(out)
+            // A file the browser can ask about again may stay on its disk --
+            // the page keeps the same data in its own database anyway -- but
+            // every use goes through here first, so a logged-out browser gets
+            // nothing out of it.
+            if checkable && matches!(r.status, 200 | 206 | 304) {
+                out.with("Cache-Control", "private, no-cache")
+                    .with("X-Content-Type-Options", "nosniff")
+            } else {
+                no_store(out)
+            }
         }
     }
 }
@@ -1351,8 +1277,8 @@ fn handle_dav(state: &AppState, req: &Request, method: &str, rest: &str, body: &
 /// One message for "no WebDAV to talk to", whether that is a missing config or
 /// a config without a usable URL. The distinction is invisible to the caller
 /// and the fix is the same, so telling them apart would only invite guessing.
-const DAV_UNCONFIGURED: &str = "no WebDAV server is configured; push the app's \
-settings to this server first (phone: 备份 → Web 前端 · 配置推送)";
+const DAV_UNCONFIGURED: &str = "这台服务器上还没有 WebDAV 的地址和账号，先在手机上把配置\
+推过来：设置 → 同步与备份 → 高级 → 网页版";
 
 fn no_store(out: Out) -> Out {
     out.with("Cache-Control", "no-store")
@@ -1361,13 +1287,13 @@ fn no_store(out: Out) -> Out {
 
 /// `PUT /api/config`: encrypt and persist the caller's config JSON verbatim.
 ///
-/// By the time this runs, `serve` has already: rejected a missing/invalid
-/// session (401) and enforced the `config_store::MAX_CONFIG_BYTES` size cap
-/// (413) via a bounded read, in that order. What's left here is checking
-/// that the body actually parses as a JSON *object* (not an array, string,
-/// number, bool, or null) before it's handed to `config_store::save` --
-/// `config_store` stores opaque bytes and has no opinion on their shape, so
-/// this is the only place that would ever catch a malformed payload.
+/// `body` arrives here already capped at `config_store::MAX_CONFIG_BYTES`, and
+/// empty when the caller has no session (see `answer`); that caller gets its
+/// 401 from the key lookup below. What's left is checking that the body
+/// actually parses as a JSON *object* (not an array, string, number, bool, or
+/// null) before it's handed to `config_store::save` -- `config_store` stores
+/// opaque bytes and has no opinion on their shape, so this is the only place
+/// that would ever catch a malformed payload.
 ///
 /// The `config_write` lock is taken BEFORE the session's key is looked up, and
 /// that order is load-bearing rather than incidental. The key this handler
@@ -1408,49 +1334,6 @@ fn handle_put_config(state: &AppState, req: &Request, body: &[u8]) -> Out {
     }
 }
 
-fn handle_proxy_gh(state: &AppState, req: &Request, rest: &str) -> Out {
-    // rest = owner/repo/branch/<path...>
-    let parts: Vec<&str> = rest.splitn(4, '/').collect();
-    if parts.len() < 4 {
-        return Out::json(400, json!({"error":"expected owner/repo/branch/path"}));
-    }
-    let enc_path: Vec<String> = parts[3].split('/').map(url_encode).collect();
-    let target = format!(
-        "https://raw.githubusercontent.com/{}/{}/{}/{}",
-        url_encode(parts[0]),
-        url_encode(parts[1]),
-        url_encode(parts[2]),
-        enc_path.join("/")
-    );
-    do_proxy(state, req, &target)
-}
-
-fn handle_proxy_url(state: &AppState, req: &Request, query: &str) -> Out {
-    let Some(target) = query_get(query, "u") else {
-        return Out::json(400, json!({"error":"missing u"}));
-    };
-    let host = match url_host(&target) {
-        Some(h) => h,
-        None => return Out::json(400, json!({"error":"bad url"})),
-    };
-    if !state.cfg.proxy_allow_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
-        return Out::json(403, json!({"error":"host not allowlisted"}));
-    }
-    do_proxy(state, req, &target)
-}
-
-fn do_proxy(state: &AppState, req: &Request, target: &str) -> Out {
-    let upstream_auth = header(req, "X-Upstream-Authorization");
-    let accept = header(req, "Accept");
-    match proxy::fetch(&state.agent, target, upstream_auth.as_deref(), accept.as_deref()) {
-        Some(f) => {
-            let ct = f.content_type.unwrap_or_else(|| "application/octet-stream".into());
-            Out::bytes(f.status, &ct, f.body).with("Cache-Control", "private, max-age=300")
-        }
-        None => Out::json(502, json!({"error":"upstream fetch failed or blocked"})),
-    }
-}
-
 // ── tiny URL helpers ─────────────────────────────────────────────────────────
 
 fn query_get(query: &str, key: &str) -> Option<String> {
@@ -1462,36 +1345,6 @@ fn query_get(query: &str, key: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn url_host(u: &str) -> Option<String> {
-    let after = u.split("://").nth(1)?;
-    let authority = after.split(['/', '?', '#']).next()?;
-    let hostport = authority.rsplit('@').next()?; // drop userinfo
-    let host = if let Some(stripped) = hostport.strip_prefix('[') {
-        stripped.split(']').next()? // IPv6 literal
-    } else {
-        hostport.split(':').next()?
-    };
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
-    }
-}
-
-/// Percent-encode one path segment (keep unreserved chars).
-fn url_encode(seg: &str) -> String {
-    let mut out = String::with_capacity(seg.len());
-    for b in seg.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 fn url_decode(s: &str) -> String {
@@ -1530,10 +1383,10 @@ mod tests {
 
     fn test_state() -> AppState {
         AppState {
+            site: static_files::Site::new(Path::new("/nonexistent")),
             cfg: config::Config::default(),
             limiter: Mutex::new(Limiter::new()),
-            agent: proxy::safe_agent(),
-            dav_agent: proxy::lan_agent(),
+            dav: proxy::agent(),
             sessions: session::Sessions::new(60),
             admin: Mutex::new(AdminFile {
                 v: 1,
@@ -1545,6 +1398,57 @@ mod tests {
             config_write: Mutex::new(()),
             metrics: metrics::Metrics::new(std::env::temp_dir().join("wf-main-tests")),
             started: Instant::now(),
+        }
+    }
+
+    /// The whole service on a real port.
+    fn start(state: AppState) -> std::net::SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        thread::spawn(move || http::run(l, http::Limits::for_conns(16), Arc::new(state)));
+        addr
+    }
+
+    /// Send `raw`, never finish it, and read what comes back within 5 seconds.
+    fn talk(addr: std::net::SocketAddr, raw: &str) -> String {
+        use std::io::Read;
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).expect("no answer while the body was still missing");
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    /// Waiting for a body ties up a connection for minutes, so a caller without
+    /// a session must be turned away before that wait starts.
+    #[test]
+    fn a_stranger_is_refused_without_waiting_for_the_body() {
+        let addr = start(test_state());
+        for (m, p) in [
+            ("PUT", "/api/config"),
+            ("PUT", "/api/password"),
+            ("PROPFIND", "/proxy/dav/x"),
+            ("PUT", "/proxy/dav/x"),
+        ] {
+            let raw = format!("{m} {p} HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\n");
+            let got = talk(addr, &raw);
+            assert!(got.starts_with("HTTP/1.1 401 "), "{m} {p} -> {got}");
+        }
+    }
+
+    /// Under the password everybody knows, a stranger could point this server at
+    /// any address on the network around it and read the answer.
+    #[test]
+    fn nothing_is_fetched_while_the_password_is_the_default() {
+        for (is_default, want) in [(true, "HTTP/1.1 403 "), (false, "HTTP/1.1 409 ")] {
+            let mut state = test_state();
+            state.cfg.data_dir = "/nonexistent".into();
+            state.admin.lock().unwrap().is_default = is_default;
+            let token = state.sessions.create([0; 32]);
+            let raw = format!("GET /proxy/dav/x HTTP/1.1\r\nHost: x\r\nCookie: ej_session={token}\r\n\r\n");
+            let got = talk(start(state), &raw);
+            assert!(got.starts_with(want), "is_default={is_default} -> {got}");
         }
     }
 
@@ -1565,8 +1469,7 @@ mod tests {
             ("DELETE", "/api/session"), // logout checks a session, not a password
             ("GET", "/api/metrics"),    // an unrouted /api/* path lands here too
             ("GET", "/healthz"),
-            ("GET", "/proxy/gh/a/b/c/d"),
-            ("GET", "/proxy/url"),
+            ("GET", "/proxy/dav/a/b"),
             ("GET", "/index.html"),
             ("GET", "/"),
         ] {
@@ -1585,8 +1488,7 @@ mod tests {
         let (cb, cl) = bucket_for("GET", "/admin");
         assert_eq!(cb, "console");
         assert!(cl <= 120, "an unauthenticated 50 KB page must not be cheap to hammer");
-        assert_eq!(bucket_for("GET", "/proxy/gh/a/b/c/d").0, "proxy");
-        assert_eq!(bucket_for("GET", "/proxy/url").0, "proxy");
+        assert_eq!(bucket_for("GET", "/proxy/dav/a/b").0, "proxy");
         assert_eq!(bucket_for("GET", "/index.html").0, "static");
         assert_eq!(bucket_for("GET", "/").0, "static");
         assert_eq!(bucket_for("GET", "/api/config").0, "api");
@@ -1594,10 +1496,9 @@ mod tests {
 
     /// The wide static bucket is for `GET`s only. An unrouted non-`GET`
     /// (`POST /foo`, `DELETE /foo`, an `OPTIONS` preflight) is answered with a
-    /// 404, but `serve` still reads a capped body off the socket for
-    /// `POST`/`PUT` first, and nothing legitimate sends any of them -- so they
-    /// belong in the tight bucket, not in the 1200/min one a bare `_ =>`
-    /// catch-all was handing them.
+    /// 404 and nothing legitimate sends any of them -- so they belong in the
+    /// tight bucket, not in the 1200/min one a bare `_ =>` catch-all was
+    /// handing them.
     #[test]
     fn unrouted_non_get_requests_do_not_get_the_static_budget() {
         for (m, p) in [
@@ -1617,70 +1518,101 @@ mod tests {
         assert_eq!(bucket_for("GET", "/foo"), ("static", 1200));
     }
 
-    /// The bucket key must never be an entry the caller wrote. Every proxy we
-    /// support APPENDS: Cloudflare, Caddy's `reverse_proxy`, and Nginx's
-    /// `$proxy_add_x_forwarded_for` all put the peer they saw at the END of
-    /// `X-Forwarded-For` after whatever the client sent. So `CF-Connecting-IP`
-    /// wins outright, and the `X-Forwarded-For` fallback takes the RIGHTMOST
-    /// entry. Taking the leftmost — the textbook convention, and what this did
-    /// before — lets a caller pick its own bucket and spend someone else's
-    /// budget, which turns the 10/min auth bucket (the brute-force defence on
-    /// the admin password) into no defence at all.
+    /// A client must not be able to choose its own bucket: that turns the 10/min
+    /// auth bucket (the brute-force defence on the admin password) into no
+    /// defence at all.
     #[test]
-    fn a_forged_forwarded_for_cannot_steer_the_bucket() {
-        // What the origin actually sees when a caller sends `X-Forwarded-For:
-        // 1.2.3.4` through Cloudflare: its forgery first, the real peer last.
-        assert_eq!(
-            forwarded_client_ip(Some("203.0.113.7"), Some("1.2.3.4, 203.0.113.7")),
-            Some("203.0.113.7".to_string()),
-            "CF-Connecting-IP must win over anything in X-Forwarded-For"
-        );
+    fn a_forged_header_cannot_steer_the_bucket() {
+        let mut state = test_state();
+        state.cfg.trust_proxy_header = true;
+        let addr = start(state);
+        // Each attempt claims to be someone else, the way a real proxy would
+        // hand it over: `real` is what the proxy itself added.
+        let codes = |headers: &dyn Fn(u32) -> String| -> Vec<String> {
+            (0..12)
+                .map(|n| {
+                    let h = headers(n);
+                    let got = talk(addr, &format!(
+                        "POST /api/session HTTP/1.1\r\nHost: x\r\n{h}Connection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+                    ));
+                    got[9..12].to_string()
+                })
+                .collect()
+        };
+        for (what, headers) in [
+            ("cloudflare", &(|n| format!("X-Forwarded-For: 1.2.3.{n}, 198.51.100.1\r\nCF-Connecting-IP: 198.51.100.1\r\n")) as &dyn Fn(u32) -> String),
+            ("own proxy, made-up CF header", &|n| format!("CF-Connecting-IP: 1.2.3.{n}\r\nX-Forwarded-For: 198.51.100.2\r\n")),
+            ("proxy that adds a line of its own", &|n| format!("X-Forwarded-For: 1.2.3.{n}\r\nX-Forwarded-For: 198.51.100.3\r\n")),
+            ("one IPv6 household", &|n| format!("X-Forwarded-For: 2001:db8:1:2::{n:x}\r\n")),
+        ] {
+            let got = codes(headers);
+            assert!(got[..10].iter().all(|c| c == "400") && got[10] == "429" && got[11] == "429", "{what}: {got:?}");
+        }
+    }
 
-        // Same forgery, no Cloudflare — an appending Caddy/Nginx in front. Only
-        // the rightmost entry was written by the proxy; the rest is the client's
-        // own text and must not become the bucket key.
-        assert_eq!(
-            forwarded_client_ip(None, Some("1.2.3.4, 203.0.113.7")),
-            Some("203.0.113.7".to_string()),
-            "the appended (rightmost) entry is the only trustworthy one"
-        );
+    /// On the LAN the page is plain http and `Secure` would make the browser drop
+    /// the cookie. Behind an https proxy, leaving it out sends the session in the
+    /// clear the first time someone types the address without `https://`.
+    #[test]
+    fn the_cookie_is_secure_over_https_and_lasts_as_long_as_the_session() {
+        let login = "{\"username\":\"admin\",\"password\":\"admin\"}";
+        for (trust, proto, want) in [
+            (true, "X-Forwarded-Proto: https\r\n", true),
+            (true, "X-Forwarded-Proto: http\r\n", false),
+            (true, "", false),
+            (false, "X-Forwarded-Proto: https\r\n", false),
+        ] {
+            let mut state = test_state();
+            state.cfg.trust_proxy_header = trust;
+            {
+                let mut admin = state.admin.lock().unwrap();
+                admin.password_phc = auth::hash_password(b"admin").unwrap();
+                admin.key_salt_b64 = auth::new_salt_b64();
+            }
+            let addr = start(state);
+            let got = talk(addr, &format!(
+                "POST /api/session HTTP/1.1\r\nHost: x\r\n{proto}Connection: close\r\nContent-Length: {}\r\n\r\n{login}",
+                login.len()
+            ));
+            let cookie = got.lines().find(|l| l.starts_with("Set-Cookie: ")).expect("logged in");
+            assert!(cookie.contains("HttpOnly; SameSite=Strict"), "{cookie}");
+            assert_eq!(cookie.contains("; Secure"), want, "trust={trust} {proto:?}");
 
-        // A proxy configured to REPLACE rather than append leaves exactly one
-        // entry, so rightmost and leftmost agree and nothing regresses.
-        assert_eq!(
-            forwarded_client_ip(None, Some("198.51.100.9")),
-            Some("198.51.100.9".to_string())
-        );
+            // Opening the page again extends the session, and the cookie with it.
+            let token = cookie.split(['=', ';']).nth(1).unwrap();
+            let again = talk(addr, &format!(
+                "GET /api/config HTTP/1.1\r\nHost: x\r\n{proto}Authorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ));
+            assert!(again.contains(cookie), "{again}");
+        }
+        let got = talk(start(test_state()), "GET /api/config HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(got.starts_with("HTTP/1.1 401") && !got.contains("Set-Cookie"), "{got}");
+    }
 
-        // Two hops (edge → internal proxy → us): the last one is the one that
-        // saw a real peer as far as we're concerned.
-        assert_eq!(
-            forwarded_client_ip(None, Some("1.2.3.4, 203.0.113.7, 10.0.0.2")),
-            Some("10.0.0.2".to_string())
-        );
-
-        // Blank/absent values must fall through to the socket address rather
-        // than becoming an empty bucket key shared by every such request.
-        assert_eq!(forwarded_client_ip(None, None), None);
-        assert_eq!(forwarded_client_ip(Some("  "), Some("")), None);
-        assert_eq!(forwarded_client_ip(Some(""), Some(" , ")), None);
-
-        // A malformed trailing separator must not blank the key out; skip the
-        // empty slot and keep the last real address.
-        assert_eq!(
-            forwarded_client_ip(None, Some("198.51.100.9,")),
-            Some("198.51.100.9".to_string())
-        );
-
-        // Padding around either value is tolerated.
-        assert_eq!(
-            forwarded_client_ip(None, Some("10.0.0.2,  198.51.100.9  ")),
-            Some("198.51.100.9".to_string())
-        );
-        assert_eq!(
-            forwarded_client_ip(Some(" 203.0.113.7 "), None),
-            Some("203.0.113.7".to_string())
-        );
+    #[test]
+    fn the_reported_address_is_the_last_public_one() {
+        let ip = |cf: &str, xff: &str| {
+            let split = |s: &'static str| s.split(',').collect::<Vec<_>>();
+            let (cf, xff) = (cf.to_string().leak(), xff.to_string().leak());
+            forwarded_client_ip(&split(cf), &split(xff)).map(household)
+        };
+        for (cf, xff, want) in [
+            ("", "198.51.100.9", Some("198.51.100.9")),
+            // Edge, then an internal proxy.
+            ("", "1.2.3.4, 203.0.113.7, 10.0.0.2", Some("203.0.113.7")),
+            // Cloudflare tunnel, then our own proxy that only sees the tunnel.
+            (" 203.0.113.7 ", "172.18.0.3", Some("203.0.113.7")),
+            ("203.0.113.7", "", Some("203.0.113.7")),
+            ("", "192.168.1.8, 10.0.0.9", Some("192.168.1.8")),
+            ("", "::ffff:203.0.113.7", Some("203.0.113.7")),
+            ("", "junk, 198.51.100.9,", Some("198.51.100.9")),
+            // Nothing usable: the socket address decides, not an empty key
+            // shared by everyone.
+            ("", " , ", None),
+            ("junk", "unknown", None),
+        ] {
+            assert_eq!(ip(cf, xff).as_deref(), want, "{cf:?} {xff:?}");
+        }
     }
 
     /// Buckets must not share a counter: spending one to exhaustion has to
@@ -1826,7 +1758,7 @@ mod tests {
     #[test]
     fn only_page_requests_get_the_setup_html() {
         for p in ["/", "/settings/sync", "/deep/link"] {
-            assert!(expects_a_page(p), "{p} is a page request");
+            assert!(static_files::expects_a_page(p), "{p} is a page request");
         }
         for p in [
             "/version.json",
@@ -1835,7 +1767,7 @@ mod tests {
             "/assets/AssetManifest.bin.json",
             "/favicon.png",
         ] {
-            assert!(!expects_a_page(p), "{p} is an asset, not a page");
+            assert!(!static_files::expects_a_page(p), "{p} is an asset, not a page");
         }
     }
 }

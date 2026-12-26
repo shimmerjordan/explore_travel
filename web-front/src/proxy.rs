@@ -1,165 +1,22 @@
-use std::io::Read;
+use crate::http::Body;
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
-const MAX_PROXY_BYTES: u64 = 32 << 20; // 32 MiB cap on a proxied object
+/// How long an upstream may take to start answering, connecting included.
+const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 25_000 });
 
-/// Reject any address an SSRF would target: loopback / private / link-local /
-/// ULA / IPv4-mapped equivalents / cloud metadata. Covers IPv4 and IPv6.
-pub fn is_safe_ip(ip: &IpAddr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(v4) => {
-            !(v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_documentation())
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_safe_ip(&IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
-            !(is_ula || is_link_local)
-        }
-    }
-}
-
-/// ureq resolver that returns ONLY validated public IPs. Because ureq dials the
-/// addresses we return, this both rejects bad hosts AND pins the connection to
-/// a checked IP — defeating DNS rebinding (TLS SNI/cert still use the original
-/// hostname, so https validation is intact).
-struct SafeResolver;
-
-impl ureq::Resolver for SafeResolver {
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
-        let safe: Vec<SocketAddr> = netloc
-            .to_socket_addrs()?
-            .filter(|a| is_safe_ip(&a.ip()))
-            .collect();
-        if safe.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "blocked or unresolved target",
-            ));
-        }
-        Ok(safe)
-    }
-}
-
-pub fn safe_agent() -> ureq::Agent {
-    ureq::builder()
-        .resolver(SafeResolver)
-        .redirects(0) // each redirect would bypass the pre-dial IP check
-        .timeout(Duration::from_secs(30))
-        .build()
-}
-
-pub struct Fetched {
-    pub status: u16,
-    pub content_type: Option<String>,
-    pub body: Vec<u8>,
-}
-
-fn read_resp(resp: ureq::Response) -> Option<Fetched> {
-    let status = resp.status();
-    let content_type = resp.header("Content-Type").map(|s| s.to_string());
-    let mut body = Vec::new();
-    resp.into_reader()
-        .take(MAX_PROXY_BYTES)
-        .read_to_end(&mut body)
-        .ok()?;
-    Some(Fetched {
-        status,
-        content_type,
-        body,
-    })
-}
-
-/// Guarded GET. `upstream_auth` is the client-supplied upstream credential
-/// (X-Upstream-Authorization) — forwarded transiently, never stored.
-pub fn fetch(
-    agent: &ureq::Agent,
-    url: &str,
-    upstream_auth: Option<&str>,
-    accept: Option<&str>,
-) -> Option<Fetched> {
-    let mut req = agent.get(url);
-    if let Some(a) = upstream_auth {
-        if !a.is_empty() {
-            req = req.set("Authorization", a);
-        }
-    }
-    if let Some(a) = accept {
-        if !a.is_empty() {
-            req = req.set("Accept", a);
-        }
-    }
-    match req.call() {
-        Ok(resp) => read_resp(resp),
-        // redirects(0) + non-2xx surface as Status; pass the upstream code through.
-        Err(ureq::Error::Status(_code, resp)) => read_resp(resp),
-        Err(_) => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::IpAddr;
-
-    fn ip(s: &str) -> IpAddr {
-        s.parse().unwrap()
-    }
-
-    #[test]
-    fn rejects_internal_targets() {
-        // Unsafe — must all be rejected.
-        for s in [
-            "127.0.0.1",          // loopback
-            "10.1.2.3",           // RFC1918
-            "192.168.0.5",        // RFC1918
-            "172.16.9.9",         // RFC1918
-            "169.254.169.254",    // link-local / cloud metadata
-            "0.0.0.0",            // unspecified
-            "::1",                // v6 loopback
-            "fe80::1",            // v6 link-local
-            "fc00::1",            // v6 ULA
-            "fd00:ec2::254",      // v6 ULA (metadata-ish)
-            "::ffff:10.0.0.1",    // IPv4-mapped private
-        ] {
-            assert!(!is_safe_ip(&ip(s)), "{s} should be blocked");
-        }
-    }
-
-    #[test]
-    fn allows_public_targets() {
-        for s in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"] {
-            assert!(is_safe_ip(&ip(s)), "{s} should be allowed");
-        }
-    }
-}
-
-/// Like [`is_safe_ip`], but permits RFC1918 / ULA addresses.
+/// Where the proxy may go. The target comes from the admin's own stored config, and
+/// the common deployment is a NAS talking to a WebDAV server on the same LAN, so
+/// private addresses are fine: whoever can rewrite that config already holds every
+/// cloud credential this server stores.
 ///
-/// The two proxies have genuinely different threat models and so cannot share
-/// one predicate:
-///
-///   * `/proxy/url` takes its target from the *request*, so an attacker with a
-///     session picks the address and private ranges must be refused — that is
-///     a classic SSRF pivot.
-///   * the WebDAV proxy takes its target from the admin's own stored config,
-///     and the overwhelmingly common deployment is a NAS talking to a WebDAV
-///     server on the same LAN. Refusing private addresses there does not close
-///     an attack path (whoever can rewrite that config already holds every
-///     cloud credential this server stores); it just makes the feature
-///     unusable for the setup it exists to serve.
-///
-/// Still refused: loopback (a request loop back into this process),
-/// unspecified, multicast, broadcast, and **link-local — which is what keeps
-/// cloud metadata at 169.254.169.254 out of reach**.
-pub fn is_lan_or_public_ip(ip: &IpAddr) -> bool {
+/// Refused: loopback (a request looping back into this process), unspecified,
+/// multicast, broadcast, and **link-local -- which is what keeps cloud metadata at
+/// 169.254.169.254 out of reach**.
+fn is_reachable_ip(ip: &IpAddr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
     }
@@ -167,45 +24,121 @@ pub fn is_lan_or_public_ip(ip: &IpAddr) -> bool {
         IpAddr::V4(v4) => !(v4.is_link_local() || v4.is_broadcast() || v4.is_documentation()),
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_lan_or_public_ip(&IpAddr::V4(mapped));
+                return is_reachable_ip(&IpAddr::V4(mapped));
             }
             (v6.segments()[0] & 0xffc0) != 0xfe80 // fe80::/10
         }
     }
 }
 
-struct LanResolver;
+/// Because ureq dials the addresses we return, this both rejects bad hosts AND
+/// pins the connection to a checked IP -- defeating DNS rebinding (TLS SNI/cert
+/// still use the original hostname, so https validation is intact).
+struct CheckedResolver;
 
-impl ureq::Resolver for LanResolver {
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
-        let ok: Vec<SocketAddr> = netloc
-            .to_socket_addrs()?
-            .filter(|a| is_lan_or_public_ip(&a.ip()))
-            .collect();
+impl ureq::Resolver for CheckedResolver {
+    fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
+        let ok: Vec<SocketAddr> =
+            netloc.to_socket_addrs()?.filter(|a| is_reachable_ip(&a.ip())).collect();
         if ok.is_empty() {
-            return Err(std::io::Error::other("blocked or unresolved target"));
+            return Err(io::Error::other("blocked or unresolved target"));
         }
         Ok(ok)
     }
 }
 
-/// Agent for the WebDAV proxy. Same pinning and no-redirect posture as
-/// [`safe_agent`] — only the address predicate differs (see
-/// [`is_lan_or_public_ip`]).
-pub fn lan_agent() -> ureq::Agent {
+/// Every wait has a limit, the whole exchange does not: a body is relayed at
+/// the pace of whoever is downloading it, and a phone on a bad line may need
+/// minutes for one file.
+pub fn agent() -> ureq::Agent {
     ureq::builder()
-        .resolver(LanResolver)
-        .redirects(0)
-        .timeout(Duration::from_secs(30))
+        .resolver(CheckedResolver)
+        .redirects(0) // each redirect would bypass the pre-dial IP check
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(PATIENCE)
+        .timeout_write(PATIENCE)
+        // A browser asks for several files at once; keeping one connection per
+        // host (the default) would redo the TLS handshake for all the others.
+        .max_idle_connections_per_host(8)
         .build()
 }
 
-/// The cap this module reads a proxied body up to, exposed so the WebDAV proxy
-/// bounds its own reads by the same number rather than inventing a second one.
-pub const BODY_CAP: u64 = MAX_PROXY_BYTES;
+/// An upstream answer whose headers are in and whose body is still arriving.
+pub struct Upstream {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Body,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    /// Connected but said nothing for too long.
+    TimedOut,
+    Unreachable,
+}
+
+impl Failure {
+    pub fn status(&self) -> u16 {
+        match self {
+            Failure::TimedOut => 504,
+            Failure::Unreachable => 502,
+        }
+    }
+}
+
+/// Send a READ request and keep the headers named in `forward`. Not for anything
+/// that changes the other side: a pooled connection the upstream has meanwhile
+/// closed fails on first use, so one failure is retried.
+pub fn relay(
+    request: ureq::Request,
+    payload: &[u8],
+    forward: &[&str],
+) -> Result<Upstream, Failure> {
+    // `ureq` forgets its read timeout on a connection taken from the pool, so an
+    // upstream that hangs would hold this thread for good. Waiting on another
+    // thread puts a limit on it; one left behind ends when that connection does.
+    let (answered, answer) = mpsc::sync_channel(1);
+    let payload = payload.to_vec();
+    let asking = thread::Builder::new().stack_size(512 << 10).spawn(move || {
+        let ask = || {
+            let r = request.clone();
+            if payload.is_empty() { r.call() } else { r.send_bytes(&payload) }
+        };
+        let mut got = ask();
+        if matches!(&got, Err(ureq::Error::Transport(t)) if !timed_out(t)) {
+            got = ask();
+        }
+        let _ = answered.send(got.map_err(Box::new));
+    });
+    if asking.is_err() {
+        return Err(Failure::Unreachable);
+    }
+    let resp = match answer.recv_timeout(PATIENCE).map_err(|_| Failure::TimedOut)? {
+        Ok(r) => r,
+        Err(e) => match *e {
+            // redirects(0) turns 3xx into a plain answer; 4xx/5xx arrive as errors.
+            ureq::Error::Status(_, r) => r,
+            ureq::Error::Transport(t) if timed_out(&t) => return Err(Failure::TimedOut),
+            ureq::Error::Transport(_) => return Err(Failure::Unreachable),
+        },
+    };
+    let len = resp.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok());
+    let status = resp.status();
+    let headers = forward
+        .iter()
+        .flat_map(|h| resp.all(h).into_iter().map(|v| ((*h).to_string(), v.to_string())))
+        .collect();
+    Ok(Upstream { status, headers, body: Body::Stream(Box::new(resp.into_reader()), len) })
+}
+
+fn timed_out(t: &ureq::Transport) -> bool {
+    std::error::Error::source(t)
+        .and_then(|e| e.downcast_ref::<io::Error>())
+        .is_some_and(|e| matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock))
+}
 
 #[cfg(test)]
-mod lan_tests {
+mod address_tests {
     use super::*;
 
     #[test]
@@ -215,7 +148,7 @@ mod lan_tests {
         // refuses them, which is correct -- nobody's WebDAV lives there.
         for ok in ["192.168.1.5", "10.0.0.9", "172.16.4.4", "93.184.216.34"] {
             assert!(
-                is_lan_or_public_ip(&ok.parse().unwrap()),
+                is_reachable_ip(&ok.parse().unwrap()),
                 "{ok} is a plausible WebDAV host"
             );
         }
@@ -226,21 +159,114 @@ mod lan_tests {
             "255.255.255.255",
             "203.0.113.9", // documentation range
         ] {
-            assert!(!is_lan_or_public_ip(&bad.parse().unwrap()), "{bad} must stay blocked");
+            assert!(!is_reachable_ip(&bad.parse().unwrap()), "{bad} must stay blocked");
         }
-        // The metadata address is the one that would actually hurt, so pin it
-        // from the other direction too: the stricter predicate agrees.
-        assert!(!is_safe_ip(&"169.254.169.254".parse().unwrap()));
-        // ...and the LAN address the strict one refuses is exactly why this
-        // second predicate exists.
-        assert!(!is_safe_ip(&"192.168.1.5".parse().unwrap()));
     }
 
     #[test]
     fn ipv6_mapped_and_link_local_follow_the_same_rules() {
-        assert!(!is_lan_or_public_ip(&"::ffff:127.0.0.1".parse().unwrap()));
-        assert!(is_lan_or_public_ip(&"::ffff:192.168.1.5".parse().unwrap()));
-        assert!(!is_lan_or_public_ip(&"fe80::1".parse().unwrap()));
-        assert!(is_lan_or_public_ip(&"fd00::1".parse().unwrap()), "ULA is a real LAN in v6");
+        assert!(!is_reachable_ip(&"::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_reachable_ip(&"::ffff:192.168.1.5".parse().unwrap()));
+        assert!(!is_reachable_ip(&"fe80::1".parse().unwrap()));
+        assert!(is_reachable_ip(&"fd00::1".parse().unwrap()), "ULA is a real LAN in v6");
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// An upstream that answers one scripted reply per request, then keeps or
+    /// drops the connection. Hands back what it was asked, and on which
+    /// connection.
+    fn upstream(replies: Vec<(&'static str, bool)>) -> (String, mpsc::Receiver<(usize, String)>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/f", l.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut replies = replies.into_iter();
+            for (i, s) in l.incoming().enumerate() {
+                let mut s = s.unwrap();
+                loop {
+                    let mut buf = [0; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = tx.send((i, String::from_utf8_lossy(&buf[..n]).into_owned()));
+                    let Some((reply, keep)) = replies.next() else { return };
+                    let _ = s.write_all(reply.as_bytes());
+                    if !keep {
+                        break;
+                    }
+                }
+            }
+        });
+        (url, rx)
+    }
+
+    fn body(u: Upstream) -> io::Result<String> {
+        let Body::Stream(mut r, _) = u.body else { panic!("relayed bodies are streams") };
+        let mut s = String::new();
+        r.read_to_string(&mut s).map(|_| s)
+    }
+
+    fn quick() -> ureq::Agent {
+        ureq::builder().timeout_read(Duration::from_millis(300)).redirects(0).build()
+    }
+
+    #[test]
+    fn answers_pass_through_as_they_are() {
+        let (url, asked) = upstream(vec![
+            ("HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n\r\n", true),
+            ("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/9\r\nContent-Length: 3\r\nWWW-Authenticate: Basic\r\n\r\ncde", true),
+            ("HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\n\r\n", true),
+        ]);
+        let a = quick();
+        let ask = |k: &str, v: &str| {
+            relay(a.get(&url).set(k, v), &[], &["ETag", "Content-Range"]).unwrap()
+        };
+        let same = ask("If-None-Match", "\"a\"");
+        assert_eq!((same.status, same.headers), (304, vec![("ETag".into(), "\"a\"".into())]));
+        let part = ask("Range", "bytes=2-4");
+        assert_eq!(part.headers, vec![("Content-Range".into(), "bytes 2-4/9".into())]);
+        assert!(matches!(part.body, Body::Stream(_, Some(3))));
+        assert_eq!((part.status, body(part).unwrap()), (206, "cde".into()));
+        assert_eq!(ask("X", "y").status, 302, "a redirect is reported, never followed");
+        let asked: Vec<_> = asked.try_iter().collect();
+        assert!(asked[0].1.contains("If-None-Match: \"a\"") && asked[1].1.contains("Range: bytes=2-4"));
+        assert_eq!(asked[2].0, 0, "one connection for all three");
+    }
+
+    /// The pool may hand out a connection the other side closed while it was
+    /// idle. For a PROPFIND with a body `ureq` itself does not try again.
+    #[test]
+    fn a_stale_connection_is_retried() {
+        const OK: &str = "HTTP/1.1 207 Multi-Status\r\nContent-Length: 2\r\n\r\nok";
+        let (url, asked) = upstream(vec![(OK, false), (OK, true)]);
+        let a = quick();
+        for _ in 0..2 {
+            let u = relay(a.request("PROPFIND", &url), b"<propfind/>", &[]).unwrap();
+            assert_eq!(body(u).unwrap(), "ok");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(asked.try_iter().last().unwrap().0, 1);
+    }
+
+    #[test]
+    fn silence_and_a_cut_are_failures() {
+        let (url, _rx) = upstream(vec![("", true)]);
+        assert_eq!(relay(quick().get(&url), &[], &[]).err(), Some(Failure::TimedOut));
+        // Same on a connection that has worked before.
+        let (url, asked) = upstream(vec![("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true), ("", true)]);
+        let a = quick();
+        assert_eq!(body(relay(a.get(&url), &[], &[]).unwrap()).unwrap(), "ok");
+        assert_eq!(relay(a.get(&url), &[], &[]).err(), Some(Failure::TimedOut));
+        assert_eq!(asked.try_iter().last().unwrap().0, 0, "reused");
+        let (url, _rx) = upstream(vec![("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n123", false)]);
+        assert!(body(relay(quick().get(&url), &[], &[]).unwrap()).is_err());
+        assert_eq!(relay(quick().get("http://127.0.0.1:1/"), &[], &[]).err(), Some(Failure::Unreachable));
     }
 }

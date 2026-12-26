@@ -267,7 +267,7 @@ void main() {
       // old code silently sent the request anyway.
       final msg = validateLoginInput(
           needsServer: true, server: '  ', username: 'admin', password: 'pw');
-      expect(msg, '请填写后端地址，例如 http://192.168.1.9:48080');
+      expect(msg, '请填写服务器地址，例如 http://192.168.1.9:48080');
     });
 
     test('native: a non-URL address is rejected with the reason', () {
@@ -277,7 +277,7 @@ void main() {
               server: '192.168.1.9:48080', // no scheme
               username: 'admin',
               password: 'pw'),
-          '后端地址需为 http(s):// 开头的完整 URL');
+          '服务器地址要写全，以 http:// 或 https:// 开头');
     });
 
     test('an empty username or password never spends a login attempt', () {

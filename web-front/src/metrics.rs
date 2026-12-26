@@ -57,11 +57,10 @@ const FIXED_ROUTES: &[&str] = &[
     "/admin",
 ];
 
-/// Proxy routes carry the upstream path (repo, tile, WebDAV object) in their
-/// own URL, so they are folded to the prefix: `/proxy/gh/o/r/a.png` and
-/// `/proxy/gh/o/r/b.png` are the same route as far as an operator is
+/// The proxy carries the upstream path in its own URL, so it is folded to the
+/// prefix: two WebDAV objects are the same route as far as an operator is
 /// concerned, and keeping them apart is exactly the cardinality explosion.
-const PROXY_PREFIXES: &[&str] = &["/proxy/gh", "/proxy/dav", "/proxy/url"];
+const PROXY_PREFIXES: &[&str] = &["/proxy/dav"];
 
 /// Everything else: the static web build, its SPA fallback, and any path that
 /// matched no route at all (those answer 404). One constant bucket rather than
@@ -529,8 +528,8 @@ fn normalise_route(path: &str) -> &'static str {
     }
     for prefix in PROXY_PREFIXES {
         // `strip_prefix` + a separator check rather than a bare
-        // `starts_with`, so a hypothetical `/proxy/ghost` is not folded into
-        // `/proxy/gh`.
+        // `starts_with`, so a hypothetical `/proxy/dave` is not folded into
+        // `/proxy/dav`.
         if let Some(rest) = path.strip_prefix(*prefix) {
             if rest.is_empty() || rest.starts_with('/') {
                 return prefix;
@@ -648,17 +647,11 @@ fn rss_mb_from(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tmpdir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("wf-metrics-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::testdir::TestDir;
 
     #[test]
     fn counts_group_by_route_and_status_class() {
-        let m = Metrics::new(tmpdir("count"));
+        let m = Metrics::new(PathBuf::new());
         m.record("/api/config", 200, 100);
         m.record("/api/config", 200, 100);
         m.record("/api/config", 401, 0);
@@ -684,31 +677,29 @@ mod tests {
     /// static traffic.
     #[test]
     fn a_query_string_does_not_change_the_route() {
-        let m = Metrics::new(tmpdir("query"));
+        let m = Metrics::new(PathBuf::new());
         m.record("/api/config?x=1", 200, 5);
         m.record("/api/config?x=2&y=3", 200, 5);
-        m.record("/proxy/gh/o/r/main/a.png?token=abc", 200, 5);
+        m.record("/proxy/dav/o/r/main/a.png?token=abc", 200, 5);
         let s = m.snapshot_json(1, 1);
         assert_eq!(s["routes"]["/api/config"]["total"], 2, "a query must not push a known route into the catch-all");
-        assert_eq!(s["routes"]["/proxy/gh"]["total"], 1);
+        assert_eq!(s["routes"]["/proxy/dav"]["total"], 1);
         assert!(s["routes"].get(CATCH_ALL).is_none(), "nothing here belongs in the catch-all: {s}");
     }
 
     #[test]
     fn proxy_routes_are_normalised() {
-        let m = Metrics::new(tmpdir("norm"));
-        m.record("/proxy/gh/o/r/main/a.png", 200, 10);
-        m.record("/proxy/gh/o/r/main/b.png", 200, 10);
-        m.record("/proxy/dav/Sync/x.zip", 200, 10);
+        let m = Metrics::new(PathBuf::new());
+        m.record("/proxy/dav/Sync/a.png", 200, 10);
+        m.record("/proxy/dav/Sync/b.png", 200, 10);
         let s = m.snapshot_json(1, 1);
-        assert_eq!(s["routes"]["/proxy/gh"]["total"], 2, "proxy paths of one kind must fold together");
-        assert_eq!(s["routes"]["/proxy/dav"]["total"], 1);
-        assert!(s["routes"].get("/proxy/gh/o/r/main/a.png").is_none());
+        assert_eq!(s["routes"]["/proxy/dav"]["total"], 2, "proxied paths must fold together");
+        assert!(s["routes"].get("/proxy/dav/Sync/a.png").is_none());
     }
 
     #[test]
     fn login_failures_are_counted_separately() {
-        let m = Metrics::new(tmpdir("login"));
+        let m = Metrics::new(PathBuf::new());
         m.record_login_failure();
         m.record_login_failure();
         assert_eq!(m.snapshot_json(1, 1)["login_failures"], 2);
@@ -716,7 +707,7 @@ mod tests {
 
     #[test]
     fn ring_buffer_is_capped() {
-        let m = Metrics::new(tmpdir("ring"));
+        let m = Metrics::new(PathBuf::new());
         for _ in 0..1500 {
             m.take_sample();
         }
@@ -726,12 +717,12 @@ mod tests {
 
     #[test]
     fn persist_then_load_keeps_totals() {
-        let d = tmpdir("persist");
-        let m = Metrics::new(d.clone());
+        let d = TestDir::new();
+        let m = Metrics::new(d.to_path_buf());
         m.record("/healthz", 200, 5);
         m.take_sample();
         m.persist().unwrap();
-        let m2 = Metrics::load_or_new(d);
+        let m2 = Metrics::load_or_new(d.to_path_buf());
         let s = m2.snapshot_json(1, 1);
         assert_eq!(s["routes"]["/healthz"]["total"], 1, "totals must come back from disk after a restart");
         assert_eq!(s["samples"].as_array().unwrap().len(), 1);
@@ -739,9 +730,9 @@ mod tests {
 
     #[test]
     fn corrupt_metrics_file_does_not_crash() {
-        let d = tmpdir("corrupt");
+        let d = TestDir::new();
         std::fs::write(d.join("metrics.json"), "{not json").unwrap();
-        let m = Metrics::load_or_new(d);
+        let m = Metrics::load_or_new(d.to_path_buf());
         assert_eq!(m.snapshot_json(1, 1)["bytes_out"], 0, "a damaged metrics file resets quietly instead of panicking");
     }
 
@@ -753,7 +744,7 @@ mod tests {
     #[test]
     fn unknown_paths_cannot_grow_the_route_table() {
         let bound = FIXED_ROUTES.len() + PROXY_PREFIXES.len() + 1;
-        let m = Metrics::new(tmpdir("cardinality"));
+        let m = Metrics::new(PathBuf::new());
         for i in 0..500 {
             m.record(&format!("/{i}-{}", "z".repeat(i % 11)), 200, 1);
         }
@@ -772,7 +763,7 @@ mod tests {
     /// must not be able to smuggle unbounded keys back in through `load`.
     #[test]
     fn loading_cannot_reintroduce_arbitrary_route_keys() {
-        let d = tmpdir("loadnorm");
+        let d = TestDir::new();
         let mut routes = serde_json::Map::new();
         for i in 0..200 {
             routes.insert(
@@ -791,7 +782,7 @@ mod tests {
         )
         .unwrap();
 
-        let m = Metrics::load_or_new(d);
+        let m = Metrics::load_or_new(d.to_path_buf());
         let s = m.snapshot_json(1, 1);
         let loaded = s["routes"].as_object().unwrap();
         assert!(
@@ -812,15 +803,15 @@ mod tests {
     /// come back with an empty ring even though the counters survive.
     #[test]
     fn recent_accesses_are_not_persisted() {
-        let d = tmpdir("recent-persist");
-        let m = Metrics::new(d.clone());
+        let d = TestDir::new();
+        let m = Metrics::new(d.to_path_buf());
         m.record_access("/api/config", 200, 12, "203.0.113.9");
         m.persist().unwrap();
 
         let raw = std::fs::read_to_string(d.join("metrics.json")).unwrap();
         assert!(!raw.contains("203.0.113.9"), "metrics.json must not contain a client IP: {raw}");
 
-        let m2 = Metrics::load_or_new(d);
+        let m2 = Metrics::load_or_new(d.to_path_buf());
         let s = m2.snapshot_json(1, 1);
         assert_eq!(s["routes"]["/api/config"]["total"], 1, "counters still survive a restart");
         assert_eq!(
@@ -832,7 +823,7 @@ mod tests {
 
     #[test]
     fn recent_accesses_are_capped_and_hold_no_raw_paths() {
-        let m = Metrics::new(tmpdir("recent-cap"));
+        let m = Metrics::new(PathBuf::new());
         for i in 0..(MAX_RECENT + 40) {
             m.record_access(&format!("/deep/{i}/page"), 200, 1, "10.0.0.5");
         }
@@ -849,7 +840,7 @@ mod tests {
     /// held in memory must not become 100 × header size.
     #[test]
     fn a_long_client_ip_is_truncated() {
-        let m = Metrics::new(tmpdir("longip"));
+        let m = Metrics::new(PathBuf::new());
         m.record_access("/healthz", 200, 2, &"9".repeat(4000));
         let s = m.snapshot_json(1, 1);
         assert_eq!(s["recent"][0]["ip"].as_str().unwrap().len(), MAX_IP_LEN);
@@ -857,22 +848,22 @@ mod tests {
 
     /// A 304 is a served request; a bare 30x is not. The proxy runs with
     /// `redirects(0)` and forwards neither `Location` nor any other header, so a
-    /// 302 from `raw.githubusercontent.com` reaches the browser as a redirect to
+    /// 302 from the WebDAV server reaches the browser as a redirect to
     /// nowhere -- a failed fetch that must not inflate `ok`.
     #[test]
     fn only_2xx_and_304_count_as_ok() {
-        let m = Metrics::new(tmpdir("classes"));
+        let m = Metrics::new(PathBuf::new());
         m.record("/healthz", 304, 0);
         m.record("/healthz", 500, 30);
         m.record("/healthz", 429, 30);
-        m.record("/proxy/gh", 302, 0);
-        m.record("/proxy/gh", 301, 0);
+        m.record("/proxy/dav", 302, 0);
+        m.record("/proxy/dav", 301, 0);
         let s = m.snapshot_json(1, 1);
         assert_eq!(s["routes"]["/healthz"]["ok"], 1, "a 304 is a served request, not an error");
         assert_eq!(s["routes"]["/healthz"]["server_err"], 1);
         assert_eq!(s["routes"]["/healthz"]["client_err"], 1);
-        assert_eq!(s["routes"]["/proxy/gh"]["ok"], 0, "a passed-through 30x has no Location and fetched nothing");
-        assert_eq!(s["routes"]["/proxy/gh"]["redirect"], 2);
+        assert_eq!(s["routes"]["/proxy/dav"]["ok"], 0, "a passed-through 30x has no Location and fetched nothing");
+        assert_eq!(s["routes"]["/proxy/dav"]["redirect"], 2);
     }
 
     /// The console panel is "what just happened", so the newest access has to
@@ -886,7 +877,7 @@ mod tests {
     #[test]
     fn the_unauthenticated_console_route_is_not_folded_into_the_catch_all() {
         assert_eq!(normalise_route("/admin"), "/admin");
-        let m = Metrics::new(tmpdir("adminroute"));
+        let m = Metrics::new(PathBuf::new());
         m.record("/admin", 200, 52_776);
         m.record("/some/spa/deep/link", 200, 300);
         let s = m.snapshot_json(1, 1);
@@ -901,7 +892,7 @@ mod tests {
     /// Leaving the console open must not erase the answer it is there to give.
     #[test]
     fn the_consoles_own_poll_does_not_flush_the_ring() {
-        let m = Metrics::new(tmpdir("pollring"));
+        let m = Metrics::new(PathBuf::new());
         m.record_access("/api/session", 200, 10, "203.0.113.9");
         // More polls than the ring can hold -- the old behaviour left nothing
         // but polls behind.
@@ -920,7 +911,7 @@ mod tests {
     /// `/api/metrics` without a session is exactly the event the panel is for.
     #[test]
     fn a_rejected_metrics_read_still_lands_in_the_ring() {
-        let m = Metrics::new(tmpdir("probering"));
+        let m = Metrics::new(PathBuf::new());
         m.record_access("/api/metrics", 200, 4000, "203.0.113.9"); // console poll
         m.record_access("/api/metrics", 401, 24, "198.51.100.4"); // a prober
         let s = m.snapshot_json(1, 1);
@@ -932,7 +923,7 @@ mod tests {
 
     #[test]
     fn recent_accesses_are_newest_first() {
-        let m = Metrics::new(tmpdir("recent-order"));
+        let m = Metrics::new(PathBuf::new());
         m.record_access("/api/session", 401, 0, "198.51.100.1");
         m.record_access("/healthz", 200, 2, "203.0.113.7");
         let s = m.snapshot_json(1, 1);
@@ -952,7 +943,7 @@ mod tests {
     /// someone else.
     #[test]
     fn the_shareable_snapshot_carries_no_client_ips() {
-        let m = Metrics::new(tmpdir("shareable"));
+        let m = Metrics::new(PathBuf::new());
         m.record_access("/api/config", 200, 12, "203.0.113.9");
         m.record_access("/healthz", 200, 2, "198.51.100.4");
         m.take_sample();
@@ -975,7 +966,7 @@ mod tests {
 
     #[test]
     fn samples_record_cumulative_totals() {
-        let m = Metrics::new(tmpdir("samplevals"));
+        let m = Metrics::new(PathBuf::new());
         m.record("/healthz", 200, 7);
         m.take_sample();
         m.record("/healthz", 500, 3);
@@ -994,7 +985,7 @@ mod tests {
     /// takes the sampler thread down.
     #[test]
     fn rss_is_zero_when_it_cannot_be_read() {
-        let d = tmpdir("rss");
+        let d = TestDir::new();
         assert_eq!(rss_mb_from(&d.join("no-such-status")), 0);
         std::fs::write(d.join("garbage"), "VmRSS:\tnot-a-number kB\n").unwrap();
         assert_eq!(rss_mb_from(&d.join("garbage")), 0);
@@ -1006,8 +997,8 @@ mod tests {
     /// here would silently under-report load.
     #[test]
     fn concurrent_records_are_not_lost() {
-        let d = tmpdir("concurrent");
-        let m = std::sync::Arc::new(Metrics::new(d));
+        let d = TestDir::new();
+        let m = std::sync::Arc::new(Metrics::new(d.to_path_buf()));
         let mut hs = Vec::new();
         for _ in 0..8 {
             let m = m.clone();

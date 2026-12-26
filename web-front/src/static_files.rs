@@ -39,26 +39,126 @@
 //! happens to point outside of it is refused right along with a malicious
 //! one -- this module has no way to tell the two apart, and the deliberate
 //! choice here is to refuse rather than trust the symlink's target.
+//!
+//! What the packing script (`scripts/pack-web.mjs`) leaves next to the files --
+//! `pack.json` plus `.br` / `.gz` copies -- is an optimisation, never a
+//! requirement: a plain `flutter build web` directory mounted at `EJ_WEB_ROOT`
+//! is served correctly without any of it, just larger and revalidated more
+//! often.
 
+use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs::{File, Metadata};
-use std::io::Read as _;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Result of resolving one request against the web root.
 pub enum Served {
-    File {
-        bytes: Vec<u8>,
-        mime: &'static str,
-        etag: String,
-    },
-    /// The caller's `If-None-Match` already matches what's on disk, so the
-    /// bytes are not read and not sent. See `etag_for`.
-    NotModified { etag: String, mime: &'static str },
+    File(Found),
     NotConfigured,
     NotFound,
+}
+
+pub struct Found {
+    pub file: File,
+    pub len: u64,
+    pub mime: &'static str,
+    pub etag: String,
+    /// `br` / `gzip` when a pre-compressed copy was picked.
+    pub encoding: Option<&'static str>,
+    /// The answer depends on `Accept-Encoding`, whichever copy was picked.
+    pub varies: bool,
+    pub life: Life,
+}
+
+/// How long a browser may keep the file without asking again.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Life {
+    /// This URL can only ever mean these bytes: the content hash is in it.
+    Forever,
+    /// Ask every time; an unchanged file costs one 304.
+    Ask,
+    /// Not packed, so there is nothing to tell a new deploy apart by.
+    Hour,
+}
+
+/// The web root plus the packing script's list of what is in it.
+pub struct Site {
+    root: PathBuf,
+    packed: Mutex<Arc<Packed>>,
+}
+
+#[derive(Default)]
+struct Packed {
+    /// Length and mtime of the `pack.json` this was read from.
+    stamp: Option<(u64, SystemTime)>,
+    files: HashMap<String, Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    hash: String,
+    /// Length of the uncompressed file. If the file on disk has another length,
+    /// someone replaced it without packing again and the entry is worthless.
+    len: u64,
+    #[serde(default)]
+    br: bool,
+    #[serde(default)]
+    gz: bool,
+    /// The path itself carries a version.
+    #[serde(default)]
+    forever: bool,
+}
+
+const PACK_LIST: &str = "pack.json";
+
+impl Site {
+    pub fn new(root: &Path) -> Site {
+        Site {
+            root: root.to_path_buf(),
+            packed: Mutex::default(),
+        }
+    }
+
+    /// The list, re-read when the file changed: the root may be a mount whose
+    /// contents get swapped under a running server.
+    fn packed(&self, canonical_root: &Path) -> Arc<Packed> {
+        let path = canonical_root.join(PACK_LIST);
+        let file = open_within(canonical_root, &path);
+        let stamp = file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+        let mut cur = self.packed.lock().unwrap();
+        if cur.stamp != stamp {
+            let files = file
+                .and_then(|f| match serde_json::from_reader(std::io::BufReader::new(f)) {
+                    Ok(files) => Some(files),
+                    Err(e) => {
+                        eprintln!("WARN: static: cannot read {PACK_LIST} ({e}); serving plain files");
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            *cur = Arc::new(Packed { stamp, files });
+        }
+        cur.clone()
+    }
+}
+
+/// Whether `Accept-Encoding` lists `coding` (and not with `q=0`). `*` is not
+/// taken as a yes: a client that means br says br.
+pub fn accepts(header: Option<&str>, coding: &str) -> bool {
+    header.unwrap_or("").split(',').any(|part| {
+        let mut bits = part.split(';').map(str::trim);
+        bits.next().is_some_and(|name| name.eq_ignore_ascii_case(coding))
+            && !bits.any(|p| {
+                p.strip_prefix("q=").is_some_and(|q| q.parse::<f32>().is_ok_and(|q| q <= 0.0))
+            })
+    })
 }
 
 /// Shown at `/` (and other paths that expect a page, see `main.rs`) when
@@ -80,17 +180,11 @@ serve here yet. Either:</p>
 </html>
 "#;
 
-/// Serve `url_path` from `root`. `url_path` is expected to already have any
-/// query string stripped by the caller (see `main.rs`'s `serve`), but this
-/// function strips one defensively too -- it's `pub` and must not assume
-/// every caller got that right.
-///
-/// `if_none_match` is the request's `If-None-Match` header, if any: when it
-/// matches the current validator the result is `NotModified` and the file is
-/// never read, which is the whole point of having a validator (the SPA shell
-/// is served with `no-cache`, i.e. revalidated on *every* navigation).
-pub fn serve(root: &Path, url_path: &str, if_none_match: Option<&str>) -> Served {
-    let canonical_root = match root.canonicalize() {
+/// Serve `url_path` from the site. The caller has already stripped the query
+/// string; `version` is its `v` parameter, i.e. the content hash the page
+/// expects to get.
+pub fn serve(site: &Site, url_path: &str, version: Option<&str>, accept: Option<&str>) -> Served {
+    let canonical_root = match site.root.canonicalize() {
         Ok(p) => p,
         Err(_) => return Served::NotConfigured,
     };
@@ -113,26 +207,48 @@ pub fn serve(root: &Path, url_path: &str, if_none_match: Option<&str>) -> Served
         }
     }
 
+    let packed = site.packed(&canonical_root);
     let candidate = resolve(&canonical_root, url_path);
-    match serve_file(&canonical_root, &candidate, if_none_match) {
-        Some(served) => served,
-        // Either nothing matched, or it matched a directory, or containment
-        // refused it -- all of them are "this path had no asset", so they all
-        // fall back to the SPA shell. The shell goes through the exact same
-        // containment check: `root/index.html` being a symlink out of the
-        // root is no more trustworthy than any other escape.
-        None => serve_file(&canonical_root, &canonical_root.join("index.html"), if_none_match)
-            .unwrap_or(Served::NotFound),
+    if let Some(found) = find(&canonical_root, &candidate, &packed, version, accept) {
+        return Served::File(found);
+    }
+    // Something that names a file and isn't there is a 404. Handing out the
+    // page instead makes a script tag choke on `<!DOCTYPE html>`, which is a
+    // blank screen with nothing to say why.
+    if !expects_a_page(url_path) {
+        return Served::NotFound;
+    }
+    // Either nothing matched, or it matched a directory, or containment refused
+    // it -- all of them are "this path had no asset". The shell goes through
+    // the exact same containment check: `root/index.html` being a symlink out
+    // of the root is no more trustworthy than any other escape.
+    match find(&canonical_root, &canonical_root.join("index.html"), &packed, None, accept) {
+        Some(found) => Served::File(found),
+        None => Served::NotFound,
     }
 }
 
-/// Open `path`, confirm it is contained and is a regular file, and either
-/// report `NotModified` or read it. `None` means "treat this as a miss".
-fn serve_file(canonical_root: &Path, path: &Path, if_none_match: Option<&str>) -> Option<Served> {
-    let mut f = open_within(canonical_root, path)?;
+/// Whether a path is a page rather than a file: its last segment has no
+/// extension. A Flutter build asks for `/version.json`, `/main.dart.js`,
+/// `/canvaskit/canvaskit.wasm`; `/` and deep links like `/settings/sync` are
+/// pages.
+pub fn expects_a_page(path: &str) -> bool {
+    !path.rsplit('/').next().unwrap_or("").contains('.')
+}
+
+/// Open `path`, confirm it is contained and is a regular file, and pick the
+/// smallest copy the client can read. `None` means "treat this as a miss".
+fn find(
+    canonical_root: &Path,
+    path: &Path,
+    packed: &Packed,
+    version: Option<&str>,
+    accept: Option<&str>,
+) -> Option<Found> {
+    let file = open_within(canonical_root, path)?;
     // Stat the *descriptor*, not the path, for the same reason containment is
     // checked on the descriptor: this is the file that will be read.
-    let meta = f.metadata().ok()?;
+    let meta = file.metadata().ok()?;
     // A directory (or a fifo/socket someone dropped in the web root) is never
     // read directly -- reading it would surface an I/O error for what is
     // really just a miss.
@@ -144,14 +260,69 @@ fn serve_file(canonical_root: &Path, path: &Path, if_none_match: Option<&str>) -
     // a symlink `foo.js -> bar.txt` inside the root is legitimate, and the
     // client asked for a script.
     let mime = mime_for(path.file_name().and_then(|n| n.to_str()).unwrap_or(""));
-    let etag = etag_for(&meta);
-    if if_none_match.is_some_and(|h| etag_matches(h, &etag)) {
-        return Some(Served::NotModified { etag, mime });
-    }
+    let entry = path
+        .strip_prefix(canonical_root)
+        .ok()
+        .and_then(|p| packed.files.get(p.to_str()?))
+        .filter(|e| e.len == meta.len());
+    let Some(entry) = entry else {
+        let ask = packed.stamp.is_some() || mime.starts_with("text/html") || is_service_worker(path);
+        return Some(Found {
+            len: meta.len(),
+            etag: etag_for(&meta),
+            file,
+            mime,
+            encoding: None,
+            varies: false,
+            life: if ask { Life::Ask } else { Life::Hour },
+        });
+    };
 
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    f.read_to_end(&mut bytes).ok()?;
-    Some(Served::File { bytes, mime, etag })
+    let known = entry.forever || version.is_some_and(|v| v == entry.hash);
+    let life = if known && !mime.starts_with("text/html") && !is_service_worker(path) {
+        Life::Forever
+    } else {
+        Life::Ask
+    };
+    let copies = [(entry.br, "br", "br"), (entry.gz, "gzip", "gz")];
+    for (there, coding, ext) in copies {
+        if !there || !accepts(accept, coding) {
+            continue;
+        }
+        let mut name = path.as_os_str().to_owned();
+        name.push(".");
+        name.push(ext);
+        let small = open_within(canonical_root, Path::new(&name))
+            .and_then(|f| f.metadata().ok().filter(Metadata::is_file).map(|m| (f, m.len())));
+        if let Some((file, len)) = small {
+            return Some(Found {
+                file,
+                len,
+                mime,
+                // Different bytes, different validator -- a range of one copy
+                // must never be glued onto the other.
+                etag: format!("\"{}-{ext}\"", entry.hash),
+                encoding: Some(coding),
+                varies: true,
+                life,
+            });
+        }
+    }
+    Some(Found {
+        len: meta.len(),
+        etag: format!("\"{}\"", entry.hash),
+        file,
+        mime,
+        encoding: None,
+        varies: entry.br || entry.gz,
+        life,
+    })
+}
+
+/// How browsers that still run a service worker from an older deploy find out
+/// that it is gone.
+fn is_service_worker(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "flutter_service_worker.js")
 }
 
 /// Set once the procfs lookup in `open_within` has failed, so a platform
@@ -177,7 +348,7 @@ static PROCFS_WARNED: AtomicBool = AtomicBool::new(false);
 /// back to comparing paths: the fallback is exactly the raceable check this
 /// exists to remove, and a static file server that serves nothing is a much
 /// smaller problem than one that can be raced into reading `/data`.
-fn open_within(canonical_root: &Path, path: &Path) -> Option<File> {
+pub fn open_within(canonical_root: &Path, path: &Path) -> Option<File> {
     let f = File::open(path).ok()?;
     let opened = match std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) {
         Ok(p) => p,
@@ -201,15 +372,8 @@ fn open_within(canonical_root: &Path, path: &Path) -> Option<File> {
     }
 }
 
-/// Cache validator for a served file: length plus mtime, which together
-/// change on every real redeploy of a Flutter build.
-///
-/// This exists because `Cache-Control` alone can't avoid a transfer.
-/// `no-cache` means "cacheable, but revalidate every time", and revalidation
-/// with no validator to send degrades into re-downloading the whole body; the
-/// same applies to `max-age` assets once the hour is up. `main.dart.js` is
-/// several MB and this server does no compression, so a validator is the
-/// difference between a 304 and a multi-megabyte retransfer.
+/// Cache validator for a file the packing script knows nothing about: length
+/// plus mtime, which together change on every real redeploy.
 ///
 /// The mtime's sub-second part is included on purpose: two consecutive
 /// deploys can land inside the same wall-clock second, and a validator that
@@ -222,19 +386,6 @@ fn etag_for(meta: &Metadata) -> String {
         .map(|d| (d.as_secs(), d.subsec_nanos()))
         .unwrap_or((0, 0));
     format!("\"{:x}-{:x}.{:x}\"", meta.len(), secs, nanos)
-}
-
-/// Whether an `If-None-Match` header matches `etag`. The header is a
-/// comma-separated list, `*` matches any existing representation, and a
-/// `W/` prefix marks a weak comparison -- which is the only kind defined for
-/// `If-None-Match` anyway, so the prefix is accepted and ignored.
-fn etag_matches(if_none_match: &str, etag: &str) -> bool {
-    if_none_match.split(',').any(|candidate| {
-        let candidate = candidate.trim();
-        candidate == "*"
-            || candidate == etag
-            || candidate.strip_prefix("W/").is_some_and(|inner| inner == etag)
-    })
 }
 
 /// Map `url_path` onto a candidate path under `canonical_root` -- see the
@@ -326,20 +477,34 @@ pub fn mime_for(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testdir::TestDir;
 
-    /// Most of these tests predate conditional GET and have nothing to say
-    /// about it, so they call through this two-argument shim rather than
-    /// repeating `None` at every call site. The cases that DO care about
-    /// `If-None-Match` call `super::serve` directly.
-    fn serve(root: &Path, url_path: &str) -> Served {
-        super::serve(root, url_path, None)
+    /// What the client ends up with, file read out.
+    enum Served {
+        File { bytes: Vec<u8>, mime: &'static str },
+        NotConfigured,
+        NotFound,
     }
 
-    fn tmproot(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("wf-web-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn serve(root: &Path, url_path: &str) -> Served {
+        match super::serve(&Site::new(root), url_path, None, None) {
+            super::Served::File(f) => Served::File { bytes: read(f.file), mime: f.mime },
+            super::Served::NotConfigured => Served::NotConfigured,
+            super::Served::NotFound => Served::NotFound,
+        }
+    }
+
+    fn read(mut f: File) -> Vec<u8> {
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut b).unwrap();
+        b
+    }
+
+    fn found(site: &Site, path: &str, v: Option<&str>, accept: &str) -> Found {
+        match super::serve(site, path, v, Some(accept)) {
+            super::Served::File(f) => f,
+            _ => panic!("{path} not served"),
+        }
     }
 
     #[test]
@@ -357,7 +522,7 @@ mod tests {
 
     #[test]
     fn empty_or_missing_root_yields_not_configured() {
-        let d = tmproot("empty");
+        let d = TestDir::new();
         assert!(matches!(serve(&d, "/"), Served::NotConfigured));
         assert!(matches!(serve(&d.join("nope"), "/"), Served::NotConfigured));
     }
@@ -370,7 +535,7 @@ mod tests {
     #[test]
     fn unreadable_root_is_not_reported_as_unconfigured() {
         use std::os::unix::fs::PermissionsExt;
-        let d = tmproot("unreadable");
+        let d = TestDir::new();
         std::fs::write(d.join("index.html"), "hi").unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o000)).unwrap();
 
@@ -394,7 +559,7 @@ mod tests {
 
     #[test]
     fn serves_index_at_root() {
-        let d = tmproot("index");
+        let d = TestDir::new();
         std::fs::write(d.join("index.html"), "<h1>hi</h1>").unwrap();
         match serve(&d, "/") {
             Served::File { bytes, mime, .. } => {
@@ -407,7 +572,7 @@ mod tests {
 
     #[test]
     fn unknown_path_falls_back_to_index() {
-        let d = tmproot("fallback");
+        let d = TestDir::new();
         std::fs::write(d.join("index.html"), "<h1>spa</h1>").unwrap();
         match serve(&d, "/deep/link") {
             Served::File { bytes, .. } => assert_eq!(bytes, b"<h1>spa</h1>"),
@@ -417,7 +582,7 @@ mod tests {
 
     #[test]
     fn serves_nested_asset() {
-        let d = tmproot("nested");
+        let d = TestDir::new();
         std::fs::create_dir_all(d.join("assets")).unwrap();
         std::fs::write(d.join("assets/a.png"), [0x89, 0x50]).unwrap();
         match serve(&d, "/assets/a.png") {
@@ -435,10 +600,9 @@ mod tests {
     /// nothing else.
     #[test]
     fn path_traversal_is_refused() {
-        let d = tmproot("traverse");
+        let (outer, d) = nested_root();
         std::fs::write(d.join("index.html"), "ok").unwrap();
-        let secret = d.parent().unwrap().join("wf-secret.txt");
-        std::fs::write(&secret, "TOPSECRET").unwrap();
+        std::fs::write(outer.join("wf-secret.txt"), "TOPSECRET").unwrap();
         for attack in ["/../wf-secret.txt", "/..%2fwf-secret.txt", "/a/../../wf-secret.txt"] {
             match serve(&d, attack) {
                 Served::File { bytes, .. } => {
@@ -446,11 +610,9 @@ mod tests {
                     assert_eq!(bytes, b"ok", "穿越路径只能落到 index.html 回退: {attack}");
                 }
                 Served::NotFound => {}
-                Served::NotModified { .. } => panic!("no validator was sent: {attack}"),
                 Served::NotConfigured => panic!("root 已配置，不应是 NotConfigured: {attack}"),
             }
         }
-        let _ = std::fs::remove_file(&secret);
     }
 
     /// `root`'s basename plus "other" is a *sibling* directory, not a child
@@ -469,39 +631,23 @@ mod tests {
     /// one that falsifies the containment check.
     #[test]
     fn sibling_directory_sharing_a_path_prefix_is_not_reachable() {
-        let root = tmproot("prefix");
+        let (outer, root) = nested_root();
         std::fs::write(root.join("index.html"), "root-index").unwrap();
-
-        let sibling_name = format!("{}other", root.file_name().unwrap().to_str().unwrap());
-        let sibling = root.parent().unwrap().join(&sibling_name);
-        let _ = std::fs::remove_dir_all(&sibling);
-        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling = outer.join("webother");
+        std::fs::create_dir(&sibling).unwrap();
         std::fs::write(sibling.join("secret.txt"), "TOPSECRET").unwrap();
 
         // Deliberately no leading slash: this is the exact input shape a
         // naive `format!("{}{}", root.display(), url_path)` join would
         // concatenate directly onto root's string form with no separator in
         // between, landing on the sibling.
-        match serve(&root, "other/secret.txt") {
-            Served::File { bytes, .. } => {
-                assert_ne!(bytes, b"TOPSECRET", "must not reach the sibling directory");
-                // Positive assertion, mirroring `path_traversal_is_refused`:
-                // without it, NotFound/NotConfigured/some third file all
-                // count as a pass and the test proves almost nothing.
-                assert_eq!(bytes, b"root-index", "must land on the SPA shell, nothing else");
-            }
-            other => panic!(
-                "expected the SPA shell, got {}",
-                match other {
-                    Served::NotFound => "NotFound",
-                    Served::NotConfigured => "NotConfigured",
-                    Served::NotModified { .. } => "NotModified",
-                    Served::File { .. } => unreachable!(),
-                }
-            ),
+        assert!(matches!(serve(&root, "other/secret.txt"), Served::NotFound));
+        // The same shape without an extension lands on the page.
+        std::fs::write(sibling.join("secret"), "TOPSECRET").unwrap();
+        match serve(&root, "other/secret") {
+            Served::File { bytes, .. } => assert_eq!(bytes, b"root-index"),
+            _ => panic!("expected the SPA shell"),
         }
-
-        let _ = std::fs::remove_dir_all(&sibling);
     }
 
     /// The case that actually falsifies *how* containment is judged.
@@ -509,9 +655,9 @@ mod tests {
     /// `sibling_directory_sharing_a_path_prefix_is_not_reachable` can't:
     /// there is no URL that makes the join land on the sibling, so the
     /// containment check never even sees an out-of-root path. And
-    /// `symlink_escaping_root_is_refused` can't either: its target
-    /// (`/tmp/wf-outside-*.txt`) doesn't share a string prefix with the root,
-    /// so a `to_string_lossy().starts_with()` check rejects it correctly by
+    /// `symlink_escaping_root_is_refused` can't either: its target doesn't
+    /// share a string prefix with the root, so a
+    /// `to_string_lossy().starts_with()` check rejects it correctly by
     /// accident.
     ///
     /// Both weaknesses are needed at once to expose a string-prefix check: a
@@ -522,16 +668,12 @@ mod tests {
     /// through.
     #[test]
     fn symlink_into_prefix_sharing_sibling_is_refused() {
-        let root = tmproot("pfxlink");
+        let (outer, root) = nested_root();
         std::fs::write(root.join("index.html"), "root-index").unwrap();
-
-        let sibling_name = format!("{}other", root.file_name().unwrap().to_str().unwrap());
-        let sibling = root.parent().unwrap().join(&sibling_name);
-        let _ = std::fs::remove_dir_all(&sibling);
-        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling = outer.join("webother");
+        std::fs::create_dir(&sibling).unwrap();
         std::fs::write(sibling.join("secret.txt"), "TOPSECRET-SIBLING").unwrap();
 
-        let _ = std::fs::remove_file(root.join("link"));
         std::os::unix::fs::symlink(&sibling, root.join("link")).unwrap();
 
         // Guard against the test passing because the setup silently failed.
@@ -540,10 +682,7 @@ mod tests {
             "test premise: the sibling's path must share a string prefix with the root"
         );
 
-        let got = serve(&root, "/link/secret.txt");
-        let _ = std::fs::remove_dir_all(&sibling);
-
-        match got {
+        match serve(&root, "/link/secret.txt") {
             Served::File { bytes, .. } => {
                 assert_ne!(
                     bytes, b"TOPSECRET-SIBLING",
@@ -553,7 +692,6 @@ mod tests {
             }
             Served::NotFound => {}
             Served::NotConfigured => panic!("root is populated, must not be NotConfigured"),
-            Served::NotModified { .. } => panic!("no validator was sent"),
         }
     }
 
@@ -564,19 +702,15 @@ mod tests {
     /// opened descriptor that has to catch it instead.
     #[test]
     fn symlink_escaping_root_is_refused() {
-        let d = tmproot("symlink");
+        let (outer, d) = nested_root();
         std::fs::write(d.join("index.html"), "spa-index").unwrap();
-
-        let outside = std::env::temp_dir().join(format!("wf-outside-{}.txt", std::process::id()));
+        let outside = outer.join("outside.txt");
         std::fs::write(&outside, "TOPSECRET").unwrap();
-        let _ = std::fs::remove_file(d.join("escape"));
         std::os::unix::fs::symlink(&outside, d.join("escape")).unwrap();
 
         if let Served::File { bytes, .. } = serve(&d, "/escape") {
             assert_ne!(bytes, b"TOPSECRET", "symlink escape must be refused");
         }
-
-        let _ = std::fs::remove_file(&outside);
     }
 
     /// A symlink that stays *inside* the root is fine, and must keep working
@@ -584,7 +718,7 @@ mod tests {
     /// symlink" and every test above would still pass.
     #[test]
     fn symlink_inside_root_is_followed() {
-        let d = tmproot("inlink");
+        let d = TestDir::new();
         std::fs::write(d.join("index.html"), "spa-index").unwrap();
         std::fs::write(d.join("real.txt"), "INSIDE").unwrap();
         let _ = std::fs::remove_file(d.join("alias.txt"));
@@ -604,14 +738,13 @@ mod tests {
     /// exactly like a miss and fall back to the SPA shell.
     #[test]
     fn directory_hit_falls_back_to_index_not_panic() {
-        let d = tmproot("dirhit");
+        let d = TestDir::new();
         std::fs::write(d.join("index.html"), "spa-index").unwrap();
         std::fs::create_dir_all(d.join("assets")).unwrap();
         match serve(&d, "/assets") {
             Served::File { bytes, .. } => assert_eq!(bytes, b"spa-index"),
             Served::NotFound => {}
             Served::NotConfigured => panic!("root is populated, must not be NotConfigured"),
-            Served::NotModified { .. } => panic!("no validator was sent"),
         }
     }
 
@@ -621,7 +754,7 @@ mod tests {
     /// of the filename.
     #[test]
     fn serve_strips_query_string_defensively() {
-        let d = tmproot("query");
+        let d = TestDir::new();
         std::fs::write(d.join("index.html"), "spa-index").unwrap();
         match serve(&d, "/index.html?v=1") {
             Served::File { bytes, mime, .. } => {
@@ -634,7 +767,7 @@ mod tests {
 
     #[test]
     fn gitkeep_only_directory_is_not_configured_but_with_index_it_is() {
-        let d = tmproot("gitkeep");
+        let d = TestDir::new();
         std::fs::write(d.join(".gitkeep"), "").unwrap();
         assert!(matches!(serve(&d, "/"), Served::NotConfigured));
 
@@ -645,58 +778,121 @@ mod tests {
         }
     }
 
-    /// A matching validator must short-circuit to `NotModified`, and a
-    /// stale one must not -- the second half is what stops "always 304"
-    /// from passing.
-    #[test]
-    fn matching_validator_yields_not_modified() {
-        let d = tmproot("etag");
-        std::fs::write(d.join("index.html"), "shell").unwrap();
-        std::fs::write(d.join("app.js"), "console.log(1)").unwrap();
-
-        let etag = match super::serve(&d, "/app.js", None) {
-            Served::File { etag, .. } => etag,
-            _ => panic!("app.js should be served"),
-        };
-        match super::serve(&d, "/app.js", Some(&etag)) {
-            Served::NotModified { etag: back, mime } => {
-                assert_eq!(back, etag);
-                assert_eq!(mime, "text/javascript; charset=utf-8");
-            }
-            _ => panic!("a matching If-None-Match must produce NotModified"),
-        }
-        match super::serve(&d, "/app.js", Some("\"stale-0.0\"")) {
-            Served::File { bytes, .. } => assert_eq!(bytes, b"console.log(1)"),
-            _ => panic!("a stale If-None-Match must still send the body"),
-        }
-    }
-
     /// Different content must produce a different validator, or a redeploy
     /// would keep serving the previous build out of the browser cache.
     #[test]
-    fn validator_changes_when_the_file_changes() {
-        let d = tmproot("etagchange");
+    fn validator_changes_when_an_unpacked_file_changes() {
+        let d = TestDir::new();
         std::fs::write(d.join("index.html"), "shell").unwrap();
         std::fs::write(d.join("app.js"), "v1").unwrap();
-        let first = match super::serve(&d, "/app.js", None) {
-            Served::File { etag, .. } => etag,
-            _ => panic!("app.js should be served"),
-        };
+        let site = Site::new(&d);
+        let first = found(&site, "/app.js", None, "br");
+        assert_eq!((first.life, first.encoding), (Life::Hour, None));
         std::fs::write(d.join("app.js"), "version-two").unwrap();
-        let second = match super::serve(&d, "/app.js", None) {
-            Served::File { etag, .. } => etag,
-            _ => panic!("app.js should be served"),
-        };
-        assert_ne!(first, second, "a changed file must get a new validator");
+        assert_ne!(first.etag, found(&site, "/app.js", None, "br").etag);
+        assert_eq!(found(&site, "/", None, "").life, Life::Ask, "the shell is always revalidated");
+    }
+
+    /// An empty web root with room beside it, for things a request must not
+    /// be able to reach.
+    fn nested_root() -> (TestDir, PathBuf) {
+        let outer = TestDir::new();
+        let root = outer.join("web");
+        std::fs::create_dir(&root).unwrap();
+        (outer, root)
+    }
+
+    fn packed_site() -> (TestDir, Site) {
+        let d = TestDir::new();
+        for (name, text) in [
+            ("index.html", "shell"),
+            ("app.js", "plain-js"),
+            ("app.js.br", "BR"),
+            ("app.js.gz", "GZ-"),
+            ("flutter_service_worker.js", "bye"),
+            ("pack.json", r#"{"index.html":{"hash":"h0","len":5},
+                "app.js":{"hash":"h1","len":8,"br":true,"gz":true},
+                "flutter_service_worker.js":{"hash":"h2","len":3},
+                "kit/a.js":{"hash":"h3","len":2,"forever":true}}"#),
+        ] {
+            std::fs::write(d.join(name), text).unwrap();
+        }
+        std::fs::create_dir(d.join("kit")).unwrap();
+        std::fs::write(d.join("kit/a.js"), "ok").unwrap();
+        let site = Site::new(&d);
+        (d, site)
     }
 
     #[test]
-    fn validator_comparison_handles_lists_weak_tags_and_star() {
-        assert!(etag_matches("\"a\"", "\"a\""));
-        assert!(etag_matches("W/\"a\"", "\"a\""));
-        assert!(etag_matches("\"b\", \"a\"", "\"a\""));
-        assert!(etag_matches("*", "\"a\""));
-        assert!(!etag_matches("\"b\"", "\"a\""));
-        assert!(!etag_matches("", "\"a\""));
+    fn the_smallest_readable_copy_is_picked_and_each_has_its_own_validator() {
+        let (_d, site) = packed_site();
+        let get = |accept| {
+            let f = found(&site, "/app.js", None, accept);
+            assert!(f.varies && f.mime == "text/javascript; charset=utf-8");
+            (f.encoding, f.etag, f.len, read(f.file))
+        };
+        assert_eq!(get("gzip, deflate, br, zstd"), (Some("br"), "\"h1-br\"".into(), 2, b"BR".to_vec()));
+        assert_eq!(get("gzip"), (Some("gzip"), "\"h1-gz\"".into(), 3, b"GZ-".to_vec()));
+        for none in ["", "identity", "br;q=0, gzip;q=0.0", "*", "brx"] {
+            assert_eq!(get(none), (None, "\"h1\"".into(), 8, b"plain-js".to_vec()), "{none}");
+        }
+        assert_eq!(get("br;q=0, gzip;q=0.5").0, Some("gzip"));
+    }
+
+    #[test]
+    fn only_the_right_version_is_kept_forever() {
+        let (_d, site) = packed_site();
+        let life = |p, v| found(&site, p, v, "br").life;
+        assert_eq!(life("/app.js", Some("h1")), Life::Forever);
+        // A page from another deploy still gets a working file, but nobody may
+        // remember it under that address.
+        assert_eq!(life("/app.js", Some("h9")), Life::Ask);
+        assert_eq!(life("/app.js", None), Life::Ask);
+        assert_eq!(life("/kit/a.js", None), Life::Forever);
+        assert_eq!(life("/index.html", Some("h0")), Life::Ask);
+        assert_eq!(life("/deep/link", Some("h0")), Life::Ask);
+        assert_eq!(life("/flutter_service_worker.js", Some("h2")), Life::Ask);
+    }
+
+    #[test]
+    fn a_missing_file_is_a_404_not_the_page() {
+        let (d, site) = packed_site();
+        for gone in ["/main.dart.js", "/assets/x.png", "/kit-old/kit.wasm"] {
+            assert!(matches!(super::serve(&site, gone, None, None), super::Served::NotFound), "{gone}");
+        }
+        // A copy that went missing falls back to the plain file.
+        std::fs::remove_file(d.join("app.js.br")).unwrap();
+        assert_eq!(found(&site, "/app.js", None, "br").encoding, None);
+    }
+
+    #[test]
+    fn a_file_replaced_without_packing_is_served_as_it_is() {
+        let (d, site) = packed_site();
+        std::fs::write(d.join("app.js"), "edited by hand").unwrap();
+        let f = found(&site, "/app.js", Some("h1"), "br");
+        assert_eq!((f.encoding, f.life), (None, Life::Ask));
+        assert_eq!(read(f.file), b"edited by hand");
+        // Swapping the list under a running server takes effect at once; a
+        // broken one costs the optimisation, not the site.
+        std::fs::write(d.join("pack.json"), r#"{"app.js":{"hash":"n","len":14}}"#).unwrap();
+        assert_eq!(found(&site, "/app.js", Some("n"), "br").life, Life::Forever);
+        std::fs::write(d.join("pack.json"), "{oops").unwrap();
+        assert_eq!(read(found(&site, "/app.js", None, "br").file), b"edited by hand");
+    }
+
+    /// The compressed copies are opened by a name the request never spelled
+    /// out; they get the same containment check as everything else.
+    #[test]
+    fn a_compressed_copy_linking_outside_is_ignored() {
+        let (d, site) = packed_site();
+        let outside = TestDir::new();
+        std::fs::write(outside.join("secret"), "SECRET").unwrap();
+        std::fs::remove_file(d.join("app.js.br")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), d.join("app.js.br")).unwrap();
+        let f = found(&site, "/app.js", None, "br");
+        assert_eq!(read(f.file), b"plain-js");
+        std::fs::remove_file(d.join("pack.json")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), d.join("pack.json")).unwrap();
+        assert_eq!(found(&site, "/app.js", None, "br").encoding, None);
     }
 }

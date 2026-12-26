@@ -128,16 +128,14 @@ for ep in "/api/config" "/api/metrics" "/api/export?what=config"; do
 done
 ok "config / metrics / export all refuse an anonymous caller"
 
-# The proxies are a different shape on purpose: with EJ_PROXY_ENABLED unset the
-# guard answers 404 BEFORE looking at the session, so a disabled feature is not
-# advertised to an anonymous prober. So the default-posture assertion is "not
-# reachable", and the 401/405/403 behaviour is checked further down after
-# turning the proxy on.
-for ep in "/proxy/dav/x" "/proxy/url?u=https://example.com"; do
-  C=$(code "$BASE$ep" "${AUTH[@]}")
-  [ "$C" = 404 ] || fail "$ep should be 404 while EJ_PROXY_ENABLED is unset, got $C"
-done
-ok "both proxies are invisible by default, even to a logged-in caller"
+# Whoever is logged in picks the address this server fetches from, so it fetches
+# nothing for as long as anybody can log in. The rest of the WebDAV checks come
+# after the password change below.
+C=$(code "$BASE/proxy/dav/x")
+[ "$C" = 401 ] || fail "unauthenticated GET /proxy/dav should be 401, got $C"
+C=$(code "$BASE/proxy/dav/x" "${AUTH[@]}")
+[ "$C" = 403 ] || fail "/proxy/dav should be 403 under the default password, got $C"
+ok "WebDAV is not relayed under the default password"
 
 say "config round-trip is byte-exact"
 CFG="{\"webdavUrl\":\"https://dav.example.com\",\"webdavPass\":\"$DAVSECRET\",\"aiModel\":\"m1\"}"
@@ -182,6 +180,14 @@ else
   grep -qi 'flutter' /tmp/smoke-body.$$ \
     || fail "GET / is neither the setup page nor a Flutter build"
   ok "a real web build is baked in and served at /"
+  # Bad networks are the reason the build is packed at all: the program must
+  # come compressed, and must never be asked about again.
+  MAIN=$(grep -o 'main\.dart\.js?v=[0-9a-f]*' /tmp/smoke-body.$$ | head -1)
+  [ -n "$MAIN" ] || fail "index.html does not name a versioned main.dart.js"
+  H=$(curl -fsS -D- -o /dev/null -H 'Accept-Encoding: gzip, br' "$BASE/$MAIN" | tr -d '\r')
+  grep -qi '^content-encoding: br$' <<<"$H" || fail "main.dart.js is not served as brotli: $H"
+  grep -qi '^cache-control: .*immutable' <<<"$H" || fail "main.dart.js may not be kept: $H"
+  ok "the program is pre-compressed and cacheable for good"
 fi
 # A path with an extension must 404 as JSON rather than being answered with the
 # setup page, or a service worker fetching version.json gets HTML.
@@ -191,43 +197,23 @@ if grep -qi 'EJ_WEB_ROOT' <<<"$(curl -s "$BASE/")"; then
   ok "an asset path 404s instead of receiving the setup page"
 fi
 
-say "with the proxy ON, the WebDAV path is read-only and confined"
-# Same volume, restarted with the proxy enabled -- so the config pushed above
-# (which has a webdavUrl) is still there and these checks exercise the real
-# code path rather than the disabled-feature 404.
-docker rm -f "$NAME" >/dev/null
-start_container -e EJ_PROXY_ENABLED=1
-wait_ready
-LOGIN_P=$(login admin) || fail "login failed after restarting with the proxy on"
-TOKENP=$(jsonstr "$LOGIN_P" token)
-AUTHP=(-H "Authorization: Bearer $TOKENP")
-
-C=$(code -X PROPFIND "$BASE/proxy/dav/x")
-[ "$C" = 401 ] || fail "unauthenticated PROPFIND should be 401 with the proxy on, got $C"
-ok "an anonymous caller is refused once the feature exists"
-
-for m in PUT DELETE MKCOL MOVE PROPPATCH; do
-  C=$(code -X "$m" "$BASE/proxy/dav/x" "${AUTHP[@]}")
-  [ "$C" = 405 ] || fail "$m /proxy/dav should be 405 (read-only proxy), got $C"
-done
-ok "PUT / DELETE / MKCOL / MOVE / PROPPATCH are all refused with 405"
-
-# curl would normalise `..` away before sending, which would test nothing.
-C=$(curl -sS --path-as-is -o /dev/null -w '%{http_code}' \
-  "$BASE/proxy/dav/../../etc/passwd" "${AUTHP[@]}")
-[ "$C" = 403 ] || fail "path traversal out of the configured base should be 403, got $C"
-C=$(curl -sS --path-as-is -o /dev/null -w '%{http_code}' \
-  "$BASE/proxy/dav/..%252f..%252fetc" "${AUTHP[@]}")
-[ "$C" = 403 ] || fail "double-encoded traversal should be 403, got $C"
-ok "literal and double-encoded traversal are both refused"
-
-# Restore the default posture for the remaining checks.
-docker rm -f "$NAME" >/dev/null
-start_container
-wait_ready
-LOGIN=$(login admin) || fail "login failed after restoring the default posture"
-TOKEN=$(jsonstr "$LOGIN" token)
-AUTH=(-H "Authorization: Bearer $TOKEN")
+say "the app updater gets its release without logging in"
+C=$(code "$BASE/app/latest.json")
+if [ "$C" = 200 ]; then
+  URL=$(jsonstr "$(cat /tmp/smoke-body.$$)" url)
+  SHA=$(jsonstr "$(cat /tmp/smoke-body.$$)" sha256)
+  # In two pieces, the way a phone that lost its signal does it.
+  GOT=$( { curl -fsS -r 0-999999 "$BASE/app/$URL"
+           curl -fsS -r 1000000- -H "If-Range: \"$SHA\"" "$BASE/app/$URL"; } | sha256sum | cut -c1-64)
+  [ "$GOT" = "$SHA" ] || fail "the resumed package does not match its checksum: $GOT != $SHA"
+  ok "the package can be resumed and matches the checksum in the list"
+else
+  [ "$C" = 404 ] && [ -z "${EXPECT_APP:-}" ] || fail "/app/latest.json gave $C"
+  ok "no package in this image, and /app/ says so with a 404"
+fi
+C=$(curl -sS --path-as-is -o /dev/null -w '%{http_code}' "$BASE/app/..%2fdata%2fweb%2fadmin.json")
+[ "$C" = 404 ] || fail "/app/ must not reach outside its directory, got $C"
+ok "nothing outside that directory can be fetched"
 
 say "changing the password re-encrypts the stored config"
 # This is the assertion that matters most in the whole script: the config is
@@ -251,6 +237,27 @@ GOT=$(body "$BASE/api/config" "${AUTH2[@]}")
 now encrypted under a key nothing holds, which is unrecoverable, not a failed request. \
 Read back: '$GOT'"
 ok "the config is still readable under the new password (re-encryption worked)"
+
+say "the WebDAV path is read-only and confined"
+# The config pushed above has a webdavUrl, so these exercise the real code path.
+C=$(code -X PROPFIND "$BASE/proxy/dav/x")
+[ "$C" = 401 ] || fail "unauthenticated PROPFIND should be 401, got $C"
+ok "an anonymous caller is refused"
+
+for m in PUT DELETE MKCOL MOVE PROPPATCH; do
+  C=$(code -X "$m" "$BASE/proxy/dav/x" "${AUTH2[@]}")
+  [ "$C" = 405 ] || fail "$m /proxy/dav should be 405 (read-only proxy), got $C"
+done
+ok "PUT / DELETE / MKCOL / MOVE / PROPPATCH are all refused with 405"
+
+# curl would normalise `..` away before sending, which would test nothing.
+C=$(curl -sS --path-as-is -o /dev/null -w '%{http_code}' \
+  "$BASE/proxy/dav/../../etc/passwd" "${AUTH2[@]}")
+[ "$C" = 403 ] || fail "path traversal out of the configured base should be 403, got $C"
+C=$(curl -sS --path-as-is -o /dev/null -w '%{http_code}' \
+  "$BASE/proxy/dav/..%252f..%252fetc" "${AUTH2[@]}")
+[ "$C" = 403 ] || fail "double-encoded traversal should be 403, got $C"
+ok "literal and double-encoded traversal are both refused"
 
 say "state survives a container restart"
 docker restart "$NAME" >/dev/null

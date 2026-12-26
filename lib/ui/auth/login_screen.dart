@@ -1,8 +1,6 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../app/providers.dart';
 import '../../services/vault/admin_config_client.dart';
 import '../../services/vault/auth_controller.dart';
 import '../../services/vault/config_sync_controller.dart';
@@ -12,9 +10,9 @@ import '../common/failure.dart';
 ///
 /// The login bucket is 10 requests per minute for the whole console, so an empty
 /// password or a typo'd address must not spend one: a few blank submits and the
-/// user is rate-limited out of their own server. On native an empty address is
-/// worse than useless — it silently means "same origin", which on a phone is
-/// nothing at all.
+/// user is rate-limited out of their own server. The browser talks to the server
+/// that sent it this page, so only a phone pushing its config has an address to
+/// check ([needsServer]).
 ///
 /// Pure and top-level so it can be tested without a widget tree.
 String? validateLoginInput({
@@ -25,12 +23,12 @@ String? validateLoginInput({
 }) {
   if (needsServer) {
     if (server.trim().isEmpty) {
-      return '请填写后端地址，例如 http://192.168.1.9:48080';
+      return '请填写服务器地址，例如 http://192.168.1.9:48080';
     }
     try {
       ConfigSyncController.normalizeServerUrl(server);
     } on ArgumentError catch (e) {
-      return e.message?.toString() ?? '后端地址无效';
+      return e.message?.toString() ?? '服务器地址无效';
     }
   }
   if (username.trim().isEmpty) return '请填写用户名';
@@ -60,13 +58,8 @@ String humanizeLoginError(Object e) {
   return failureMessage('登录', e);
 }
 
-/// Console login gate. The credential is the console's single admin account;
-/// the server verifies it and hands back a session token.
-///
-/// The address field only exists on native. In the browser the console serves
-/// this very page and sends no CORS headers, so the API is reachable at exactly
-/// one place — the same origin — and offering a box to type another one would
-/// only invite a request the browser blocks.
+/// 网页版的登录页。账号是服务端唯一的那个管理员，由服务端核对，发回一个登录记录。
+/// 手机上没有这一页：那边在「同步与备份 → 高级 → 网页版」里登录。
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
 
@@ -75,52 +68,35 @@ class LoginScreen extends ConsumerStatefulWidget {
 }
 
 class _LoginScreenState extends ConsumerState<LoginScreen> {
-  final _server = TextEditingController();
   final _username = TextEditingController(text: 'admin');
   final _password = TextEditingController();
   bool _busy = false;
   String? _error;
 
   @override
-  void initState() {
-    super.initState();
-    if (!kIsWeb) {
-      final s = ref.read(settingsProvider);
-      if (s.nasServerUrl?.isNotEmpty ?? false) _server.text = s.nasServerUrl!;
-    }
-  }
-
-  @override
   void dispose() {
-    _server.dispose();
     _username.dispose();
     _password.dispose();
     super.dispose();
   }
 
   Future<void> _submit() async {
-    final bad = validateLoginInput(
-      needsServer: !kIsWeb,
-      server: _server.text,
+    if (_busy) return;
+    final wrong = validateLoginInput(
+      needsServer: false,
+      server: '',
       username: _username.text,
       password: _password.text,
     );
-    if (bad != null) {
-      setState(() => _error = bad);
-      return; // don't spend one of the 10 login attempts per minute
-    }
     setState(() {
-      _busy = true;
-      _error = null;
+      _error = wrong;
+      _busy = wrong == null;
     });
+    if (wrong != null) return;
     try {
+      // 登录好了由路由带去首页；还在用默认密码的提醒在页面外壳上。
       await ref.read(authControllerProvider).login(
-            serverUrl: kIsWeb ? '' : _server.text.trim(),
-            username: _username.text.trim(),
-            password: _password.text,
-          );
-      // On success the router's refreshListenable + redirect navigates away;
-      // the default-password warning (if any) is rendered by the app shell.
+          username: _username.text.trim(), password: _password.text);
     } catch (e) {
       if (mounted) setState(() => _error = humanizeLoginError(e));
     } finally {
@@ -130,81 +106,53 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return Scaffold(
       body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 372),
             child: Column(
-              mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 const Icon(Icons.travel_explore, size: 56),
                 const SizedBox(height: 12),
                 Text('Explore Journal · 回忆',
                     textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.headlineSmall),
+                    style: theme.textTheme.headlineSmall),
                 const SizedBox(height: 4),
                 Text('登录以查看你的足迹',
                     textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.bodyMedium),
+                    style: theme.textTheme.bodyMedium),
                 const SizedBox(height: 24),
-                if (!kIsWeb) ...[
-                  TextField(
-                    controller: _server,
-                    decoration: const InputDecoration(
-                      labelText: '后端地址',
-                      hintText: 'http://<NAS>:48080',
-                      prefixIcon: Icon(Icons.dns),
-                    ),
-                    keyboardType: TextInputType.url,
-                    autocorrect: false,
-                  ),
-                  const SizedBox(height: 12),
-                ],
                 TextField(
                   controller: _username,
+                  autocorrect: false,
                   decoration: const InputDecoration(
                     labelText: '用户名',
                     prefixIcon: Icon(Icons.person_outline),
                   ),
-                  autocorrect: false,
                 ),
                 const SizedBox(height: 12),
                 TextField(
                   controller: _password,
+                  obscureText: true,
+                  onSubmitted: (_) => _submit(),
                   decoration: const InputDecoration(
                     labelText: '密码',
                     prefixIcon: Icon(Icons.lock_outline),
                   ),
-                  obscureText: true,
-                  onSubmitted: (_) => _busy ? null : _submit(),
                 ),
-                if (_error != null) ...[
+                if (_error case final error?) ...[
                   const SizedBox(height: 12),
-                  Text(_error!,
-                      style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                  Text(error, style: TextStyle(color: theme.colorScheme.error)),
                 ],
                 const SizedBox(height: 20),
                 FilledButton(
+                  style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
                   onPressed: _busy ? null : _submit,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: _busy
-                        ? const SizedBox(
-                            height: 20,
-                            width: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2))
-                        : const Text('登录'),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  '账户由部署这台服务的人管理，初始为 admin / admin。',
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(context).hintColor),
+                  child: Text(_busy ? '正在登录…' : '登录'),
                 ),
               ],
             ),

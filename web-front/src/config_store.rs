@@ -214,23 +214,17 @@ pub fn reencrypt(dir: &Path, old: &[u8; 32], new: &[u8; 32]) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tmpdir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("wf-cfg-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::testdir::TestDir;
 
     #[test]
     fn missing_file_reads_as_none() {
-        let d = tmpdir("none");
+        let d = TestDir::new();
         assert_eq!(load(&d, &[1u8; 32]).unwrap(), None);
     }
 
     #[test]
     fn roundtrip_returns_exact_bytes() {
-        let d = tmpdir("rt");
+        let d = TestDir::new();
         let key = [9u8; 32];
         let payload = br#"{"webdavUrl":"https://dav.example.com","aiModel":"x"}"#;
         save(&d, &key, payload).unwrap();
@@ -239,14 +233,14 @@ mod tests {
 
     #[test]
     fn wrong_key_fails_to_decrypt() {
-        let d = tmpdir("wrongkey");
+        let d = TestDir::new();
         save(&d, &[1u8; 32], b"secret").unwrap();
         assert!(load(&d, &[2u8; 32]).is_err(), "wrong key must fail to decrypt, not return garbage");
     }
 
     #[test]
     fn tampered_ciphertext_is_rejected() {
-        let d = tmpdir("tamper");
+        let d = TestDir::new();
         let key = [3u8; 32];
         save(&d, &key, b"secret").unwrap();
         let p = d.join("config.json");
@@ -261,7 +255,7 @@ mod tests {
 
     #[test]
     fn each_save_uses_a_fresh_nonce() {
-        let d = tmpdir("nonce");
+        let d = TestDir::new();
         let key = [4u8; 32];
         save(&d, &key, b"same").unwrap();
         let first = std::fs::read_to_string(d.join("config.json")).unwrap();
@@ -272,7 +266,7 @@ mod tests {
 
     #[test]
     fn reencrypt_switches_key_and_preserves_content() {
-        let d = tmpdir("reenc");
+        let d = TestDir::new();
         let (old, new) = ([5u8; 32], [6u8; 32]);
         save(&d, &old, b"payload").unwrap();
         reencrypt(&d, &old, &new).unwrap();
@@ -282,7 +276,7 @@ mod tests {
 
     #[test]
     fn reencrypt_on_missing_file_is_a_noop() {
-        let d = tmpdir("reenc-none");
+        let d = TestDir::new();
         reencrypt(&d, &[1u8; 32], &[2u8; 32]).unwrap();
         assert_eq!(load(&d, &[2u8; 32]).unwrap(), None);
     }
@@ -298,7 +292,7 @@ mod tests {
     /// This test closes that gap.
     #[test]
     fn reencrypt_with_wrong_old_key_on_existing_file_errors_and_leaves_file_untouched() {
-        let d = tmpdir("reenc-wrongold");
+        let d = TestDir::new();
         let real_key = [7u8; 32];
         save(&d, &real_key, b"untouched-payload").unwrap();
         let before = std::fs::read_to_string(d.join("config.json")).unwrap();

@@ -11,8 +11,10 @@
 !web-front/Cargo.lock
 !web-front/src
 !web-front/assets
-# CI 在 Docker 之外 flutter build web，再把产物拷进这里；仓库里只有 .gitkeep。
+# CI 在 Docker 之外构建网页和安卓包，再把产物拷进这两处；仓库里只有 .gitkeep。
 !web-front/web-dist
+!web-front/app-dist
+!web-front/scripts/pack-web.mjs
 
 # ── 后端（零 npm 依赖，拷进去就能跑）──────────────────────────────────────
 !backends/server

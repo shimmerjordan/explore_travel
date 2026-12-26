@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
 import '../../core/prefs.dart';
+import '../../core/settings_file.dart';
 import 'admin_config_client.dart';
 import 'admin_session_store.dart';
 import 'config_payload.dart';
@@ -98,7 +99,7 @@ class ConfigSyncController {
     final u = Uri.tryParse(s);
     if (u == null || !u.hasScheme || (u.scheme != 'http' && u.scheme != 'https') ||
         u.host.isEmpty) {
-      throw ArgumentError('后端地址需为 http(s):// 开头的完整 URL');
+      throw ArgumentError('服务器地址要写全，以 http:// 或 https:// 开头');
     }
     return s.endsWith('/') ? s.substring(0, s.length - 1) : s;
   }
@@ -213,8 +214,9 @@ class ConfigSyncController {
     return true;
   }
 
-  /// Pull the stored config and overlay it onto local settings (local-first:
-  /// empty/absent remote values never clobber a local secret).
+  /// Pull the stored config into local settings: all of it on the web viewer,
+  /// only what the user never set on a device that publishes
+  /// ([ConfigPayload.applyTo]).
   Future<void> pullAndApply() async {
     final client = _client;
     final token = _token;
@@ -224,7 +226,15 @@ class ConfigSyncController {
     final payload = ConfigPayload.fromJson(cfg);
     _applyingRemote = true;
     try {
-      await ref.read(settingsProvider.notifier).update(payload.applyTo);
+      final touched = _autoPush
+          ? (await SettingsFile.open())
+              .timesOf(ConfigPayload.kConfigPayloadKeys, sync: false)
+              .keys
+              .toSet()
+          : null;
+      await ref
+          .read(settingsProvider.notifier)
+          .update((s) => payload.applyTo(s, touched: touched));
     } catch (e) {
       // A config we can't read must not be a config we can't LOG IN past.
       // [ConfigPayload.applyTo] already type-filters the fields it knows; this
@@ -297,29 +307,10 @@ class ConfigSyncController {
 
   void dispose() => _debounce?.cancel();
 
-  /// Key-order-independent digest, so a pull followed by an identical
-  /// re-extract dedupes instead of round-tripping the same config forever.
-  ///
-  /// Canonicalization is RECURSIVE. Sorting only the top level was enough by
-  /// accident — the console stores the raw request bytes and hands them back
-  /// verbatim, so nested key order round-trips today. The moment it parses into
-  /// a `serde_json::Value` and re-serializes (which sorts keys), a nested
-  /// reorder would change the digest and the dedupe would quietly stop working:
-  /// every launch re-uploading a byte-identical config forever.
-  static String configDigest(Map<String, dynamic> cfg) =>
-      md5.convert(utf8.encode(jsonEncode(_canonical(cfg)))).toString();
-
-  /// Maps sorted by key at every depth; lists keep their order (in a JSON
-  /// config, list order IS content).
-  static Object? _canonical(Object? v) {
-    if (v is Map) {
-      final entries = v.entries.toList()
-        ..sort((a, b) => a.key.toString().compareTo(b.key.toString()));
-      return <String, Object?>{
-        for (final e in entries) e.key.toString(): _canonical(e.value),
-      };
-    }
-    if (v is List) return v.map(_canonical).toList();
-    return v;
-  }
+  /// 与键的先后无关的指纹：拉下来的和本机的一样，就不必再传一遍。
+  static String configDigest(Map<String, dynamic> cfg) => md5
+      .convert(utf8.encode(jsonEncode([
+        for (final k in cfg.keys.toList()..sort()) [k, cfg[k]],
+      ])))
+      .toString();
 }

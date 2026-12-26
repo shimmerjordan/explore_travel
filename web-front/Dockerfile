@@ -63,6 +63,15 @@ RUN set -eux; \
 # final image (distroless has no shell, so we can't mkdir/chown there).
 RUN mkdir -p /data
 
+# ── web build ────────────────────────────────────────────────────────────────
+# Compressed copies, small fonts, fallback fonts from this site instead of
+# Google -- see scripts/pack-web.mjs. Same step as in the root Dockerfile.
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS webpack
+WORKDIR /src
+COPY scripts/pack-web.mjs ./
+COPY web-dist/ ./web-dist/
+RUN node pack-web.mjs web-dist /web && chmod -R a+rX,go-w /web
+
 # ── runtime ──────────────────────────────────────────────────────────────────
 # distroless/cc has glibc + libgcc (the release binary is dynamically linked
 # against glibc). nonroot user, no shell, tiny attack surface. buildx resolves
@@ -89,18 +98,9 @@ COPY --from=build --chown=65532:65532 /data /data
 # directories and a 0644 file, and is refused when it tries to overwrite,
 # create, or delete anything under it.
 #
-# Also deliberately NOT --chmod=0644: that flag applies to
-# directories too, and a directory that loses its execute bit can no longer
-# be traversed at all, breaking every nested asset (assets/, canvaskit/,
-# etc.) — see `open_within` in static_files.rs, which requires the whole
-# path to be traversable to reach the file it re-opens by fd.
-#
-# Precondition this relies on: whatever copies a real web build into
-# web-dist/ before `docker build` (CI, or a local `flutter build web`) must
-# leave files/directories world-readable (the Flutter build output already
-# is, and `COPY` preserves whatever mode bits the host files have — a 0600
-# file on the host stays unreadable to nonroot in the image).
-COPY web-dist/ /web/
+# This image carries no Android package: /app/ answers 404 unless one is put
+# into /data/app/.
+COPY --from=webpack /web/ /web/
 EXPOSE 48080
 VOLUME ["/data"]
 USER nonroot:nonroot

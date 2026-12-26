@@ -24,7 +24,7 @@ class AuthState {
 /// **Two renderers, deliberately different ones.** On web the app shell's
 /// `builder:` draws it as a notice bar above the router. On native there is no
 /// such shell and no router gate to hang one on, so it is rendered in place by
-/// the 「Web 前端 · 配置推送」section of the backup screen — the same widget that
+/// the 「网页版」 section of the backup screen — the same widget that
 /// performs the native login and therefore the only thing that can set this flag
 /// on a phone. Wrapping the native `MaterialApp` in the web branch's `builder:`
 /// was considered and rejected: a global bar would outlive the section that
@@ -100,7 +100,6 @@ class AuthController extends ChangeNotifier {
   }
 
   Future<void> login({
-    String serverUrl = '',
     required String username,
     required String password,
   }) async {
@@ -108,7 +107,6 @@ class AuthController extends ChangeNotifier {
     // (local-first: never persisted on web).
     final isDefaultPassword =
         await ref.read(configSyncControllerProvider).login(
-              serverUrl: serverUrl,
               username: username,
               password: password,
             );

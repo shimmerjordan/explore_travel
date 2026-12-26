@@ -48,21 +48,24 @@ impl AdminFile {
 ///   corruption, truncated write, or bad backup restore into a silent full
 ///   credential reset -- and since `key_salt_b64` lives in the same file,
 ///   it would also permanently strand any config ciphertext encrypted under
-///   the old key. Instead the corrupt file is quarantined (renamed, never
-///   overwritten or deleted) and `load_or_init` returns `Err` so the service
-///   refuses to start with clear, actionable log output. See
-///   `default_flag_is_persisted_not_inferred` and the corrupt-file tests for
-///   the behavior this guards.
+///   the old key. So `load_or_init` returns `Err` and leaves the file exactly
+///   where it is. Do not move it aside: every deployment restarts this process
+///   by itself (supervisord, `restart: unless-stopped`), and the next start
+///   would find no file and take that for a first run.
 /// - Any other I/O error (e.g. `PermissionDenied`) is propagated as `Err`
 ///   too -- it must never be folded into the "missing" case, or a
 ///   permissions problem would masquerade as a first run.
 pub fn load_or_init(dir: &Path) -> Result<AdminFile, String> {
     let path = dir.join(FILE_NAME);
     match fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str::<AdminFile>(&text) {
-            Ok(a) => Ok(a),
-            Err(parse_err) => quarantine_corrupt(dir, &path, &parse_err.to_string()),
-        },
+        Ok(text) => serde_json::from_str::<AdminFile>(&text).map_err(|e| {
+            format!(
+                "{} is damaged ({e}). Refusing to start: going back to admin/admin has to be \
+                 your decision. Restore the file from a backup, or delete it to start over with \
+                 admin/admin (then push the settings from the phone again) -- and restart.",
+                path.display()
+            )
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => init_default(dir),
         Err(e) => Err(format!("read {}: {e}", path.display())),
     }
@@ -78,35 +81,6 @@ fn init_default(dir: &Path) -> Result<AdminFile, String> {
     };
     save(dir, &a)?;
     Ok(a)
-}
-
-/// Move an unparsable `admin.json` out of the way (never delete, never
-/// overwrite) so it survives for forensics, log a message that explains what
-/// happened and how to recover, and return `Err` so startup fails loudly
-/// instead of silently resetting credentials.
-fn quarantine_corrupt(dir: &Path, path: &Path, parse_err: &str) -> Result<AdminFile, String> {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let quarantine_path = dir.join(format!("{FILE_NAME}.corrupt-{secs}"));
-
-    let msg = match fs::rename(path, &quarantine_path) {
-        Ok(()) => format!(
-            "admin.json failed to parse ({parse_err}); refusing to auto-reset credentials. \
-             The original file was preserved as {} for forensics. To reinitialize with a \
-             fresh admin/admin account, delete that file (or admin.json) and restart.",
-            quarantine_path.display()
-        ),
-        Err(rename_err) => format!(
-            "admin.json failed to parse ({parse_err}); additionally failed to quarantine it \
-             to {} ({rename_err}). Refusing to auto-reset credentials -- manual intervention \
-             required.",
-            quarantine_path.display()
-        ),
-    };
-    eprintln!("ERROR: {msg}");
-    Err(msg)
 }
 
 /// Path of the staging file `write_tmp` produces and `commit_tmp` consumes.
@@ -155,18 +129,11 @@ pub fn save(dir: &Path, a: &AdminFile) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
-
-    fn tmpdir(tag: &str) -> std::path::PathBuf {
-        let d = env::temp_dir().join(format!("wf-admin-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::testdir::TestDir;
 
     #[test]
     fn first_run_creates_default_admin() {
-        let d = tmpdir("init");
+        let d = TestDir::new();
         let a = load_or_init(&d).unwrap();
         assert_eq!(a.username, "admin");
         assert!(a.is_default, "first run must be flagged as still using the default password");
@@ -176,7 +143,7 @@ mod tests {
 
     #[test]
     fn second_run_reads_back_without_resetting() {
-        let d = tmpdir("reload");
+        let d = TestDir::new();
         let first = load_or_init(&d).unwrap();
         let second = load_or_init(&d).unwrap();
         assert_eq!(first.password_phc, second.password_phc);
@@ -185,7 +152,7 @@ mod tests {
 
     #[test]
     fn changing_password_clears_default_flag() {
-        let d = tmpdir("chpw");
+        let d = TestDir::new();
         let mut a = load_or_init(&d).unwrap();
         a.password_phc = crate::auth::hash_password(b"s3cret").unwrap();
         a.is_default = false;
@@ -198,7 +165,7 @@ mod tests {
 
     #[test]
     fn key_salt_decodes_to_16_bytes() {
-        let d = tmpdir("salt");
+        let d = TestDir::new();
         let a = load_or_init(&d).unwrap();
         assert_eq!(a.key_salt().unwrap().len(), 16);
     }
@@ -213,7 +180,7 @@ mod tests {
     /// assertion.
     #[test]
     fn default_flag_is_persisted_not_inferred() {
-        let d = tmpdir("persisted-flag");
+        let d = TestDir::new();
         let phc = crate::auth::hash_password(b"not-the-default-password").unwrap();
         let manual = AdminFile {
             v: 1,
@@ -238,7 +205,7 @@ mod tests {
     /// zero on-disk side effects.
     #[test]
     fn write_tmp_stages_without_touching_the_live_file() {
-        let d = tmpdir("stage");
+        let d = TestDir::new();
         let original = load_or_init(&d).unwrap();
 
         let mut next = original.clone();
@@ -259,31 +226,18 @@ mod tests {
         assert!(!tmp_path(&d).exists(), "commit must consume the tmp file");
     }
 
-    /// A corrupt `admin.json` must never be silently reset to admin/admin.
-    /// `load_or_init` should quarantine the unparsable file (move it aside,
-    /// never delete or overwrite it) and return `Err` so startup fails
-    /// loudly instead of handing out a fresh default credential.
+    /// A damaged `admin.json` must never turn into admin/admin by itself. Twice,
+    /// because the container restarts a service that exits: it is the second
+    /// start that used to come up with the default password.
     #[test]
-    fn corrupt_file_is_quarantined_not_reset() {
-        let d = tmpdir("corrupt");
-        std::fs::write(d.join("admin.json"), b"{ this is not valid json").unwrap();
+    fn a_damaged_file_never_becomes_the_default_password() {
+        let d = TestDir::new();
+        let damaged = b"{ this is not valid json";
+        std::fs::write(d.join(FILE_NAME), damaged).unwrap();
 
-        let result = load_or_init(&d);
-        assert!(
-            result.is_err(),
-            "a corrupt admin.json must cause load_or_init to return Err, not silently reset"
-        );
-        assert!(
-            !d.join("admin.json").exists(),
-            "the corrupt file must be moved aside, not left in place"
-        );
-
-        let quarantined: Vec<_> = std::fs::read_dir(&d)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("admin.json.corrupt-"))
-            .collect();
-        assert_eq!(quarantined.len(), 1, "expected exactly one quarantined copy of the corrupt file");
+        for start in 1..=2 {
+            assert!(load_or_init(&d).is_err(), "start {start} went ahead");
+            assert_eq!(std::fs::read(d.join(FILE_NAME)).unwrap(), damaged, "start {start}");
+        }
     }
 }

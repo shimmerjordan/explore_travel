@@ -11,9 +11,9 @@ use std::fs;
 /// `config_store` writes the encrypted user config to**. The collision was
 /// silent in the worst way: `serde(default)` makes every field below optional,
 /// so the encrypted envelope `{v, nonce_b64, ct_b64}` parsed *successfully*
-/// into an all-defaults `Config`. An operator who had set `proxy_enabled` or
-/// `proxy_allow_hosts` in that file lost it the moment a config was pushed from
-/// the phone, with nothing in the log to say why.
+/// into an all-defaults `Config`. An operator who had set `trust_proxy_header`
+/// in that file lost it the moment a config was pushed from the phone, with
+/// nothing in the log to say why.
 ///
 /// Two changes keep it from coming back: the default name no longer collides,
 /// and `deny_unknown_fields` means pointing `EJ_CONFIG` at the wrong file (or
@@ -26,12 +26,24 @@ pub struct Config {
     pub data_dir: String,
     /// Directory the static web build is served from.
     pub web_root: String,
+    /// The release the image ships for the app's own updater, served at `/app/`.
+    /// Files in `<data_dir>/app` take precedence.
+    pub app_dir: String,
     pub listen: String,
-    pub proxy_enabled: bool,
-    pub proxy_allow_hosts: Vec<String>,
     pub token_ttl_secs: u64,
     pub trust_proxy_header: bool,
-    pub workers: usize,
+    /// How many connections may be open at once. Each costs one thread, mostly
+    /// asleep; see `http.rs` for what happens when they run out.
+    pub max_conns: usize,
+    /// Settings of things that are gone (a worker pool, a proxy for third-party
+    /// images, a switch for the WebDAV proxy). Accepted so an existing
+    /// server.json that has them still loads -- unknown keys are an error.
+    #[allow(dead_code)]
+    workers: Option<usize>,
+    #[allow(dead_code)]
+    proxy_enabled: Option<bool>,
+    #[allow(dead_code)]
+    proxy_allow_hosts: Vec<String>,
     /// How often the background sampler appends a point to the metrics ring.
     /// `metrics.json` is rewritten every `PERSIST_EVERY_SAMPLES` of those, not
     /// every one -- see metrics.rs. Clamped to
@@ -44,9 +56,8 @@ impl Default for Config {
         Config {
             data_dir: "/data".into(),
             web_root: "/web".into(),
+            app_dir: "/app-dist".into(),
             listen: "0.0.0.0:48080".into(), // high port; avoids low-port clashes on a NAS
-            proxy_enabled: false,
-            proxy_allow_hosts: Vec::new(),
             // One hour by default. The old JWT-based design (stateless,
             // no server-side session table) leaned toward a long-lived
             // token because revoking a single session wasn't possible at
@@ -58,7 +69,10 @@ impl Default for Config {
             // EJ_TOKEN_TTL_SECS if you want it shorter or longer.
             token_ttl_secs: 3600,
             trust_proxy_header: false,
-            workers: 8,
+            max_conns: 256,
+            workers: None,
+            proxy_enabled: None,
+            proxy_allow_hosts: Vec::new(),
             // 60 s pairs with the 1440-point ring for exactly 24 hours of
             // history -- see metrics.rs. Lower it and the ring covers less
             // time, and metrics.json is rewritten proportionally more often,
@@ -104,25 +118,24 @@ fails loudly instead of being silently ignored"
                 cfg.web_root = v;
             }
         }
+        if let Ok(v) = env::var("EJ_APP_DIR") {
+            if !v.is_empty() {
+                cfg.app_dir = v;
+            }
+        }
         if let Ok(v) = env::var("EJ_LISTEN") {
             if !v.is_empty() {
                 cfg.listen = v;
             }
-        }
-        if let Ok(v) = env::var("EJ_PROXY_ENABLED") {
-            cfg.proxy_enabled = boolish(&v);
-        }
-        if let Ok(v) = env::var("EJ_PROXY_ALLOW_HOSTS") {
-            cfg.proxy_allow_hosts = split_csv(&v);
         }
         if let Ok(v) = env::var("EJ_TOKEN_TTL_SECS") {
             if let Ok(n) = v.parse::<u64>() {
                 cfg.token_ttl_secs = n;
             }
         }
-        if let Ok(v) = env::var("EJ_WORKERS") {
+        if let Ok(v) = env::var("EJ_MAX_CONNS") {
             if let Ok(n) = v.parse::<usize>() {
-                cfg.workers = n;
+                cfg.max_conns = n;
             }
         }
         if let Ok(v) = env::var("EJ_TRUST_PROXY") {
@@ -179,9 +192,8 @@ fails loudly instead of being silently ignored"
         if cfg.token_ttl_secs == 0 {
             cfg.token_ttl_secs = 3600;
         }
-        if cfg.workers == 0 {
-            cfg.workers = 8;
-        }
+        // Fewer than this and one browser could use them all up by itself.
+        cfg.max_conns = cfg.max_conns.max(16);
         // Both ends of this range fail invisibly if left alone, which is why
         // they are the only settings in this function that log when they bite.
         // Zero would spin the sampler in a tight loop rewriting the file; a
@@ -209,19 +221,11 @@ fails loudly instead of being silently ignored"
     /// Log-safe summary (no secret).
     pub fn redacted(&self) -> String {
         format!(
-            "listen={} dataDir={} webRoot={} proxy={} proxyHosts={:?} tokenTTL={}s workers={} metricsInterval={}s",
+            "listen={} dataDir={} webRoot={} tokenTTL={}s maxConns={} metricsInterval={}s",
             self.listen, self.data_dir, self.web_root,
-            self.proxy_enabled, self.proxy_allow_hosts, self.token_ttl_secs, self.workers,
-            self.metrics_interval_secs
+            self.token_ttl_secs, self.max_conns, self.metrics_interval_secs
         )
     }
-}
-
-fn split_csv(s: &str) -> Vec<String> {
-    s.split(',')
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect()
 }
 
 fn boolish(s: &str) -> bool {

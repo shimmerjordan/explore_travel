@@ -21,9 +21,7 @@
 //!     confinement can be attacked in a unit test rather than reasoned about.
 
 use crate::config_store;
-use crate::proxy;
 use serde_json::Value;
-use std::io::Read;
 
 /// Read verbs only.
 ///
@@ -215,70 +213,23 @@ pub fn depth_or_default(requested: Option<&str>) -> Result<&str, &'static str> {
 /// as a plain 401.
 pub const FORWARDED_RESPONSE_HEADERS: &[&str] = &[
     "Content-Type",
-    "Content-Length",
     "Content-Range",
     "Accept-Ranges",
     "ETag",
     "Last-Modified",
     "DAV",
+    // Where the next page of a long listing is.
+    "Link",
 ];
 
-/// One upstream exchange. Kept separate from the HTTP handler so the handler
-/// stays about policy (session, method, config) and this stays about bytes.
-pub struct Relayed {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
-
-pub fn relay(
-    agent: &ureq::Agent,
-    method: &str,
-    url: &str,
-    auth: Option<&str>,
-    depth: Option<&str>,
-    range: Option<&str>,
-    body: &[u8],
-) -> Option<Relayed> {
-    let mut req = agent.request(method, url);
-    if let Some(a) = auth {
-        req = req.set("Authorization", a);
-    }
-    if let Some(d) = depth {
-        req = req.set("Depth", d);
-    }
-    if let Some(r) = range {
-        req = req.set("Range", r);
-    }
-    let sent = if body.is_empty() {
-        req.call()
-    } else {
-        req.set("Content-Type", "application/xml; charset=utf-8")
-            .send_bytes(body)
-    };
-    let resp = match sent {
-        Ok(r) => r,
-        // redirects(0) turns 3xx into Status too; pass the code through rather
-        // than following it, which would escape the pre-dial IP check.
-        Err(ureq::Error::Status(_, r) ) => r,
-        Err(_) => return None,
-    };
-    let status = resp.status();
-    let headers: Vec<(String, String)> = FORWARDED_RESPONSE_HEADERS
-        .iter()
-        .filter_map(|h| resp.header(h).map(|v| ((*h).to_string(), v.to_string())))
-        .collect();
-    let mut out = Vec::new();
-    resp.into_reader()
-        .take(proxy::BODY_CAP)
-        .read_to_end(&mut out)
-        .ok()?;
-    Some(Relayed {
-        status,
-        headers,
-        body: out,
-    })
-}
+/// Request headers passed on: conditional requests and resuming only work if
+/// the server that owns the file gets to see them.
+pub const FORWARDED_REQUEST_HEADERS: &[&str] = &[
+    "Range",
+    "If-Range",
+    "If-None-Match",
+    "If-Modified-Since",
+];
 
 /// Read and decrypt the stored config for this session's key.
 pub fn load_config(dir: &std::path::Path, key: &[u8; 32]) -> Result<Option<Value>, String> {

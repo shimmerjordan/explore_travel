@@ -3,7 +3,7 @@ name: 测试
 # ════════════════════════════════════════════════════════════════════════
 # 全仓库唯一的测试定义：三种语言的门禁一次跑完。
 #
-#   · Flutter —— analyze --fatal-infos + 全量 flutter test（约 500 个）
+#   · Flutter —— analyze --fatal-infos + 全量 flutter test
 #                + build web --release（dart2js 编译门禁，见下面那步的注释）
 #   · Node    —— backends/ 的排行榜与组队中继（规范化 JSON、Ed25519 验签、限流）
 #   · Rust    —— web-front/ 的 SSRF 谓词、Argon2 域分离、密文信封、路径穿越
@@ -104,8 +104,13 @@ jobs:
       #
       # 只编不留产物：真正要发布的两份产物 base-href 不同，各自在 build.yml 的
       # image / site job 里重新编（`/` 与 `/app/`），这里编的那份用不上。
-      - name: Flutter · build web（dart2js 编译门禁）
-        run: flutter build web --release
+      #
+      # 顺带打包一遍：打包脚本要改编译产物里的几处引用，换了 Flutter 版本对不上时
+      # 在这里就报错，不用等到发版。
+      - name: Flutter · build web（dart2js 编译门禁）+ 打包
+        run: |
+          flutter build web --release --no-web-resources-cdn
+          node web-front/scripts/pack-web.mjs build/web "$RUNNER_TEMP/web"
 
       # Rust 放最后：ring 与 argon2 要现编，冷缓存下是这里最慢的一步。
       - name: Rust · web-front 单元测试

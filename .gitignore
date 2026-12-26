@@ -94,3 +94,7 @@ desktop.ini
 # must not break the image build (the server serves a setup page instead).
 /web-front/web-dist/*
 !/web-front/web-dist/.gitkeep
+
+# 同一次发版的安卓安装包和更新清单，道理同上。
+/web-front/app-dist/*
+!/web-front/app-dist/.gitkeep

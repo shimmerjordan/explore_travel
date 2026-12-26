@@ -27,10 +27,6 @@ services:
       # 分桶等于没有限流。直接暴露端口时 EJ_TRUST_PROXY 保持 0。
       EJ_TRUST_PROXY: "${EJ_TRUST_PROXY:-0}"
       TRUST_PROXY: "${TRUST_PROXY:-1}"
-      # 读代理（给私有图床 / 不带 CORS 的站点用），默认关。
-      EJ_PROXY_ENABLED: "${EJ_PROXY_ENABLED:-false}"
-      EJ_PROXY_ALLOW_HOSTS: "${EJ_PROXY_ALLOW_HOSTS:-}"
-      EJ_WORKERS: "${EJ_WORKERS:-8}"
       # 排行榜写入 / 组队中继的令牌，留空 = 不鉴权（仅限内网自用）。
       LB_WRITE_TOKEN: "${LB_WRITE_TOKEN:-}"
       GROUP_TOKEN: "${GROUP_TOKEN:-}"

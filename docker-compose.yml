@@ -1,5 +1,5 @@
 # explore_journal 自托管：一个容器同时提供
-#   · web-front（只读展示版 + 零知识配置保险箱 + WebDAV 只读代理）→ 48080
+#   · web-front（只读展示版 + 加密保管的设置 + WebDAV 只读代理）→ 48080
 #   · ej-backend（社区排行榜 + 组队中继）                        → 48081
 #
 #   docker compose up -d --build
@@ -40,9 +40,6 @@ services:
       - "${EJ_DATA_PATH:-ejdata}:/data"
     environment:
       # ── web-front ────────────────────────────────────────────────────────
-      # 读代理（给私有图床 / 不带 CORS 的站点用），默认关。
-      EJ_PROXY_ENABLED: "${EJ_PROXY_ENABLED:-false}"
-      EJ_PROXY_ALLOW_HOSTS: "${EJ_PROXY_ALLOW_HOSTS:-}"
       EJ_TOKEN_TTL_SECS: "${EJ_TOKEN_TTL_SECS:-3600}"
       # 经 frp / Cloudflare / 任何反代暴露时**必须**设为 1，否则所有访客共享同一
       # 个限流桶（限流按客户端 IP 分桶，不开这个的话看到的 IP 永远是反代自己）。
@@ -54,9 +51,6 @@ services:
       # 指标采样间隔（秒，上限 86400）。落盘每 10 个采样点一次，调小它会让机械盘
       # 更频繁地转。
       EJ_METRICS_INTERVAL_SECS: "${EJ_METRICS_INTERVAL_SECS:-60}"
-      # 工作线程数。服务是 thread-per-request 的，见 web-front/README 的威胁模型
-      # 一节：无论调多大都要置于带读写超时的反代之后。
-      EJ_WORKERS: "${EJ_WORKERS:-8}"
       # ── ej-backend ───────────────────────────────────────────────────────
       # 同上：经反代暴露就得开，否则限流按反代的 IP 分桶等于没有限流。
       TRUST_PROXY: "${TRUST_PROXY:-1}"

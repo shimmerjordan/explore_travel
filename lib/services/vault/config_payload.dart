@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../../core/prefs.dart';
+import '../../core/settings_file.dart';
 import '../backup/backup_service.dart' show kVaultSecretKeys;
 
 /// The roaming settings config: the subset of [AppSettings] needed to reach the
@@ -38,65 +39,26 @@ import '../backup/backup_service.dart' show kVaultSecretKeys;
 class ConfigPayload {
   /// Schema version of the payload. Bumped when key names change.
   ///
-  /// [applyTo] does not migrate anything (there is only one version so far) —
-  /// what it does do is LOG when the remote stamp is newer than this constant,
-  /// so "the web build ignored half my config" leaves a breadcrumb instead of
-  /// being silent. Actual migrations go in [applyTo] when v2 exists.
+  /// [applyTo] only logs when the remote stamp is newer; there is nothing to
+  /// migrate while v1 is the only version.
   static const schemaVersion = 1;
 
-  /// Credentials the backup scrubber covers but that deliberately do NOT roam.
+  /// 备份时要藏好、但不必交给网页的密码。
   ///
-  /// [kVaultSecretKeys] answers "would leaking this hurt?", which is the right
-  /// question for a backup file. It is NOT the same question as "does another
-  /// device need this?", and these keys are where the two answers diverge: the
-  /// speech and music credentials are consumed only by the AI-companion voice
-  /// link and the music player, both phone-only features. The read-only web
-  /// client never calls either, so uploading them buys nothing and widens the
-  /// blast radius of a cracked admin password.
-  ///
-  /// They rode along until now purely because the payload was defined as
-  /// `scrubber-set ∪ locators` — an inheritance, not a decision.
-  ///
-  /// The companion locators (`sttBaseUrl`, `ttsEngine`, `ttsVoice`,
-  /// `volcTtsAppId`, `musicApiBase`, …) are absent from [locatorKeys] for the
-  /// same reason, which is why roaming the keys alone was useless anyway: a
-  /// second device got a key with no endpoint, model, or voice to use it
-  /// against. If multi-device voice is ever wanted, both halves move together.
+  /// [kVaultSecretKeys] 回答的是「泄露了要不要紧」，这里问的是「别的设备用不用得上」：
+  /// 语音、组队只在手机和车机上跑，网页用不到，传上去只会让管理员密码一旦失守丢得更多。
+  /// 同一批功能的地址、音色也因此不在 [locatorKeys] 里。
   static const deviceOnlySecretKeys = <String>{
     'sttApiKey',
     'ttsApiKey',
     'volcTtsToken',
-    // Group / P2P networking. `group_service_stub.dart` is what the web build
-    // gets — there is no relay, no frp tunnel and no P2P on that platform, so
-    // these could only ever sit unused in the browser's memory.
     'relayToken',
-    // The sync-blob encryption key. Roaming it would be circular (the payload it
-    // protects is what would carry it), and the web console has no use for it.
+    // 给同步里的密码加密用的口令，跟着密文一起走就白加密了。
     'syncCredentialsPassphrase',
   };
 
-  /// Config keys whose [AppSettings] field is a `Map`, not a `String`.
-  ///
-  /// Every other key in [kConfigPayloadKeys] is string-typed — [applyTo] uses
-  /// that split to reject a value of the wrong shape before
-  /// `AppSettings.fromJson` hard-casts it. A test walks the whole key set with
-  /// deliberately wrong types, so adding a non-string key without listing it
-  /// here fails the suite rather than shipping a crash.
-  ///
-  /// Empty today: `musicCredentials` was the only Map-typed roaming key and it
-  /// now stays on the device (see [deviceOnlySecretKeys]). The mechanism stays
-  /// because the failure it prevents is a hard crash on the receiving device,
-  /// and the next Map-typed field to roam must not have to rediscover that.
-  static const mapKeys = <String>{};
-
-  /// Non-secret config without which the secrets are unusable.
-  ///
-  /// Note what is NOT here but still roams: the map provider API keys
-  /// (`amapApiKey` / `googleMapKey`). They are credentials, so they live in
-  /// `kVaultSecretKeys` and reach the payload through the union — and they have
-  /// to reach it, because the web build renders the same maps, journals and
-  /// location pickers the phone does. That is the difference from the group /
-  /// P2P tokens above: those have no consumer in the browser at all.
+  /// 不是密码、但少了它密码就用不上的那些：地址、仓库名、选的是哪家。高德密钥不在这里，它
+  /// 算密码，从 [kVaultSecretKeys] 那边带上：网页一样要搜地名。
   static const locatorKeys = <String>{
     // WebDAV
     'webdavUrl', 'webdavUser',
@@ -113,8 +75,7 @@ class ConfigPayload {
     'customDisplayUrlTemplate', 'customDeleteUrlTemplate',
     // AI
     'aiBaseUrl', 'aiModel',
-    // Leaderboard server / repo (public, non-key)
-    'leaderboardRepoOwner', 'leaderboardRepoName', 'leaderboardRepoBranch',
+    // Leaderboard server (public, non-key)
     'leaderboardServerUrl',
     // Which transport the web/other device should drive.
     'syncBackend',
@@ -146,50 +107,33 @@ class ConfigPayload {
   Map<String, dynamic> toJson() => fields;
   factory ConfigPayload.fromJson(Map<String, dynamic> j) => ConfigPayload(j);
 
-  /// Overlay this payload onto [current], returning a new [AppSettings].
+  /// 把服务器上存的那份并进 [current]。空的不算数；认不出的字段、类型不对的值都跳过，
+  /// 一个坏字段不能让人登录不进来。
   ///
-  /// Skips null / empty values so a config that lacks a field (or an empty
-  /// remote value) never clobbers a locally-set secret — local-first. Only the
-  /// keys in [kConfigPayloadKeys] are ever touched; everything else in
-  /// [current] is preserved.
-  ///
-  /// **Also skips values of the wrong TYPE.** The console stores whatever JSON
-  /// object it is given (`PUT /api/config` only checks that it *is* an object),
-  /// so one hand-edited or half-corrupted field — `"musicCredentials": "oops"`,
-  /// `"webdavUrl": 7` — used to reach `AppSettings.fromJson`'s hard casts and
-  /// throw. That throw landed on the login path with a valid session already
-  /// established, which locked the web client out permanently with a Dart type
-  /// error on screen and no client-side way to repair the stored config. A
-  /// malformed field is now dropped (with a log line) and everything else
-  /// still applies.
-  AppSettings applyTo(AppSettings current) {
+  /// [touched] 给发布配置的那台设备用，是用户在它上面改过的几项：填过的、选过的都不动，只补
+  /// 空着的和还是出厂那样的。不然在手机上刚换的密钥，一登录就被服务器上的旧值换掉，接着又
+  /// 原样传回去，两边都只剩旧的；反过来，新装的手机也不能拿出厂设置把服务器上配好的换掉。
+  AppSettings applyTo(AppSettings current, {Set<String>? touched}) {
     if (schema > schemaVersion) {
       debugPrint('[ConfigPayload] 远端配置 schema v$schema 高于本端已知的 '
           'v$schemaVersion：本端只会应用它认得的字段，其余原样保留在服务端');
     }
     final m = current.toJson();
-    fields.forEach((k, v) {
-      if (k == '_schema') return;
-      if (!kConfigPayloadKeys.contains(k)) return; // ignore unknown/stale keys
-      if (v == null) return;
-      if (!_typeMatches(k, v)) {
-        debugPrint('[ConfigPayload] 跳过 $k：远端值类型 ${v.runtimeType} 与本端字段不符');
-        return;
+    bool keep(String k) =>
+        touched != null &&
+        (m[k] ?? '') != '' &&
+        (touched.contains(k) || m[k] != factorySettings[k]);
+    for (final k in kConfigPayloadKeys) {
+      final v = fields[k];
+      if (v is! String) {
+        if (v != null) {
+          debugPrint('[ConfigPayload] 跳过 $k：远端值类型 ${v.runtimeType} 与本端字段不符');
+        }
+        continue;
       }
-      if (v is String && v.isEmpty) return;
-      if (v is Map && v.isEmpty) return;
+      if (v.isEmpty || keep(k)) continue;
       m[k] = v;
-    });
-    return AppSettings.fromJson(m);
-  }
-
-  /// Whether [v] is shaped like the [AppSettings] field named [key].
-  static bool _typeMatches(String key, Object v) {
-    if (mapKeys.contains(key)) {
-      // `fromJson` does `(v as Map?)?.map((k, _) => MapEntry(k as String, ...))`
-      // — a non-String key throws just as loudly as a non-Map value.
-      return v is Map && v.keys.every((k) => k is String);
     }
-    return v is String;
+    return AppSettings.fromJson(m);
   }
 }

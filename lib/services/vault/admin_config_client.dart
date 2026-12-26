@@ -201,7 +201,7 @@ class HttpAdminConfigClient implements AdminConfigClient {
     // before it gets here (see validateLoginInput), so this is the backstop —
     // typed, not matched on the wording.
     if (err is ArgumentError) {
-      return '后端地址无效：${err.message ?? err}';
+      return '服务器地址无效：${err.message ?? err}';
     }
     if (err is CleartextRefusedError) {
       return '出于安全考虑，拒绝以明文 HTTP 连接公网主机「${err.host}」。'

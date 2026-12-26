@@ -35,30 +35,37 @@ const SECRET_KEYS: &[&str] = &[
     "githubPat",
     "githubPrivatePat",
     "customAuthHeader",
-    "leaderboardRepoPat",
     "leaderboardServerToken",
     "oneDriveRefreshToken",
-    "musicCredentials",
     "sttApiKey",
     "ttsApiKey",
     "volcTtsToken",
-    // Group / P2P networking credentials -- replayable by anyone holding them.
-    "frpToken",
-    "frpDashboardPass",
+    // Replayable by anyone holding it.
     "relayToken",
-    // Map provider API keys. Metered against the owner's account, so a leaked
-    // one is someone else's quota being spent. These DO roam (the web build
-    // renders the same maps), which is exactly why scrubbing them here matters:
-    // they are the only credentials in this list that a normal config actually
-    // carries to the browser.
+    // Map provider API key. Metered against the owner's account, so a leaked
+    // one is someone else's quota being spent. It DOES roam (the web build
+    // renders the same maps), which is exactly why scrubbing it here matters.
     "amapApiKey",
-    "googleMapKey",
     // The key the phone's sync-side credential blob is encrypted with. It never
     // roams to this server, but a config stored before that exclusion existed
     // could still carry it, and it is the one value that would unlock all the
     // others.
     "syncCredentialsPassphrase",
 ];
+
+/// Credentials the app no longer has a use for. A config pushed by an older
+/// build can still carry them, so the scrubbed export must still know them.
+const RETIRED_SECRET_KEYS: &[&str] = &[
+    "frpToken",
+    "frpDashboardPass",
+    "leaderboardRepoPat",
+    "musicCredentials",
+    "googleMapKey",
+];
+
+fn is_secret(key: &str) -> bool {
+    SECRET_KEYS.contains(&key) || RETIRED_SECRET_KEYS.contains(&key)
+}
 
 /// Replace every credential value with `null`, at any depth.
 ///
@@ -71,7 +78,7 @@ pub fn scrub(v: &mut Value) {
     match v {
         Value::Object(map) => {
             for (k, val) in map.iter_mut() {
-                if SECRET_KEYS.contains(&k.as_str()) {
+                if is_secret(k) {
                     *val = Value::Null;
                 } else {
                     scrub(val);
@@ -327,12 +334,10 @@ mod tests {
             .flat_map(|l| l.split('\'').skip(1).step_by(2))
             .collect();
         dart.sort_unstable();
-        let mut rust: Vec<&str> = SECRET_KEYS.to_vec();
-        rust.sort_unstable();
 
         assert!(!dart.is_empty(), "parsed nothing from the Dart literal");
-        let only_dart: Vec<_> = dart.iter().filter(|k| !rust.contains(k)).collect();
-        let only_rust: Vec<_> = rust.iter().filter(|k| !dart.contains(k)).collect();
+        let only_dart: Vec<_> = dart.iter().filter(|k| !is_secret(k)).collect();
+        let only_rust: Vec<_> = SECRET_KEYS.iter().filter(|k| !dart.contains(k)).collect();
         assert!(
             only_dart.is_empty(),
             "these credentials are scrubbed from backups but NOT from the server's \
@@ -341,7 +346,7 @@ mod tests {
         assert!(
             only_rust.is_empty(),
             "SECRET_KEYS names keys the Dart authority does not: {only_rust:?} \
-             (harmless today, but it means one side moved)"
+             -- if the app dropped them, move them to RETIRED_SECRET_KEYS"
         );
     }
 
@@ -355,12 +360,14 @@ mod tests {
             "githubPrivatePat",
             "oneDriveRefreshToken",
             "aiApiKey",
-            "leaderboardRepoPat",
             "leaderboardServerToken",
             "customAuthHeader",
             "p2pPassphrase",
         ] {
             assert!(SECRET_KEYS.contains(&k), "{k} missing from SECRET_KEYS");
         }
+        let mut old = json!({"leaderboardRepoPat": "x", "frpToken": "y", "nick": "z"});
+        scrub(&mut old);
+        assert_eq!(old, json!({"leaderboardRepoPat": null, "frpToken": null, "nick": "z"}));
     }
 }
