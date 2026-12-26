@@ -1,28 +1,30 @@
+import 'dart:async';
+
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
-import 'backends/joox_backend.dart';
-import 'backends/kuwo_backend.dart';
-import 'backends/music_backend.dart';
-import 'backends/netease_backend.dart';
+
 import '../security/http_guard.dart';
 
-/// Aggregator. Direct backends (netease, kuwo) are tried first; everything
-/// else falls back to the GD音乐台 proxy.
+@immutable
 class MusicTrack {
-  final String id;
-  final String name;
-  final String artist;
-  final String album;
-  final String source; // netease, tencent, kuwo...
-  final String? picId;
-  MusicTrack({
+  const MusicTrack({
     required this.id,
     required this.name,
     required this.artist,
     required this.album,
     required this.source,
-    this.picId,
   });
+
+  final String id;
+  final String name;
+  final String artist;
+  final String album;
+
+  /// 这首歌在哪个曲库里（netease、kuwo……）。编号只在自己的曲库里有意义，取播放
+  /// 地址时要一起带上。
+  final String source;
+
   factory MusicTrack.fromJson(Map<String, dynamic> j, String source) =>
       MusicTrack(
         id: j['id'].toString(),
@@ -32,148 +34,140 @@ class MusicTrack {
             : j['artist']?.toString() ?? '',
         album: j['album']?.toString() ?? '',
         source: source,
-        picId: j['pic_id']?.toString(),
       );
+
+  bool sameSong(MusicTrack o) => id == o.id && source == o.source;
 }
 
+/// 找歌、放歌，都走 GD 音乐台这一个接口。
 class MusicService {
+  MusicService(this.apiBase,
+      {Dio? dio, AudioPlayer Function() player = AudioPlayer.new})
+      : _dio = dio ??
+            guardedDio(BaseOptions(
+              connectTimeout: const Duration(seconds: 15),
+              receiveTimeout: const Duration(seconds: 15),
+            )),
+        _makePlayer = player;
+
   final String apiBase;
-  final Dio _dio = guardedDio();
-  final AudioPlayer player = AudioPlayer();
+  final Dio _dio;
+  final AudioPlayer Function() _makePlayer;
 
-  /// Per-source cookies / tokens looked up from settings. Forwarded to
-  /// direct backends. Updated by [setCredentials].
-  Map<String, String> _credentials = const {};
+  /// 用到才创建：组队时只是来问一句「在放歌吗」，不该为此占一个播放器。
+  AudioPlayer get player => _player ??= _makePlayer()
+    ..playbackEventStream.listen((_) => _changes.add(null), onError: (_) {})
+    ..processingStateStream.listen((s) {
+      if (s == ProcessingState.completed) {
+        next().catchError((Object e) => debugPrint('[音乐] 接着放失败: $e'));
+      }
+    });
+  AudioPlayer? _player;
 
-  MusicService(this.apiBase);
+  /// 换歌、播放、暂停、拖动、卡顿都会响一下。
+  Stream<void> get changes => _changes.stream;
+  final _changes = StreamController<void>.broadcast();
 
-  void setCredentials(Map<String, String> creds) {
-    _credentials = creds;
-  }
+  List<MusicTrack> _queue = const [];
+  int _at = 0;
+  String? _url;
 
-  /// Sources with a direct backend implementation. Everything else falls
-  /// back to the GD音乐台 proxy below. (GD itself is the only source that
-  /// intentionally goes through the proxy — when the user picks it
-  /// explicitly.)
-  static const _directSources = {'netease', 'kuwo', 'joox'};
+  /// 连着点了几首时只认最后点的那首：取地址有快有慢，先点的可能后回来。
+  int _turn = 0;
 
-  MusicBackend _backendFor(String source) => switch (source) {
-        'netease' => NeteaseBackend(cookie: _credentials['netease']),
-        'kuwo' => KuwoBackend(cookie: _credentials['kuwo']),
-        'joox' => JooxBackend(cookie: _credentials['joox']),
-        _ => throw StateError('no direct backend for $source'),
-      };
+  /// 正在放、暂停着、或者刚放完的这一首；停了是 null。
+  ({MusicTrack track, String url})? get current =>
+      _url == null ? null : (track: _queue[_at], url: _url!);
 
-  /// 'gd' is a UI-only alias for "GD音乐台 aggregator's default" — gdstudio
-  /// defaults to netease when no source is given, so we just drop the param.
-  String _gdSource(String source) =>
-      source == 'gd' ? 'netease' : source;
+  bool get isPlaying =>
+      current != null &&
+      player.playing &&
+      player.processingState != ProcessingState.completed;
 
-  Future<List<MusicTrack>> search(String keyword,
-      {String source = 'gd', int count = 20}) async {
-    // Direct-only: a source maps to exactly one backend. We deliberately
-    // do NOT silently fall back to GD on failure — that hides the real
-    // error and surprised users in the previous version. Pick another
-    // source manually if direct doesn't work.
-    if (_directSources.contains(source)) {
-      return _backendFor(source).search(keyword, count: count);
-    }
-    // source == 'gd' → proxy.
-    return _gdSearch(keyword, source: _gdSource(source), count: count);
-  }
+  bool get hasNext => _at + 1 < _queue.length;
 
-  Future<String?> resolveStreamUrl(MusicTrack t,
-      {String br = '320'}) async {
-    if (_directSources.contains(t.source)) {
-      return _backendFor(t.source).streamUrl(t, br: br);
-    }
-    return _gdResolveStreamUrl(t, br: br);
-  }
-
-  Future<String?> resolveCoverUrl(MusicTrack t, {int size = 300}) async {
-    if (_directSources.contains(t.source)) {
-      return _backendFor(t.source).coverUrl(t, size: size);
-    }
-    return _gdResolveCoverUrl(t, size: size);
-  }
-
-  // ─── GD studio proxy fallbacks ───────────────────────────────────
-
-  Future<List<MusicTrack>> _gdSearch(String keyword,
-      {required String source, int count = 20}) async {
-    final resp = await _dio.get(apiBase, queryParameters: {
+  Future<List<MusicTrack>> search(String keyword, {int count = 30}) async {
+    const source = 'netease';
+    final data = await _call({
       'types': 'search',
       'source': source,
       'name': keyword,
       'count': count,
     });
-    final data = resp.data;
-    if (data is List) {
-      return data
-          .whereType<Map<String, dynamic>>()
-          .map((j) => MusicTrack.fromJson(j, source))
-          .toList();
+    return [
+      if (data is List)
+        for (final j in data.whereType<Map<String, dynamic>>())
+          MusicTrack.fromJson(j, source)
+    ];
+  }
+
+  /// 没有版权、只给会员听的歌取不到地址，返回 null。
+  Future<String?> resolveStreamUrl(MusicTrack t) async {
+    final data = await _call(
+        {'types': 'url', 'source': t.source, 'id': t.id, 'br': '320'});
+    final url = data is Map ? data['url']?.toString() ?? '' : '';
+    return url.isEmpty ? null : url;
+  }
+
+  Future<Object?> _call(Map<String, Object> query) async =>
+      (await _dio.get<Object?>(apiBase, queryParameters: query)).data;
+
+  /// 从 [tracks] 的第 [index] 首放起，放完自动接下一首。取不到地址时返回 false，原来
+  /// 在放的不受影响。
+  ///
+  /// 地址轮到了才取：它过二十来分钟就失效，提前把一整列都取好，后面的也放不了。
+  Future<bool> play(List<MusicTrack> tracks, int index) async {
+    final turn = ++_turn;
+    final url = await resolveStreamUrl(tracks[index]);
+    if (turn != _turn) return true;
+    if (url == null) return false;
+    try {
+      await player.setUrl(url);
+    } catch (_) {
+      // 装到一半又点了别的，播放器会报一次「被打断」，那不算失败。
+      if (turn == _turn) rethrow;
     }
-    return [];
+    if (turn != _turn) return true;
+    _queue = tracks;
+    _at = index;
+    _url = url;
+    _changes.add(null);
+    // 它要等整首放完才返回，不能等。
+    player.play().ignore();
+    return true;
   }
 
-  Future<String?> _gdResolveStreamUrl(MusicTrack t, {String br = '320'}) async {
-    final resp = await _dio.get(apiBase, queryParameters: {
-      'types': 'url',
-      'source': t.source,
-      'id': t.id,
-      'br': br,
-    });
-    final data = resp.data;
-    if (data is Map && data['url'] != null) return data['url'].toString();
-    return null;
-  }
-
-  Future<String?> _gdResolveCoverUrl(MusicTrack t, {int size = 300}) async {
-    if (t.picId == null) return null;
-    final resp = await _dio.get(apiBase, queryParameters: {
-      'types': 'pic',
-      'source': t.source,
-      'id': t.picId,
-      'size': size,
-    });
-    final data = resp.data;
-    if (data is Map && data['url'] != null) return data['url'].toString();
-    return null;
-  }
-
-  Future<void> play(MusicTrack t) async {
-    final url = await resolveStreamUrl(t);
-    if (url == null) return;
-    await player.setUrl(url);
-    await player.play();
-  }
-
-  /// Resolve every track's stream URL and play them sequentially via
-  /// just_audio's [ConcatenatingAudioSource]. Skips tracks whose URL the
-  /// gdstudio backend refuses (some tracks are region-locked or have a dead
-  /// link upstream). Returns how many actually got queued.
-  Future<int> playAll(List<MusicTrack> tracks) async {
-    if (tracks.isEmpty) return 0;
-    final sources = <AudioSource>[];
-    for (final t in tracks) {
-      try {
-        final url = await resolveStreamUrl(t);
-        if (url == null) continue;
-        sources.add(AudioSource.uri(
-          Uri.parse(url),
-          tag: {'name': t.name, 'artist': t.artist, 'id': t.id},
-        ));
-      } catch (_) {}
+  /// 接着放后面的，放不了的跳过；后面没有能放的就停在这首。
+  Future<void> next() async {
+    final queue = _queue;
+    for (var i = _at + 1; i < queue.length; i++) {
+      if (await play(queue, i)) return;
     }
-    if (sources.isEmpty) return 0;
-    await player
-        .setAudioSource(ConcatenatingAudioSource(children: sources));
-    await player.play();
-    return sources.length;
   }
 
-  Future<void> stop() => player.stop();
   Future<void> pause() => player.pause();
-  Future<void> resume() => player.play();
+
+  Future<void> resume() async {
+    if (player.processingState == ProcessingState.completed) {
+      // 刚放完一首、下一首没接上（多半是断了网），这时候再点就是想接着听。
+      if (hasNext) return next();
+      await player.seek(Duration.zero);
+    }
+    player.play().ignore();
+  }
+
+  Future<void> stop() async {
+    _turn++;
+    _queue = const [];
+    _at = 0;
+    _url = null;
+    _changes.add(null);
+    await _player?.stop();
+  }
+
+  void dispose() {
+    _turn++;
+    _player?.dispose();
+    _changes.close();
+  }
 }

@@ -60,16 +60,6 @@ dependencies:
   # Markdown rendering for AI trip recommendations (images + headings)
   flutter_markdown: ^0.7.4
 
-  # AES-ECB block cipher for the netease direct backend (linuxapi flavor).
-  # `cryptography` (already present) doesn't expose raw ECB without forced
-  # padding, so we use `encrypt` which wraps pointycastle and gives clean
-  # block-level access.
-  encrypt: ^5.0.3
-
-  # WebView for in-app login flows that scrape the user's session cookie
-  # back into AppSettings.musicCredentials. Used by the music sources page.
-  webview_flutter: ^4.10.0
-
   # P2P
   multicast_dns: ^0.3.2+6
   # WebRTC transport. Mobile-only in practice — on Linux/Web we expose a

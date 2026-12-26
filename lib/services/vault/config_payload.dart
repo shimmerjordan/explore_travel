@@ -66,7 +66,6 @@ class ConfigPayload {
     'sttApiKey',
     'ttsApiKey',
     'volcTtsToken',
-    'musicCredentials',
     // Group / P2P networking. `group_service_stub.dart` is what the web build
     // gets — there is no relay, no frp tunnel and no P2P on that platform, so
     // these could only ever sit unused in the browser's memory.

@@ -152,7 +152,7 @@ class _Thumb extends StatelessWidget {
         child: const Icon(Icons.image_outlined, size: 28),
       );
     }
-    return NativeFileImage(path: path);
+    return JournalImage(path, width: 72, height: 72);
   }
 }
 

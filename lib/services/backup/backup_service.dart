@@ -2369,8 +2369,6 @@ const kVaultSecretKeys = <String>{
   // OneDrive refresh token — a long-lived bearer-equivalent for the user's
   // whole drive (app folder); must never ride along in an exported backup.
   'oneDriveRefreshToken',
-  // Music cookies / OAuth tokens — also bearer-equivalents.
-  'musicCredentials',
   // AI 旅伴语音链路的独立凭据（留空时复用 aiApiKey，本身已在上面）。
   'sttApiKey',
   'ttsApiKey',

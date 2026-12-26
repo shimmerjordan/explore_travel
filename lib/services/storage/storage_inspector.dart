@@ -5,8 +5,11 @@ import 'dart:isolate';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/journal_content.dart';
 import '../../data/db/database.dart';
+import '../imghost/upload_queue.dart';
 import '../map/cached_tile_provider.dart';
+import '../media/journal_draft.dart';
 
 /// One measured bucket of on-disk data: total bytes + file count.
 class StorageSlice {
@@ -30,14 +33,14 @@ class StorageReport {
   final StorageSlice db;
   final DbCounts dbCounts;
 
-  /// Media files referenced by journal entries and AI chat messages. These
-  /// mostly live in the cache dir (image_picker output) but are NOT cache:
-  /// deleting them destroys journal photos, so they are counted separately
-  /// and excluded from every cleanup sweep.
+  /// 手账照片（`<docs>/journal_media` 全部）和旅伴聊天里的图（多在缓存目录，但不是缓存）。
   final StorageSlice photos;
 
-  /// Referenced media paths whose file no longer exists on disk.
-  final int photosMissing;
+  /// 手账或聊天里提到、但这台设备上没有的照片。
+  final int photosElsewhere;
+
+  /// [photos] 里没有任何手账在用、而且放了 [StorageInspector.unusedPhotoAge] 以上的。
+  final StorageSlice unusedPhotos;
 
   /// Map tile cache (`<cache>/explore_map_tiles`).
   final StorageSlice tiles;
@@ -52,6 +55,7 @@ class StorageReport {
 
   /// Cleanable temp files: everything else under the cache dir that is not
   /// a referenced photo, not the tile cache, and older than [tempGraceMs].
+  /// 旧版导出的视频和图片（[_exportsDir]）也算在这里。
   final StorageSlice temp;
 
   /// Temp files skipped because they were modified within the grace window
@@ -66,7 +70,8 @@ class StorageReport {
     required this.db,
     required this.dbCounts,
     required this.photos,
-    required this.photosMissing,
+    required this.photosElsewhere,
+    required this.unusedPhotos,
     required this.tiles,
     required this.ai,
     required this.aiSessions,
@@ -90,23 +95,27 @@ class StorageReport {
 /// Scans the app's private storage into named buckets and performs the
 /// cleanup actions the storage settings screen offers.
 ///
-/// Safety invariant: no action here may touch user data — journal photos
-/// (even though they sit in the cache dir), the database, the pending track
+/// Safety invariant: no action here may touch user data — photos still in use
+/// (even those that sit in the cache dir), the database, the pending track
 /// buffer and leaderboard records are only ever measured, never deleted.
 class StorageInspector {
   final AppDb _db;
-  StorageInspector(this._db);
+  final UploadQueue _uploads;
+  StorageInspector(this._db, this._uploads);
 
   /// Files modified more recently than this are never swept as temp: a photo
   /// picked but not yet saved, or a TTS clip mid-playback, looks exactly like
   /// an orphan until its message/journal is committed.
   static const tempGraceMs = 60 * 60 * 1000;
 
+  /// 手账删掉、照片从手账里拿掉之后还留这么久：删错了重新导入备份，照片还在。
+  static const unusedPhotoAge = Duration(days: 7);
+
   Future<StorageReport> scan() async {
     final paths = await _paths();
     final refs = await _referencedMedia(paths.docs);
     final counts = await _dbCounts();
-    final ai = await _aiStats(paths.docs);
+    final ai = await _readAiHistory(paths.docs);
 
     // Pure dart:io from here on — off the UI isolate, the tile cache alone
     // can hold tens of thousands of files.
@@ -116,11 +125,12 @@ class StorageInspector {
       db: r.db,
       dbCounts: counts,
       photos: r.photos,
-      photosMissing: r.photosMissing,
+      photosElsewhere: r.photosElsewhere,
+      unusedPhotos: r.unusedPhotos,
       tiles: r.tiles,
       ai: r.ai,
-      aiSessions: ai.$1,
-      aiMessages: ai.$2,
+      aiSessions: ai?.sessions ?? 0,
+      aiMessages: ai?.messages ?? 0,
       regions: r.regions,
       temp: r.temp,
       tempSkippedRecent: r.tempSkippedRecent,
@@ -151,8 +161,23 @@ class StorageInspector {
   /// classification as [scan], so the number shown is the number freed.
   Future<int> cleanTemp() async {
     final paths = await _paths();
-    final refs = await _referencedMedia(paths.docs);
+    final refs = await _referencedMedia(paths.docs, deleting: true);
     return Isolate.run(() => _sweepTemp(paths, refs, delete: true).bytes);
+  }
+
+  /// 删掉没有手账在用的照片，与 [scan] 用同一个判断，看到多少就释放多少。
+  Future<int> cleanUnusedPhotos() async {
+    final paths = await _paths();
+    final refs = await _referencedMedia(paths.docs, deleting: true);
+    return Isolate.run(() {
+      var freed = 0;
+      for (final f in _unusedPhotos(paths.docs, refs)) {
+        final size = f.lengthSync();
+        f.deleteSync();
+        freed += size;
+      }
+      return freed;
+    });
   }
 
   /// Delete downloaded admin-region boundaries; they re-download on demand.
@@ -202,61 +227,55 @@ class StorageInspector {
     );
   }
 
-  /// Absolute paths of every media file referenced by journals or the AI
-  /// companion history — the do-not-touch set for cache sweeps. mediaPaths
-  /// can also hold image-host URLs (https://...); those are remote, not
-  /// local files, so they belong in neither the photo bucket nor "missing".
-  Future<Set<String>> _referencedMedia(String docs) async {
-    final refs = <String>{};
+  /// 还有人用的本机照片，任何清理都不能碰：手账的照片栏和正文、没写完的草稿、旅伴聊天，
+  /// 以及已经传到图床、手账里换成了网址的那些图的原图（图床上只有缩小版）。
+  ///
+  /// [deleting]：聊天记录读不出来时不许往下删，否则聊天里的图会被当成没人用的。
+  Future<Set<String>> _referencedMedia(String docs,
+      {bool deleting = false}) async {
+    final used = <String>{};
     final rows = await _db
-        .customSelect('SELECT media_paths AS m FROM journal_entries')
+        .customSelect('SELECT media_paths AS m, rich_content AS r '
+            'FROM journal_entries')
         .get();
     for (final row in rows) {
-      for (final path in row.read<String>('m').split('\n')) {
-        if (path.startsWith('/')) refs.add(path);
-      }
+      used.addAll(journalImages(row.read('m'), row.read('r')));
     }
-    final (_, _, images) = await _readAiHistory(docs);
-    refs.addAll(images.where((p) => p.startsWith('/')));
-    return refs;
+    used.addAll(await JournalDraft.images());
+    for (final r in await _uploads.records()) {
+      if (used.contains(r.remoteUrl)) used.add(r.localPath);
+    }
+    final history = await _readAiHistory(docs);
+    if (history == null && deleting) {
+      throw StateError('旅伴的聊天记录读不出来，里面的照片认不全，先不清理');
+    }
+    used.addAll(history?.images ?? const []);
+    return used.where((path) => path.startsWith('/')).toSet();
   }
 
-  Future<(int, int)> _aiStats(String docs) async {
-    final (sessions, messages, _) = await _readAiHistory(docs);
-    return (sessions, messages);
-  }
-
-  /// Parses the companion history file (v2 `{v,sessions:[...]}` or the
-  /// legacy v1 plain message list) into (sessions, messages, imagePaths).
-  Future<(int, int, List<String>)> _readAiHistory(String docs) async {
+  /// 旅伴的聊天记录文件（v2 `{v,sessions:[...]}`，或早先的消息列表）。读不出来返回 null。
+  Future<({int sessions, int messages, List<String> images})?> _readAiHistory(
+      String docs) async {
     final f = File(p.join(docs, 'ai_companion_history.json'));
+    if (!await f.exists()) return (sessions: 0, messages: 0, images: const <String>[]);
     try {
-      if (!await f.exists()) return (0, 0, const <String>[]);
       final j = jsonDecode(await f.readAsString());
-      final images = <String>[];
-      var sessions = 0;
-      var messages = 0;
-      void takeMessages(List msgs) {
-        messages += msgs.length;
-        for (final m in msgs) {
-          final img = (m as Map)['image'];
-          if (img is String && img.isNotEmpty) images.add(img);
-        }
-      }
-
-      if (j is Map && j['sessions'] is List) {
-        for (final s in j['sessions'] as List) {
-          sessions++;
-          final msgs = (s as Map)['messages'];
-          if (msgs is List) takeMessages(msgs);
-        }
-      } else if (j is List) {
-        sessions = 1;
-        takeMessages(j);
-      }
-      return (sessions, messages, images);
+      final sessions = j is Map ? j['sessions'] as List : [if (j is List) j];
+      final messages = [
+        for (final s in sessions)
+          ...(s is Map ? s['messages'] as List? ?? const [] : s as List)
+      ];
+      return (
+        sessions: sessions.length,
+        messages: messages.length,
+        images: [
+          for (final m in messages)
+            if ((m as Map)['image'] case final String src when src.isNotEmpty)
+              src,
+        ],
+      );
     } catch (_) {
-      return (0, 0, const <String>[]);
+      return null;
     }
   }
 
@@ -290,7 +309,8 @@ typedef _Paths = ({String support, String docs, String cache});
 class _ScanResult {
   StorageSlice db = StorageSlice.zero;
   StorageSlice photos = StorageSlice.zero;
-  int photosMissing = 0;
+  int photosElsewhere = 0;
+  StorageSlice unusedPhotos = StorageSlice.zero;
   StorageSlice tiles = StorageSlice.zero;
   StorageSlice ai = StorageSlice.zero;
   StorageSlice regions = StorageSlice.zero;
@@ -314,14 +334,19 @@ _ScanResult _scanDirs(_Paths paths, Set<String> refs) {
     }
   }
 
-  // Referenced photos: stat wherever they live (cache, docs, external).
+  // 不在 journal_media 里的照片在原处量；那个目录下面单独扫。
+  final photosPrefix = p.join(paths.docs, _photosDir);
   for (final path in refs) {
     final f = File(path);
+    if (File(p.join(photosPrefix, p.basename(path))).existsSync()) continue;
     if (f.existsSync()) {
       r.photos = add(r.photos, f.lengthSync());
     } else {
-      r.photosMissing++;
+      r.photosElsewhere++;
     }
+  }
+  for (final f in _unusedPhotos(paths.docs, refs)) {
+    r.unusedPhotos = add(r.unusedPhotos, f.lengthSync());
   }
 
   // Support dir: database files vs everything else (pending track buffer...).
@@ -349,9 +374,14 @@ _ScanResult _scanDirs(_Paths paths, Set<String> refs) {
     for (final e in docs.listSync(recursive: true, followLinks: false)) {
       if (e is! File) continue;
       if (p.isWithin(assetsPrefix, e.path)) continue;
-      if (refs.contains(e.path)) continue; // counted as photos already
+      if (p.isWithin(p.join(paths.docs, _exportsDir), e.path)) continue;
+      if (refs.contains(e.path) && !p.isWithin(photosPrefix, e.path)) {
+        continue; // counted as photos already
+      }
       if (p.basename(e.path) == 'ai_companion_history.json') {
         r.ai = add(r.ai, sizeOf(e));
+      } else if (p.isWithin(photosPrefix, e.path)) {
+        r.photos = add(r.photos, sizeOf(e));
       } else if (p.isWithin(regionsPrefix, e.path)) {
         r.regions = add(r.regions, sizeOf(e));
       } else {
@@ -375,17 +405,37 @@ _ScanResult _scanDirs(_Paths paths, Set<String> refs) {
   return r;
 }
 
+const _photosDir = 'journal_media';
+
+/// 旧版把导出的文件留在这里，从没清过，用户也打不开这个目录。
+const _exportsDir = 'exports';
+
+/// 没有手账在用、也放够了日子的照片。按文件名比对：手账里存的是绝对路径，换设备恢复之后
+/// 目录会变，文件名不会。
+List<File> _unusedPhotos(String docs, Set<String> refs) {
+  final dir = Directory(p.join(docs, _photosDir));
+  if (!dir.existsSync()) return const [];
+  final used = refs.map(p.basename).toSet();
+  final cutoff = DateTime.now().subtract(StorageInspector.unusedPhotoAge);
+  return [
+    for (final e in dir.listSync(followLinks: false))
+      if (e is File &&
+          !used.contains(p.basename(e.path)) &&
+          e.lastModifiedSync().isBefore(cutoff))
+        e,
+  ];
+}
+
 /// Shared temp-file judgement for both the panel numbers (`delete: false`)
 /// and the actual cleanup (`delete: true`) — one code path, so what the user
 /// sees is what gets freed. Skips the tile cache subtree, every referenced
 /// photo, and files newer than [StorageInspector.tempGraceMs].
+/// 旧版的导出目录一并算上，见 [_exportsDir]。
 ({int bytes, int count, int skippedRecent}) _sweepTemp(
   _Paths paths,
   Set<String> refs, {
   required bool delete,
 }) {
-  final cache = Directory(paths.cache);
-  if (!cache.existsSync()) return (bytes: 0, count: 0, skippedRecent: 0);
   final tilesPrefix = p.join(paths.cache, 'explore_map_tiles');
   final cutoff = DateTime.now()
       .subtract(const Duration(milliseconds: StorageInspector.tempGraceMs));
@@ -393,7 +443,11 @@ _ScanResult _scanDirs(_Paths paths, Set<String> refs) {
   var count = 0;
   var skippedRecent = 0;
 
-  for (final e in cache.listSync(recursive: true, followLinks: false)) {
+  for (final e in [
+    for (final dir in [paths.cache, p.join(paths.docs, _exportsDir)])
+      if (Directory(dir).existsSync())
+        ...Directory(dir).listSync(recursive: true, followLinks: false),
+  ]) {
     if (e is! File) continue;
     if (e.path == tilesPrefix || p.isWithin(tilesPrefix, e.path)) continue;
     if (refs.contains(e.path)) continue;

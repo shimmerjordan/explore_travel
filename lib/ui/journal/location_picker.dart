@@ -7,10 +7,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../../app/providers.dart';
+import '../../core/app_version.dart';
 import '../../services/geo/coord_converter.dart';
 import '../../services/map/tile_providers.dart';
 import '../../services/security/http_guard.dart';
 import '../common/failure.dart';
+import '../common/location_help.dart';
 
 /// 全屏地图选点：拖动地图把中心针对准位置，或搜索地名跳过去。
 /// 返回 **WGS-84** 坐标（内部按底图 provider 做 GCJ-02 换算），取消返回 null。
@@ -87,8 +89,6 @@ class _LocationPickerScreenState extends ConsumerState<_LocationPickerScreen> {
         buildTileLayer(
           provider: s.mapProvider,
           style: s.mapStyle,
-          amapKey: s.amapApiKey,
-          googleKey: s.googleMapKey,
           customOsmUrl: s.customOsmTileUrl,
           ovitalUrl: s.ovitalTileUrl,
         ),
@@ -191,7 +191,7 @@ class _LocationPickerScreenState extends ConsumerState<_LocationPickerScreen> {
             'accept-language': 'zh-CN,zh',
           },
           options: Options(
-            headers: {'User-Agent': 'explore_journal/0.1 (personal app)'},
+            headers: {'User-Agent': 'explore_journal/$kAppVersion'},
             receiveTimeout: const Duration(seconds: 12),
           ),
         );
@@ -234,10 +234,12 @@ class _LocationPickerScreenState extends ConsumerState<_LocationPickerScreen> {
     final pin = ref.read(currentDisplayPositionProvider);
     ({double lat, double lng})? wgs = pin;
     if (wgs == null) {
-      final pos = await ref.read(locationServiceProvider).currentOnce();
-      if (pos != null) wgs = (lat: pos.latitude, lng: pos.longitude);
+      final location = ref.read(locationServiceProvider);
+      final pos = await location.currentOnce();
+      if (!mounted) return;
+      if (pos == null) return explainNoFix(context, location);
+      wgs = (lat: pos.latitude, lng: pos.longitude);
     }
-    if (wgs == null || !mounted) return;
     _mapCtrl.move(_toDisplay(wgs.lat, wgs.lng), 15.5);
     _centerVN.value = _mapCtrl.camera.center;
   }
@@ -304,7 +306,7 @@ class _LocationPickerScreenState extends ConsumerState<_LocationPickerScreen> {
                           textInputAction: TextInputAction.search,
                           onSubmitted: _search,
                           decoration: const InputDecoration(
-                            hintText: '搜地名 / POI，回车跳转',
+                            hintText: '搜地名或店名',
                             border: InputBorder.none,
                             isDense: true,
                           ),
@@ -373,7 +375,7 @@ class _LocationPickerScreenState extends ConsumerState<_LocationPickerScreen> {
                                   : Text(h.detail,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(fontSize: 11)),
+                                      style: const TextStyle(fontSize: 12)),
                               onTap: () => _jumpTo(h),
                             );
                           },
@@ -420,7 +422,7 @@ class _LocationPickerScreenState extends ConsumerState<_LocationPickerScreen> {
                                     ? '…'
                                     : '${wgs.lat.toStringAsFixed(5)}, ${wgs.lng.toStringAsFixed(5)}',
                                 style: TextStyle(
-                                    fontSize: 11,
+                                    fontSize: 12,
                                     fontFamily: 'monospace',
                                     color: cs.onSurfaceVariant),
                               ),

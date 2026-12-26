@@ -1,10 +1,9 @@
 import 'dart:convert';
-import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
-import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 import '../../core/prefs.dart';
+import '../../ui/common/failure.dart' show describeFailure;
 import '../security/http_guard.dart';
 
 class UploadResult {
@@ -22,7 +21,6 @@ class UploadResult {
 class UploadContext {
   final int journalId;
   final String level; // 'public' | 'private'
-  final String? travelerSlug;
   final String? continent;
   final String? country;
   final String? province;
@@ -31,7 +29,6 @@ class UploadContext {
   const UploadContext({
     required this.journalId,
     this.level = 'public',
-    this.travelerSlug,
     this.continent,
     this.country,
     this.province,
@@ -41,20 +38,59 @@ class UploadContext {
 }
 
 abstract class ImgHostBackend {
-  Future<UploadResult> upload(File file, {required UploadContext ctx});
+  /// [ext] 带点（`.jpg`）。
+  Future<UploadResult> upload(Uint8List bytes, String ext,
+      {required UploadContext ctx});
 
-  /// Best-effort: silently swallows 404 / not-implemented.
+  /// 已经不在了、或者这个图床不支持删除，都算成功；其余失败照抛，由调用方决定再试。
   Future<void> delete(String displayUrl, String deleteToken);
 }
 
 class NoopBackend implements ImgHostBackend {
   @override
-  Future<UploadResult> upload(File file, {required UploadContext ctx}) async {
-    throw StateError('图床未配置 (imgHostKind=none)');
+  Future<UploadResult> upload(Uint8List bytes, String ext,
+      {required UploadContext ctx}) async {
+    throw StateError('图床未配置');
   }
 
   @override
   Future<void> delete(String displayUrl, String deleteToken) async {}
+}
+
+/// 一张图一兆上下，五分钟还没传完就当断了，免得后面的照片一直排着。
+Dio _uploadDio() {
+  final dio = guardedDio();
+  dio.options
+    ..sendTimeout = const Duration(minutes: 5)
+    ..receiveTimeout = const Duration(minutes: 1);
+  return dio;
+}
+
+bool _gone(DioException e) => e.response?.statusCode == 404;
+
+/// 没传上去的原因，直接给人看。
+String whyNotUploaded(Object e) {
+  final reply = e is DioException ? e.response : null;
+  final said = _saidBy(reply?.data);
+  return switch (reply?.statusCode) {
+    401 || 403 => '图床拒绝了，检查访问令牌',
+    404 => '找不到这个地址或仓库，也可能是令牌没有权限',
+    413 || 422 when said == null => '图床不收这张照片',
+    final code? when code < 500 && said != null => '图床没收，说「$said」',
+    _ => describeFailure(e) ?? '图床没有收下',
+  };
+}
+
+/// 图床在回复里说的话。
+String? _saidBy(Object? reply) {
+  if (reply is! Map) return null;
+  final error = reply['error'];
+  final said = (error is Map ? error['message'] : error) ??
+      reply['message'] ??
+      reply['msg'];
+  if (said is! String || said.trim().isEmpty) return null;
+  final text = said.trim().replaceAll(RegExp(r'\s+'), ' ');
+  return text.length > 80 ? '${text.substring(0, 80)}…' : text;
 }
 
 String _sanitize(String s, {String fallback = 'x'}) {
@@ -74,6 +110,19 @@ String _sanitize(String s, {String fallback = 'x'}) {
   return s2.isEmpty ? fallback : s2;
 }
 
+/// 私有仓里的图记成 `gh-private://<owner>/<repo>@<branch>/<path>`，这里给出真正的下载地址
+/// （要带访问令牌）；不是这种地址返回 null。
+///
+/// 走接口域名而不是 raw 域名：国内能传上去的网络就能取回来，网页端也只有它允许带令牌。
+String? privateImageUrl(String src) {
+  final m = RegExp(r'^gh-private://([^/]+)/([^/@]+)@([^/]+)/(.+)$')
+      .firstMatch(src);
+  return m == null
+      ? null
+      : 'https://api.github.com/repos/${m[1]}/${m[2]}/contents/${m[4]}'
+          '?ref=${m[3]}';
+}
+
 /// Uploads via GitHub Contents API (no CI involved). The file lands in a
 /// public repo at `{prefix}/{yyyy}/{mm}/{journalId}/{uuid}.{ext}` and we
 /// hand back a jsDelivr/Statically URL by substituting into the user's
@@ -85,7 +134,7 @@ class GithubBackend implements ImgHostBackend {
   final String branch;
   final String pathPrefix;
   final String cdnTemplate;
-  final Dio _dio = guardedDio();
+  final Dio _dio = _uploadDio();
 
   GithubBackend({
     required this.pat,
@@ -97,18 +146,16 @@ class GithubBackend implements ImgHostBackend {
     this.isPrivate = false,
   });
 
-  String _buildPath(File file, UploadContext ctx) {
+  String _buildPath(String ext, UploadContext ctx) {
     final now = DateTime.now();
     final yyyy = now.year.toString();
     final mm = now.month.toString().padLeft(2, '0');
-    final ext = p.extension(file.path).toLowerCase();
     final id = const Uuid().v4().substring(0, 8);
     final prefix =
         pathPrefix.isEmpty ? '' : '${pathPrefix.replaceAll(RegExp(r'/+$'), '')}/';
-    // Hierarchy: prefix / traveler / yyyy / mm / continent / country /
+    // Hierarchy: prefix / self / yyyy / mm / continent / country /
     // <title-journalId> / <uuid>.ext. Title gets the journal id appended so
     // two entries with the same name don't collide.
-    final traveler = _sanitize(ctx.travelerSlug ?? 'self', fallback: 'self');
     final continent =
         _sanitize(ctx.continent ?? 'unknown', fallback: 'unknown');
     final country = _sanitize(ctx.country ?? 'unknown', fallback: 'unknown');
@@ -125,7 +172,8 @@ class GithubBackend implements ImgHostBackend {
       if (province.isNotEmpty) province,
       if (city.isNotEmpty) city,
     ].join('/');
-    return '$prefix$traveler/$yyyy/$mm/$regionParts/$titleDir/$id$ext';
+    // `self` 没有别的意思，留着它，新照片才和早先传的放在一处。
+    return '${prefix}self/$yyyy/$mm/$regionParts/$titleDir/$id$ext';
   }
 
   String _cdnUrlFor(String path) => cdnTemplate
@@ -139,9 +187,9 @@ class GithubBackend implements ImgHostBackend {
   final bool isPrivate;
 
   @override
-  Future<UploadResult> upload(File file, {required UploadContext ctx}) async {
-    final path = _buildPath(file, ctx);
-    final bytes = await file.readAsBytes();
+  Future<UploadResult> upload(Uint8List bytes, String ext,
+      {required UploadContext ctx}) async {
+    final path = _buildPath(ext, ctx);
     final url = 'https://api.github.com/repos/$owner/$repo/contents/$path';
     final resp = await _dio.put(
       url,
@@ -171,56 +219,48 @@ class GithubBackend implements ImgHostBackend {
 
   @override
   Future<void> delete(String displayUrl, String deleteToken) async {
+    final j = jsonDecode(deleteToken) as Map<String, dynamic>;
+    final url = 'https://api.github.com/repos/$owner/$repo/contents/${j['path']}';
+    final options = Options(headers: {
+      'Authorization': 'Bearer $pat',
+      'Accept': 'application/vnd.github+json',
+    });
     try {
-      final j = jsonDecode(deleteToken) as Map<String, dynamic>;
-      var path = j['path'] as String;
-      var sha = (j['sha'] as String?) ?? '';
+      var sha = j['sha'] as String? ?? '';
       if (sha.isEmpty) {
-        // Fall back: GET to look up current sha.
-        final resp = await _dio.get(
-          'https://api.github.com/repos/$owner/$repo/contents/$path',
-          options: Options(
-            headers: {
-              'Authorization': 'Bearer $pat',
-              'Accept': 'application/vnd.github+json',
-            },
-          ),
-          queryParameters: {'ref': branch},
-        );
-        sha = (resp.data['sha'] as String?) ?? '';
+        final resp = await _dio
+            .get(url, options: options, queryParameters: {'ref': branch});
+        sha = resp.data['sha'] as String? ?? '';
       }
-      if (sha.isEmpty) return;
-      await _dio.delete(
-        'https://api.github.com/repos/$owner/$repo/contents/$path',
-        options: Options(
-          headers: {
-            'Authorization': 'Bearer $pat',
-            'Accept': 'application/vnd.github+json',
-          },
-        ),
-        data: {
-          'message': 'delete $path',
-          'branch': branch,
-          'sha': sha,
-        },
-      );
-    } catch (e) {
-      debugPrint('[GithubBackend] delete failed: $e');
+      await _dio.delete(url, options: options, data: {
+        'message': 'delete ${j['path']}',
+        'branch': branch,
+        'sha': sha,
+      });
+    } on DioException catch (e) {
+      if (!_gone(e)) rethrow;
     }
   }
 }
 
-/// Generic custom-host backend driven by URL templates. Multipart POST,
-/// then JSON path extraction, then template substitution. Mirrors what
-/// Chevereto, EasyImage, Lsky, SM.MS etc. accept.
+/// 自己架的图床：照片用表单传上去，从回复里取出网址。各家的写法是对着源码核过的：
+///
+/// | 图床 | 照片放在 | 令牌放在 | 网址在 |
+/// |---|---|---|---|
+/// | 兰空 | `file` | `Authorization: Bearer …` | `data.links.url` |
+/// | EasyImage | `image` | 表单里的 `token` | `url` |
+/// | Chevereto | `source` | 表单里的 `key` | `image.url` |
+/// | Telegraph-Image | `file` | — | `0.src`，只有路径 |
 class CustomBackend implements ImgHostBackend {
   final String uploadUrl;
   final String fileField;
-  final String responseUrlPath; // e.g. "data.url"
+
+  /// 网址在回复里的哪一项，列表用序号。那里没有就挨个试 [_usualPlaces]。
+  final String responseUrlPath;
   final String displayUrlTemplate; // e.g. "{url}"
   final String deleteUrlTemplate; // empty = unsupported
   final String authHeader; // raw "Bearer xxx" or "Basic yyy" — empty for none
-  final Dio _dio = guardedDio();
+  final Dio _dio = _uploadDio();
 
   CustomBackend({
     required this.uploadUrl,
@@ -231,39 +271,76 @@ class CustomBackend implements ImgHostBackend {
     required this.authHeader,
   });
 
-  dynamic _extract(dynamic data, String jsonpath) {
-    if (jsonpath.isEmpty) return data;
-    dynamic cur = data;
-    for (final part in jsonpath.split('.')) {
-      if (cur is Map && cur.containsKey(part)) {
-        cur = cur[part];
-      } else {
-        return null;
-      }
+  /// 最后一个是整篇回复就是网址。
+  static const _usualPlaces = [
+    'data.url', 'data.links.url', 'image.url', 'url', '0.src', 'data.link', '', //
+  ];
+
+  static String? _textAt(Object? reply, String place) {
+    var at = reply;
+    for (final part in place.isEmpty ? const <String>[] : place.split('.')) {
+      final index = int.tryParse(part);
+      at = switch (at) {
+        Map() => at[part],
+        List() when index != null && index < at.length => at[index],
+        _ => null,
+      };
     }
-    return cur;
+    return at is String && at.trim().isNotEmpty ? at.trim() : null;
+  }
+
+  String? _urlIn(Object? reply) {
+    if (responseUrlPath.isNotEmpty) {
+      if (_textAt(reply, responseUrlPath) case final url?) return url;
+    }
+    for (final place in _usualPlaces) {
+      final url = _textAt(reply, place);
+      if (url != null && RegExp(r'^(https?:/)?/\S+$').hasMatch(url)) return url;
+    }
+    return null;
+  }
+
+  /// 有的图床把 JSON 标成网页发回来，那样不会自动解开。
+  static Object? _decoded(Object? reply) {
+    if (reply is! String) return reply;
+    try {
+      return jsonDecode(reply);
+    } on FormatException {
+      return reply;
+    }
   }
 
   @override
-  Future<UploadResult> upload(File file, {required UploadContext ctx}) async {
+  Future<UploadResult> upload(Uint8List bytes, String ext,
+      {required UploadContext ctx}) async {
     final headers = <String, dynamic>{};
     if (authHeader.isNotEmpty) headers['Authorization'] = authHeader;
+    final token = authHeader.split(' ').last;
     final form = FormData.fromMap({
-      fileField: await MultipartFile.fromFile(file.path,
-          filename: p.basename(file.path)),
+      if (token.isNotEmpty) ...{'token': token, 'key': token},
+      fileField: MultipartFile.fromBytes(bytes,
+          filename: '${const Uuid().v4()}$ext'),
     });
     final resp = await _dio.post(
       uploadUrl,
       data: form,
       options: Options(headers: headers),
     );
-    final extracted = _extract(resp.data, responseUrlPath);
-    if (extracted == null) {
-      throw StateError(
-          '上传成功但响应里取不到 URL（path "$responseUrlPath" 不存在）。响应：${resp.data}');
+    final reply = _decoded(resp.data);
+    final url = _urlIn(reply);
+    if (url == null) {
+      debugPrint('[CustomBackend] 回复里没有网址：$reply');
+      // 兰空、EasyImage 不收时也回 200，原因只写在这里面。
+      final said = _saidBy(reply);
+      throw StateError(said == null
+          ? '图床的回复里没有照片的网址，检查上传地址'
+          : '图床没给照片的网址，说「$said」');
     }
-    final url = extracted.toString();
-    final display = displayUrlTemplate.replaceAll('{url}', url);
+    var display = displayUrlTemplate.replaceAll('{url}', url);
+    // 只回一个路径的，按上传的那台服务器补全。
+    if (display.startsWith('/')) {
+      display = Uri.parse(uploadUrl).resolve(display).toString();
+    }
     return UploadResult(displayUrl: display, deleteToken: url);
   }
 
@@ -275,8 +352,8 @@ class CustomBackend implements ImgHostBackend {
     if (authHeader.isNotEmpty) headers['Authorization'] = authHeader;
     try {
       await _dio.delete(endpoint, options: Options(headers: headers));
-    } catch (e) {
-      debugPrint('[CustomBackend] delete failed: $e');
+    } on DioException catch (e) {
+      if (!_gone(e)) rethrow;
     }
   }
 }
@@ -288,6 +365,9 @@ class CustomBackend implements ImgHostBackend {
 /// [level] picks between the public and private GitHub configs when the
 /// active host is `github`. Custom hosts are level-agnostic.
 ImgHostBackend backendFromSettings(AppSettings s, {String level = 'public'}) {
+  // 可填可不填的几项，清空就是用默认值。
+  const standard = AppSettings();
+  String or(String value, String fallback) => value.isEmpty ? fallback : value;
   switch (s.imgHostKind) {
     case 'github':
       if (level == 'private') {
@@ -300,7 +380,7 @@ ImgHostBackend backendFromSettings(AppSettings s, {String level = 'public'}) {
           pat: s.githubPrivatePat!,
           owner: s.githubPrivateOwner!,
           repo: s.githubPrivateRepo!,
-          branch: s.githubPrivateBranch,
+          branch: or(s.githubPrivateBranch, standard.githubPrivateBranch),
           pathPrefix: s.githubPrivatePathPrefix,
           cdnTemplate: '', // unused — isPrivate flips the display URL
           isPrivate: true,
@@ -315,17 +395,18 @@ ImgHostBackend backendFromSettings(AppSettings s, {String level = 'public'}) {
         pat: s.githubPat!,
         owner: s.githubOwner!,
         repo: s.githubRepo!,
-        branch: s.githubBranch,
+        branch: or(s.githubBranch, standard.githubBranch),
         pathPrefix: s.githubPathPrefix,
-        cdnTemplate: s.githubCdnTemplate,
+        cdnTemplate: or(s.githubCdnTemplate, standard.githubCdnTemplate),
       );
     case 'custom':
       if ((s.customUploadUrl ?? '').isEmpty) return NoopBackend();
       return CustomBackend(
         uploadUrl: s.customUploadUrl!,
-        fileField: s.customFileField,
+        fileField: or(s.customFileField, standard.customFileField),
         responseUrlPath: s.customResponseUrlPath,
-        displayUrlTemplate: s.customDisplayUrlTemplate,
+        displayUrlTemplate: or(
+            s.customDisplayUrlTemplate, standard.customDisplayUrlTemplate),
         deleteUrlTemplate: s.customDeleteUrlTemplate,
         authHeader: s.customAuthHeader,
       );

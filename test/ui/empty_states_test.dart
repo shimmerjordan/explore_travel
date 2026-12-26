@@ -3,7 +3,6 @@ import 'package:explore_journal/services/group/group_service.dart';
 import 'package:explore_journal/ui/chat/chat_screen.dart';
 import 'package:explore_journal/ui/common/app_theme.dart';
 import 'package:explore_journal/ui/common/empty_state.dart';
-import 'package:explore_journal/ui/music/music_sources_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -77,16 +76,5 @@ void main() {
       expect(find.byType(LoadingState), findsNothing);
       expect(tester.takeException(), isNull);
     });
-  });
-
-  testWidgets('音乐平台配置：一份凭证都没存时说清「不登录也能听」', (tester) async {
-    await tester.pumpWidget(host(const MusicSourcesScreen(), overrides: []));
-    await tester.pump();
-    // 这条空状态排在四张平台卡之后，测试视口里要滚下去才会被 ListView 建出来。
-    await tester.scrollUntilVisible(find.byType(EmptyState), 400);
-
-    expect(find.byType(EmptyState), findsOneWidget);
-    expect(find.text('还没有保存任何平台凭证'), findsOneWidget);
-    expect(tester.takeException(), isNull);
   });
 }

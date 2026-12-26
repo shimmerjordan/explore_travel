@@ -60,7 +60,6 @@ class AppSettings {
   final String? aiBaseUrl;
   final String? aiApiKey;
   final String aiModel;
-  final String musicApiBase;
   final String? webdavUrl;
   final String? webdavUser;
   final String? webdavPass;
@@ -112,14 +111,6 @@ class AppSettings {
   /// interfaces (and we'll only walk a /24 around each). Pin this to your
   /// ZeroTier interface IP so the scan doesn't poke your Wi-Fi neighbours.
   final String? lanScanIp;
-  /// Per-music-platform credentials. Stored opaquely (Cookie / token /
-  /// username:password) — actual direct integration with each backend is
-  /// future work; today the music screen still resolves everything through
-  /// GD 音乐台. Kept here so when direct backends land we don't have to
-  /// migrate user data.
-  /// Shape: { 'netease': '...', 'spotify': 'Bearer ...', ... }
-  final Map<String, String> musicCredentials;
-
   /// Per-peer display overrides keyed by peer id.
   /// Each value: { 'color': ARGB int?, 'visible': bool?, 'name': String? }
   /// Used by the members list + map trails to let the user rename / recolor
@@ -310,7 +301,6 @@ class AppSettings {
     this.aiBaseUrl = 'https://api.siliconflow.cn/v1',
     this.aiApiKey,
     this.aiModel = 'Qwen/Qwen2.5-7B-Instruct',
-    this.musicApiBase = 'https://music-api.gdstudio.xyz/api.php',
     this.webdavUrl,
     this.webdavUser,
     this.webdavPass,
@@ -331,7 +321,6 @@ class AppSettings {
     this.lanScanIp,
     this.lanScanCidrBits = 24,
     this.peerOverrides = const {},
-    this.musicCredentials = const {},
     this.webrtcSignalingPath = '/explore_journal/signaling',
     this.webrtcSignalingPollSec = 5,
     this.webrtcIceServers = 'stun:stun.l.google.com:19302',
@@ -422,7 +411,6 @@ class AppSettings {
     String? aiBaseUrl,
     String? aiApiKey,
     String? aiModel,
-    String? musicApiBase,
     String? webdavUrl,
     String? webdavUser,
     String? webdavPass,
@@ -443,7 +431,6 @@ class AppSettings {
     String? lanScanIp,
     int? lanScanCidrBits,
     Map<String, Map<String, dynamic>>? peerOverrides,
-    Map<String, String>? musicCredentials,
     String? webrtcSignalingPath,
     int? webrtcSignalingPollSec,
     String? webrtcIceServers,
@@ -532,7 +519,6 @@ class AppSettings {
         aiBaseUrl: aiBaseUrl ?? this.aiBaseUrl,
         aiApiKey: aiApiKey ?? this.aiApiKey,
         aiModel: aiModel ?? this.aiModel,
-        musicApiBase: musicApiBase ?? this.musicApiBase,
         webdavUrl: webdavUrl ?? this.webdavUrl,
         webdavUser: webdavUser ?? this.webdavUser,
         webdavPass: webdavPass ?? this.webdavPass,
@@ -554,7 +540,6 @@ class AppSettings {
         lanScanIp: lanScanIp ?? this.lanScanIp,
         lanScanCidrBits: lanScanCidrBits ?? this.lanScanCidrBits,
         peerOverrides: peerOverrides ?? this.peerOverrides,
-        musicCredentials: musicCredentials ?? this.musicCredentials,
         webrtcSignalingPath: webrtcSignalingPath ?? this.webrtcSignalingPath,
         webrtcSignalingPollSec:
             webrtcSignalingPollSec ?? this.webrtcSignalingPollSec,
@@ -656,7 +641,6 @@ class AppSettings {
         'aiBaseUrl': aiBaseUrl,
         'aiApiKey': aiApiKey,
         'aiModel': aiModel,
-        'musicApiBase': musicApiBase,
         'webdavUrl': webdavUrl,
         'webdavUser': webdavUser,
         'webdavPass': webdavPass,
@@ -677,7 +661,6 @@ class AppSettings {
         'lanScanIp': lanScanIp,
         'lanScanCidrBits': lanScanCidrBits,
         'peerOverrides': peerOverrides,
-        'musicCredentials': musicCredentials,
         'webrtcSignalingPath': webrtcSignalingPath,
         'webrtcSignalingPollSec': webrtcSignalingPollSec,
         'webrtcIceServers': webrtcIceServers,
@@ -802,16 +785,10 @@ class AppSettings {
         heatWidth: _dblIn(j['heatWidth'], 0.5, 3.0, 1.0),
         heatHeight: _dblIn(j['heatHeight'], 0.3, 2.0, 1.0),
         heatRange: _intIn(j['heatRange'], 0, 3, 0),
-        musicApiBase:
-            _str(j['musicApiBase']) ?? 'https://music-api.gdstudio.xyz/api.php',
         groupTransport: _enumAt(
             GroupTransport.values, j['groupTransport'], GroupTransport.lan),
         lanScanIp: _str(j['lanScanIp']),
         lanScanCidrBits: _intIn(j['lanScanCidrBits'], 8, 30, 24),
-        musicCredentials: {
-          if (j['musicCredentials'] case final Map all)
-            for (final MapEntry(:key, :value) in all.entries) '$key': '$value',
-        },
         webrtcSignalingPath:
             _str(j['webrtcSignalingPath']) ?? '/explore_journal/signaling',
         webrtcSignalingPollSec:

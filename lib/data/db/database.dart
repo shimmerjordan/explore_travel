@@ -1066,9 +1066,6 @@ class AppDb extends _$AppDb {
     return now.isBefore(next) ? next : now;
   }
 
-  Future<List<JournalEntry>> searchJournal(String query) =>
-      journalPage(query: query, limit: 100);
-
   Future<JournalEntry?> journalById(int id) =>
       (select(journalEntries)..where((j) => j.id.equals(id)))
           .getSingleOrNull();

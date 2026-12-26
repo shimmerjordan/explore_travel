@@ -356,8 +356,7 @@ void main() {
     });
     expect(phone._box, isEmpty);
     expect((await phone.settings).toJson().entries.where((e) =>
-        kVaultSecretKeys.contains(e.key) &&
-        !const ['', '{}'].contains('${e.value ?? ''}')), isEmpty);
+        kVaultSecretKeys.contains(e.key) && (e.value ?? '') != ''), isEmpty);
     expect((await phone.settings).displayName, '老王');
 
     // 没填口令就同步：手里没有密码，不能拿空的去盖掉云端那份。

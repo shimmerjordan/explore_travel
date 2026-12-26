@@ -21,8 +21,6 @@ import 'ui/timeline/timeline_screen.dart';
 import 'ui/ai_planner/ai_planner_screen.dart';
 import 'ui/chat/chat_screen.dart';
 import 'ui/music/music_screen.dart';
-import 'ui/music/favorites_map_screen.dart';
-import 'ui/music/music_sources_screen.dart';
 import 'ui/backup/backup_screen.dart';
 import 'ui/imghost/imghost_settings_screen.dart';
 import 'ui/group_setup/group_setup_screen.dart';
@@ -216,12 +214,6 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
       GoRoute(path: '/ai', builder: (_, __) => const AiPlannerScreen()),
       GoRoute(path: '/group', builder: (_, __) => const ChatScreen()),
       GoRoute(path: '/music', builder: (_, __) => const MusicScreen()),
-      GoRoute(
-          path: '/music/map',
-          builder: (_, __) => const FavoritesMapScreen()),
-      GoRoute(
-          path: '/music/sources',
-          builder: (_, __) => const MusicSourcesScreen()),
       GoRoute(path: '/backup', builder: (_, __) => const BackupScreen()),
       GoRoute(
           path: '/imghost',

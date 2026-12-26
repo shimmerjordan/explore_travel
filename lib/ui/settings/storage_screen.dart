@@ -4,14 +4,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/providers.dart';
 import '../../services/debug/log_buffer.dart';
 import '../../services/storage/storage_inspector.dart';
+import '../common/confirm.dart';
 import '../common/empty_state.dart';
 import '../common/failure.dart';
 import '../common/format.dart' show fmtBytes;
 import '../common/pixel.dart';
+import '../common/section_header.dart';
+import '../widgets/responsive_content.dart';
 
-/// 存储空间 —— 数据库 / 照片 / 各类缓存的占用统计，以及安全的清理入口。
-/// 手账照片虽然落在缓存目录（image_picker 产物），但属于用户数据：
-/// 统计时单列，任何清理动作都不会碰它。
+/// 存储空间：各类数据占了多少，以及能放心清掉的部分。还有人在用的手账照片单列，
+/// 任何清理动作都不会碰它。
 class StorageScreen extends ConsumerStatefulWidget {
   const StorageScreen({super.key});
   @override
@@ -22,6 +24,9 @@ class _StorageScreenState extends ConsumerState<StorageScreen> {
   StorageReport? _report;
   bool _busy = true; // 扫描或清理进行中：顶部进度条 + 禁点
 
+  late final _inspector =
+      StorageInspector(ref.read(dbProvider), ref.read(uploadQueueProvider));
+
   @override
   void initState() {
     super.initState();
@@ -31,7 +36,7 @@ class _StorageScreenState extends ConsumerState<StorageScreen> {
   Future<void> _scan() async {
     setState(() => _busy = true);
     try {
-      final r = await StorageInspector(ref.read(dbProvider)).scan();
+      final r = await _inspector.scan();
       if (mounted) setState(() => _report = r);
     } catch (e, s) {
       if (mounted) {
@@ -49,24 +54,12 @@ class _StorageScreenState extends ConsumerState<StorageScreen> {
     required String body,
     required String actionLabel,
     required Future<int> Function() action,
+    bool danger = false,
   }) async {
     if (_busy) return;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title),
-        content: Text(body),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(actionLabel)),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
+    final ok = await confirmAction(context,
+        title: title, message: body, action: actionLabel, danger: danger);
+    if (!ok || !mounted) return;
     setState(() => _busy = true);
     try {
       final freed = await action();
@@ -85,10 +78,11 @@ class _StorageScreenState extends ConsumerState<StorageScreen> {
                 title: title,
                 body: body,
                 actionLabel: actionLabel,
-                action: action));
+                action: action,
+                danger: danger));
       }
     }
-    await _scan();
+    if (mounted) await _scan();
   }
 
   Future<void> _clearAiHistory() async {
@@ -101,9 +95,10 @@ class _StorageScreenState extends ConsumerState<StorageScreen> {
     final before = _report?.ai.bytes ?? 0;
     await _run(
       title: '清空旅伴聊天记录？',
-      body: '删除全部历史会话（也可以在旅伴卡片的「历史」Tab 里按段删除）。'
+      body: '删除全部历史会话（只想删其中几段，到旅伴卡片的「历史」里删）。'
           'AI 规划的会话不受影响。',
       actionLabel: '清空',
+      danger: true,
       action: () async {
         await c.clearHistory();
         return before;
@@ -112,178 +107,160 @@ class _StorageScreenState extends ConsumerState<StorageScreen> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(
+          title: const Text('存储空间',
+              style: TextStyle(fontWeight: FontWeight.w700)),
+          actions: [
+            IconButton(
+              tooltip: '重新统计',
+              icon: const Icon(Icons.refresh_rounded),
+              onPressed: _busy ? null : _scan,
+            ),
+          ],
+        ),
+        body: Column(
+          children: [
+            SizedBox(
+              height: 2,
+              child: _busy ? const LinearProgressIndicator(minHeight: 2) : null,
+            ),
+            Expanded(
+              child: switch (_report) {
+                final r? => ResponsiveContent(child: _list(r)),
+                _ when _busy => const LoadingState(label: '统计中…'),
+                _ => EmptyState(
+                    title: '还没统计出占用',
+                    hint: '统计没跑完。点「重新统计」再来一次。',
+                    sprite: PixelSprites.cloud,
+                    actionLabel: '重新统计',
+                    onAction: _scan,
+                  ),
+              },
+            ),
+          ],
+        ),
+      );
+
+  Widget _list(StorageReport r) {
     final cs = Theme.of(context).colorScheme;
-    final r = _report;
-    final slices = r == null ? const <_Slice>[] : _slicesOf(r, cs);
     final logs = LogBuffer.snapshot();
     final logBytes = logs.fold<int>(0, (a, e) => a + e.message.length * 2);
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('存储空间',
-            style: TextStyle(fontWeight: FontWeight.w700)),
-        actions: [
-          IconButton(
-            tooltip: '重新统计',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: _busy ? null : _scan,
+    final unused = r.unusedPhotos;
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 32),
+      children: [
+        _Overview(totalBytes: r.totalBytes, slices: _slicesOf(r, cs)),
+        const SectionHeader('数据'),
+        _CategoryTile(
+          dot: cs.primary,
+          title: '数据库',
+          subtitle: '${fmtWan(r.dbCounts.trackPoints)} 个轨迹点 · '
+              '${fmtWan(r.dbCounts.journals)} 篇手账 · 点按整理，回收空间',
+          size: r.db.bytes,
+          onTap: () => _run(
+            title: '整理数据库？',
+            body: '回收已删除数据占用的空间，不会改动任何轨迹、迷雾或手账。'
+                '数据量大时需要几秒，期间请留在本页。',
+            actionLabel: '整理',
+            action: _inspector.vacuumDb,
           ),
-        ],
-      ),
-      body: Column(
-        children: [
-          SizedBox(
-            height: 2,
-            child: _busy ? const LinearProgressIndicator(minHeight: 2) : null,
-          ),
-          Expanded(
-            // 首次统计时整页只有一列「—」，与其让人猜是不是坏了，不如说清在等
-            // 什么；统计失败时也别把转圈留在屏幕上，给一个能重来的出口。
-            // 这里刻意判 _report 而不是 r：判 r 会把下面整棵树里的 r 提升成
-            // 非空，`r?.db.bytes` 之类就全成了「多余的 ?.」告警。
-            child: _report == null
-                ? (_busy
-                    ? const LoadingState(label: '统计中…')
-                    : EmptyState(
-                        title: '还没统计出占用',
-                        hint: '统计没跑完。点「重新统计」再来一次。',
-                        sprite: PixelSprites.cloud,
-                        actionLabel: '重新统计',
-                        onAction: _scan,
-                      ))
-                : ListView(
-                    padding: const EdgeInsets.only(bottom: 32),
-                    children: [
-                      _Overview(totalBytes: r?.totalBytes, slices: slices),
-                      const _SectionHeader('数据'),
-                      _CategoryTile(
-                        dot: cs.primary,
-                        title: '数据库',
-                        subtitle: r == null
-                            ? '轨迹 · 迷雾 · 手账 · 聊天'
-                            : '${fmtWan(r.dbCounts.trackPoints)} 轨迹点 · '
-                                '${fmtWan(r.dbCounts.fogTiles)} 迷雾瓦片 · '
-                                '${fmtWan(r.dbCounts.journals)} 手账 · 点按整理回收空间',
-                        size: r?.db.bytes,
-                        onTap: r == null
-                            ? null
-                            : () => _run(
-                                  title: '整理数据库？',
-                                  body: '回收已删除数据占用的空间（VACUUM），'
-                                      '不会改动任何轨迹、迷雾或手账。'
-                                      '数据量大时需要几秒，期间请留在本页。',
-                                  actionLabel: '整理',
-                                  action: () =>
-                                      StorageInspector(ref.read(dbProvider))
-                                          .vacuumDb(),
-                                ),
-                      ),
-                      _CategoryTile(
-                        dot: cs.tertiary,
-                        title: '手账与聊天照片',
-                        subtitle: r != null && r.photosMissing > 0
-                            ? '删除对应手账/消息时自动释放 · ${r.photosMissing} 张源文件已丢失'
-                            : '删除对应手账/消息时自动释放，清理不会碰它们',
-                        size: r?.photos.bytes,
-                      ),
-                      _CategoryTile(
-                        dot: cs.primary.withValues(alpha: .55),
-                        title: 'AI 旅伴聊天记录',
-                        subtitle: r == null
-                            ? '会话历史'
-                            : '${r.aiSessions} 段会话 · ${r.aiMessages} 条消息 · '
-                                '旅伴卡片「历史」Tab 可按段管理',
-                        size: r?.ai.bytes,
-                        onTap: r == null ? null : _clearAiHistory,
-                      ),
-                      _CategoryTile(
-                        dot: cs.outlineVariant,
-                        title: '其他数据',
-                        subtitle: '同步镜像 / 待上传轨迹缓冲 / 排行榜记录等，不可清理',
-                        size: r?.other.bytes,
-                      ),
-                      const _SectionHeader('缓存 · 可清理'),
-                      _CategoryTile(
-                        dot: cs.secondary,
-                        title: '地图瓦片缓存',
-                        subtitle: r == null
-                            ? '离线地图'
-                            : '${fmtWan(r.tiles.count)} 张瓦片 · 清理后这些区域需联网重新加载',
-                        size: r?.tiles.bytes,
-                        onTap: r == null
-                            ? null
-                            : () => _run(
-                                  title: '清空地图瓦片缓存？',
-                                  body: '已缓存的离线地图会被删除，再次查看这些区域时'
-                                      '需要联网重新加载。迷雾、轨迹、手账不受影响。',
-                                  actionLabel: '清空',
-                                  action: () =>
-                                      StorageInspector(ref.read(dbProvider))
-                                          .cleanTiles(),
-                                ),
-                      ),
-                      _CategoryTile(
-                        dot: cs.tertiary.withValues(alpha: .55),
-                        title: '行政区边界缓存',
-                        subtitle: '点亮国家/省市统计用 · 清理后按需自动重新下载',
-                        size: r?.regions.bytes,
-                        onTap: r == null
-                            ? null
-                            : () => _run(
-                                  title: '清空行政区边界缓存？',
-                                  body: '下次查看点亮统计时会自动重新下载，'
-                                      '不影响任何已点亮的数据。',
-                                  actionLabel: '清空',
-                                  action: () =>
-                                      StorageInspector(ref.read(dbProvider))
-                                          .cleanRegions(),
-                                ),
-                      ),
-                      _CategoryTile(
-                        dot: cs.secondary.withValues(alpha: .5),
-                        title: '临时文件',
-                        subtitle: r == null
-                            ? '网络图片缓存 / 语音 / 导出过程产物'
-                            : '${r.temp.count} 个 · 网络图片缓存/语音/导出产物'
-                                '${r.tempSkippedRecent > 0 ? ' · ${r.tempSkippedRecent} 个新文件将保留' : ''}',
-                        size: r?.temp.bytes,
-                        onTap: r == null
-                            ? null
-                            : () => _run(
-                                  title: '清理临时文件？',
-                                  body: '删除歌单封面等网络图片缓存（会自动重新下载），'
-                                      '以及语音合成、通话录音、打包导出产生的临时文件。'
-                                      '1 小时内的新文件会保留，手账照片不会被清理。',
-                                  actionLabel: '清理',
-                                  action: () =>
-                                      StorageInspector(ref.read(dbProvider))
-                                          .cleanTemp(),
-                                ),
-                      ),
-                      const _SectionHeader('运行日志'),
-                      ListTile(
-                        leading: const _Dot(color: Colors.transparent),
-                        title: const Text('运行日志（内存）'),
-                        subtitle: Text(
-                            '最近 ${logs.length} 条 · 仅存内存，重启自动清空 · 调试页可查看'),
-                        trailing: Text('~${fmtBytes(logBytes)}',
-                            style: TextStyle(
-                                fontSize: 13, color: cs.onSurfaceVariant)),
-                        onTap: logs.isEmpty
-                            ? null
-                            : () {
-                                LogBuffer.clear();
-                                setState(() {});
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(content: Text('已清空运行日志')));
-                              },
-                      ),
-                    ],
+        ),
+        _CategoryTile(
+          dot: cs.tertiary,
+          title: '手账与聊天照片',
+          subtitle: [
+            '${r.photos.count} 张',
+            if (r.photosElsewhere > 0) '另有 ${r.photosElsewhere} 张在别的设备上',
+            unused.count > 0
+                ? '${unused.count} 张已经没有手账在用，点按清理'
+                : '手账删掉后，照片再留 7 天才能清理',
+          ].join(' · '),
+          size: r.photos.bytes,
+          onTap: unused.count == 0
+              ? null
+              : () => _run(
+                    title: '清理没人用的照片？',
+                    body: '${unused.count} 张照片（${fmtBytes(unused.bytes)}）'
+                        '没有任何手账、草稿或聊天在用，而且放了 7 天以上。'
+                        '清理之后，重新导入旧备份也找不回它们。',
+                    actionLabel: '清理',
+                    danger: true,
+                    action: _inspector.cleanUnusedPhotos,
                   ),
+        ),
+        _CategoryTile(
+          dot: cs.primary.withValues(alpha: .55),
+          title: 'AI 旅伴聊天记录',
+          subtitle: '${r.aiSessions} 段会话 · ${r.aiMessages} 条消息 · '
+              '在旅伴卡片的「历史」里可以一段段删',
+          size: r.ai.bytes,
+          onTap: _clearAiHistory,
+        ),
+        _CategoryTile(
+          dot: cs.outlineVariant,
+          title: '其他数据',
+          subtitle: '同步镜像 / 待上传轨迹缓冲 / 排行榜记录等，不可清理',
+          size: r.other.bytes,
+        ),
+        const SectionHeader('缓存 · 可清理'),
+        _CategoryTile(
+          dot: cs.secondary,
+          title: '地图缓存',
+          subtitle: '${fmtWan(r.tiles.count)} 块地图 · 清理后这些区域需联网重新加载',
+          size: r.tiles.bytes,
+          onTap: () => _run(
+            title: '清空地图缓存？',
+            body: '已缓存的离线地图会被删除，再次查看这些区域时'
+                '需要联网重新加载。迷雾、轨迹、手账不受影响。',
+            actionLabel: '清空',
+            action: _inspector.cleanTiles,
           ),
-        ],
-      ),
+        ),
+        _CategoryTile(
+          dot: cs.tertiary.withValues(alpha: .55),
+          title: '行政区边界缓存',
+          subtitle: '点亮国家/省市统计用 · 清理后按需自动重新下载',
+          size: r.regions.bytes,
+          onTap: () => _run(
+            title: '清空行政区边界缓存？',
+            body: '下次查看点亮统计时会自动重新下载，不影响任何已点亮的数据。',
+            actionLabel: '清空',
+            action: _inspector.cleanRegions,
+          ),
+        ),
+        _CategoryTile(
+          dot: cs.secondary.withValues(alpha: .5),
+          title: '临时文件',
+          subtitle: '${r.temp.count} 个 · 网络图片缓存/语音/导出产物'
+              '${r.tempSkippedRecent > 0 ? ' · ${r.tempSkippedRecent} 个新文件将保留' : ''}',
+          size: r.temp.bytes,
+          onTap: () => _run(
+            title: '清理临时文件？',
+            body: '删除歌单封面、别的设备传上来的手账照片这类网络图片缓存（会自动重新下载），'
+                '以及语音合成、通话录音、打包导出产生的临时文件。'
+                '1 小时内的新文件会保留，手账照片的原图不会被清理。',
+            actionLabel: '清理',
+            action: _inspector.cleanTemp,
+          ),
+        ),
+        const SectionHeader('运行日志'),
+        ListTile(
+          leading: const _Dot(color: Colors.transparent),
+          title: const Text('运行日志（内存）'),
+          subtitle: Text('最近 ${logs.length} 条 · 仅存内存，重启自动清空 · 调试页可查看'),
+          trailing: Text('~${fmtBytes(logBytes)}',
+              style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant)),
+          onTap: logs.isEmpty
+              ? null
+              : () {
+                  LogBuffer.clear();
+                  setState(() {});
+                  ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('已清空运行日志')));
+                },
+        ),
+      ],
     );
   }
 
@@ -306,14 +283,13 @@ class _Slice {
 
 /// 顶部总览：总占用数字 + 按占比分段的横条（颜色与下方列表的色点一一对应）。
 class _Overview extends StatelessWidget {
-  final int? totalBytes;
+  final int totalBytes;
   final List<_Slice> slices;
   const _Overview({required this.totalBytes, required this.slices});
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final total = totalBytes ?? 0;
     final visible = slices.where((s) => s.bytes > 0).toList();
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 6),
@@ -328,7 +304,7 @@ class _Overview extends StatelessWidget {
                   style: TextStyle(
                       fontSize: 13, color: cs.onSurfaceVariant)),
               const SizedBox(width: 8),
-              Text(totalBytes == null ? '统计中…' : fmtBytes(total),
+              Text(fmtBytes(totalBytes),
                   style: const TextStyle(
                       fontSize: 22, fontWeight: FontWeight.w700)),
             ],
@@ -338,7 +314,7 @@ class _Overview extends StatelessWidget {
             borderRadius: BorderRadius.circular(5),
             child: SizedBox(
               height: 10,
-              child: total <= 0 || visible.isEmpty
+              child: visible.isEmpty
                   ? ColoredBox(color: cs.surfaceContainerHighest)
                   : Row(
                       children: [
@@ -366,7 +342,7 @@ class _CategoryTile extends StatelessWidget {
   final Color dot;
   final String title;
   final String subtitle;
-  final int? size;
+  final int size;
   final VoidCallback? onTap;
   const _CategoryTile({
     required this.dot,
@@ -386,7 +362,7 @@ class _CategoryTile extends StatelessWidget {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(size == null ? '—' : fmtBytes(size!),
+          Text(fmtBytes(size),
               style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant)),
           if (onTap != null) ...[
             const SizedBox(width: 2),
@@ -415,21 +391,6 @@ class _Dot extends StatelessWidget {
                 color: color, borderRadius: BorderRadius.circular(4)),
           ),
         ),
-      );
-}
-
-class _SectionHeader extends StatelessWidget {
-  final String label;
-  const _SectionHeader(this.label);
-  @override
-  Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 14, 16, 6),
-        child: Text(label,
-            style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                color: Theme.of(context).colorScheme.primary,
-                letterSpacing: 1.5)),
       );
 }
 

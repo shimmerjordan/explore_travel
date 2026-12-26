@@ -161,9 +161,8 @@ final companionProvider =
 });
 
 final musicServiceProvider = Provider((ref) {
-  final s = ref.watch(settingsProvider);
-  final svc = MusicService(s.musicApiBase);
-  svc.setCredentials(s.musicCredentials);
+  final svc = MusicService('https://music-api.gdstudio.xyz/api.php');
+  ref.onDispose(svc.dispose);
   return svc;
 });
 
@@ -229,8 +228,10 @@ final uploadQueueProvider = Provider<UploadQueue>((ref) {
     ref.read(dbProvider),
     ref.read(settingsProvider),
     geocoding: ref.read(geocodingServiceProvider),
+    onJournalChanged: () => ref.read(journalRefreshProvider.notifier).state++,
   );
   ref.listen<AppSettings>(settingsProvider, (_, next) => q.updateSettings(next));
+  ref.onDispose(q.dispose);
   return q;
 });
 
