@@ -52,7 +52,8 @@ pub struct Limits {
     pub idle: Duration,
     /// 从第一个字节算起，多久之内要把请求头发完。
     pub head: Duration,
-    /// 收发时多久一点动静都没有就断开。
+    /// 多久收不到一个字节、或者一块（`COPY_CHUNK`）发不出去，就断开。断过网的连接，TCP 自己
+    /// 重发的间隔一直翻倍，网好了可能还要再等同样久才动，所以要留得长。
     pub stall: Duration,
     /// 过了 `grace` 之后，平均每秒至少要走这么多字节。
     pub min_rate: u64,
@@ -67,7 +68,7 @@ impl Limits {
             bulk_per_client: (conns / 5).max(1),
             idle: Duration::from_secs(125),
             head: Duration::from_secs(30),
-            stall: Duration::from_secs(60),
+            stall: Duration::from_secs(180),
             min_rate: 1024,
             grace: Duration::from_secs(120),
         }
@@ -761,12 +762,13 @@ struct Pace<'a> {
 }
 
 impl Pace<'_> {
-    /// 写完 `data`，其中正文占 `body` 字节。写超时（一点都没动）和平均太慢都算失败。
+    /// 写完 `data`，其中正文占 `body` 字节。写超时和平均太慢都算失败。
     fn write(&mut self, stream: &TcpStream, mut data: &[u8], body: u64) -> bool {
         while !data.is_empty() {
             match (&*stream).write(data) {
-                Ok(0) => return false,
-                Ok(n) => data = &data[n..],
+                Ok(n) if n == data.len() => data = &[],
+                // 写是阻塞的，只写进去一截就是等满了 `stall` 也没腾出地方。
+                Ok(_) => return false,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => return false,
             }
@@ -1092,6 +1094,22 @@ mod tests {
         thread::sleep(Duration::from_millis(900));
         assert!(get("/big/20000", "someone").starts_with("HTTP/1.1 200"));
         drop(stuck);
+    }
+
+    /// 内核常常先收下一小截再卡住。不能因此从头计时，不然一点都不收的人能多占两三倍的时间。
+    #[test]
+    fn a_write_that_only_partly_fits_counts_as_stuck() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = connect(l.local_addr().unwrap());
+        let (s, _) = l.accept().unwrap();
+        let limits = quick(8);
+        s.set_write_timeout(Some(limits.stall)).unwrap();
+        let data = vec![0; 64 << 20];
+        let mut pace = Pace { start: Instant::now(), sent: 0, limits: &limits };
+        // 比内核肯存的多得多，所以总有一截写得进去。
+        assert!(!pace.write(&s, &data, 0));
+        let took = pace.start.elapsed();
+        assert!(took >= limits.stall && took < limits.stall * 2, "{took:?}");
     }
 
     #[test]
