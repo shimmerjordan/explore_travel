@@ -191,9 +191,11 @@ void main() {
           'http://nas:48080/ej/app/latest.json');
       expect('${updateUrlFor('https://ej.example.com/')}',
           'https://ej.example.com/app/latest.json');
+      expect('${updateUrlFor('8.8.8.8:48080')}',
+          'https://8.8.8.8:48080/app/latest.json');
       for (final open in [
-        'http://ej.example.com', '8.8.8.8:48080', 'http://172.32.0.1', //
-        'http://[2408:4001::1]:48080',
+        'http://ej.example.com', 'http://8.8.8.8:48080', //
+        'http://172.32.0.1', 'http://[2408:4001::1]:48080',
       ]) {
         expect(() => updateUrlFor(open), throwsStateError, reason: open);
       }

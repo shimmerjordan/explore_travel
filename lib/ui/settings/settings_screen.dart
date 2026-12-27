@@ -6,8 +6,8 @@ import '../../app/providers.dart';
 import '../../models/models.dart';
 import '../../services/device/device_profile.dart';
 import '../common/section_header.dart';
+import '../widgets/two_columns.dart';
 import 'device_screen.dart';
-import 'device_transfer_screen.dart';
 import 'fog_style_section.dart';
 import 'map_keys_sheet.dart';
 import 'update_screen.dart';
@@ -38,26 +38,7 @@ class SettingsScreen extends ConsumerWidget {
     ];
     return Scaffold(
       appBar: AppBar(title: const Text('设置')),
-      body: LayoutBuilder(
-        builder: (context, box) => SingleChildScrollView(
-          padding: const EdgeInsets.only(bottom: 24),
-          child: box.maxWidth < 900
-              ? Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [...first, ...second])
-              : Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    for (final column in [first, second])
-                      Expanded(
-                        child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: column),
-                      ),
-                  ],
-                ),
-        ),
-      ),
+      body: TwoColumns(first, second),
     );
   }
 
@@ -174,19 +155,6 @@ class SettingsScreen extends ConsumerWidget {
     void open(Widget page) => Navigator.of(context)
         .push(MaterialPageRoute<void>(builder: (_) => page));
     return [
-      if (!kIsWeb)
-        _Entry(
-          Icons.phonelink_setup_rounded,
-          car ? '从手机接收设置' : '把设置发到车机',
-          const Text('云同步、组队、图床、AI 一次搬过去，不用在车机上打字'),
-          () => open(DeviceTransferScreen(receive: car)),
-        ),
-      _Entry(
-        Icons.cloud_sync_rounded,
-        '同步与备份',
-        const Text('几台设备互相补齐，导出留底，和世界迷雾互通'),
-        () => context.push('/backup'),
-      ),
       _Entry(
         Icons.image_outlined,
         '手账图床',

@@ -9,9 +9,16 @@ import '../../services/sync/onedrive_sync_engine.dart';
 import '../../services/sync/sync_storage.dart';
 import '../common/confirm.dart';
 import '../common/failure.dart';
+import '../common/format.dart';
 import '../common/section_header.dart';
 import '../common/setting_field.dart';
 import 'backup_task.dart';
+
+/// 上次在现在选的位置同步完，是什么时候；没有过是空的。
+final _syncedAt = StreamProvider.autoDispose<DateTime?>((ref) => ref
+    .watch(dbProvider)
+    .watchMeta(SyncEngine.doneKeyOf(ref.watch(syncStorageProvider)))
+    .map((at) => DateTime.tryParse(at ?? '')));
 
 /// 「同步」：几台设备之间互相补齐。选传到哪儿、登录、立即同步、从云端恢复。
 class SyncSection extends ConsumerWidget {
@@ -24,6 +31,8 @@ class SyncSection extends ConsumerWidget {
     final ready = dav
         ? ref.watch(webdavServiceProvider).client != null
         : (s.oneDriveRefreshToken ?? '').isNotEmpty;
+    // 没填好、没登录的时候，还说不出是哪个位置。
+    final at = ready ? ref.watch(_syncedAt).valueOrNull : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -59,30 +68,39 @@ class SyncSection extends ConsumerWidget {
             onTap: () => _testDav(context, ref),
           ),
         ] else ...[
-          ListTile(
-            leading: Icon(ready
-                ? Icons.cloud_done_rounded
-                : Icons.account_circle_outlined),
-            title: Text(ready ? '已登录微软账号' : '登录微软账号'),
-            subtitle: Text(ready
-                ? [s.oneDriveAccount ?? '', '点一下退出登录']
-                    .where((t) => t.isNotEmpty)
-                    .join(' · ')
-                : '存在你自己的 OneDrive 里'),
-            onTap: () => ready ? _signOut(context, ref) : _signIn(context, ref),
-          ),
           if (OneDriveService.defaultClientId.isEmpty)
             SettingField('OneDrive 应用编号', s.oneDriveClientId,
                 (p, v) => p.copyWith(oneDriveClientId: v),
                 helper: '这个安装包没有自带，申请办法见说明文档'),
+          if (ready)
+            ListTile(
+              leading: const Icon(Icons.cloud_done_rounded),
+              title: const Text('已登录微软账号'),
+              subtitle: Text([s.oneDriveAccount ?? '', '点一下退出登录']
+                  .where((t) => t.isNotEmpty)
+                  .join(' · ')),
+              onTap: () => _signOut(context, ref),
+            ),
         ],
-        ListTile(
-          leading: const Icon(Icons.sync_rounded),
-          title: const Text('立即同步'),
-          subtitle: const Text('先拿回别的设备的新内容，再把这台的传上去；只传有变化的'),
-          enabled: ready,
-          onTap: () => _sync(context, ref),
-        ),
+        // 没登录时最该点的是登录，登录了才是同步：同一个位置，永远只有一个主按钮。
+        if (dav || ready)
+          MainAction(
+            icon: const Icon(Icons.sync_rounded),
+            label: '立即同步',
+            note: !ready
+                ? '先把上面三项填好'
+                : at == null
+                    ? '先拿回别的设备的新内容，再把这台的传上去；只传有变化的'
+                    : '上次同步：${fmtRelativeTime(at)}',
+            onPressed: ready ? () => _sync(context, ref) : null,
+          )
+        else
+          MainAction(
+            icon: const Icon(Icons.login_rounded),
+            label: '登录微软账号',
+            note: '几台设备登录同一个账号，内容就能互相补齐，存在你自己的 OneDrive 里',
+            onPressed: () => _signIn(context, ref),
+          ),
         ListTile(
           leading: const Icon(Icons.cloud_download_outlined),
           title: const Text('从云端恢复'),
@@ -123,7 +141,7 @@ class SyncSection extends ConsumerWidget {
           context,
           '打不开登录页',
           '这台设备可能没有浏览器。可以换成上面的 WebDAV；或者在手机上登录好，'
-              '再用「设置 → 从手机接收设置」搬过来。');
+              '再用「同步与备份 → 从手机接收设置」搬过来。');
     } catch (e, st) {
       if (context.mounted) {
         showFailure(context, action: '登录', error: e, stack: st);

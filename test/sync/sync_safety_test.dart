@@ -425,9 +425,12 @@ void main() {
               utf8.decode(e.content as List<int>),
           ].join();
       expect(there(), contains(has));
+      Future<String?> done() => car.db.readMeta(SyncEngine.doneKeyOf(cloud));
+      expect(await done(), isNull, reason: '有一样没同步成，不能显示「上次同步」');
 
       disk.table = null;
       await sync(car);
+      expect(await done(), isNotNull);
       final got = await car.db
           .customSelect("SELECT 1 FROM $table WHERE uuid = '$has'")
           .get();

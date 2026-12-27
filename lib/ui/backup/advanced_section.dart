@@ -14,9 +14,8 @@ import '../common/setting_field.dart';
 import '../common/share_file.dart';
 import '../import/import_files.dart';
 import 'backup_task.dart';
-import 'console_push_section.dart';
 
-/// 「高级」：平时收着。挑哪些内容、清掉这台设备上的、取回旧版 App 的整份备份、网页版。
+/// 「高级」：平时收着。挑哪些内容、清掉这台设备上的、取回旧版 App 的整份备份。
 class AdvancedSection extends ConsumerWidget {
   const AdvancedSection({super.key});
 
@@ -35,7 +34,7 @@ class AdvancedSection extends ConsumerWidget {
     final chosen = chosenModules(ref.watch(settingsProvider));
     return ExpansionTile(
       title: const Text('高级'),
-      subtitle: const Text('挑选内容、清除本机的、网页版'),
+      subtitle: const Text('挑选内容、清除本机的、恢复旧备份'),
       shape: const Border(),
       expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -69,8 +68,6 @@ class AdvancedSection extends ConsumerWidget {
             subtitle: const Text('以前的版本传到 WebDAV 上的那些'),
             onTap: () => _restoreOld(context, ref),
           ),
-        // 网页版自己的配置就是这么来的，不能反过来再推。
-        if (!kIsWeb) const ConsolePushSection(),
       ],
     );
   }

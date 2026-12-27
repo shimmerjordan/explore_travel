@@ -3,6 +3,10 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart' show BaseOptions;
+
+import '../../core/own_server.dart';
+import '../security/http_guard.dart';
 import 'group_session.dart';
 import 'group_wire.dart';
 
@@ -89,12 +93,15 @@ class RelayTransport implements SessionTransport {
         note = '网络断开了，正在自动重连';
       } catch (e) {
         if (_stopped) return;
-        final trouble = relayTrouble(e);
+        final trouble = await relayTrouble(e, serverUrl);
+        if (_stopped) return;
         if (trouble.fatal) {
           s.setStatus(GroupPhase.stopped, trouble.text);
           return;
         }
-        note = '${trouble.text}，正在自动重试';
+        // 写出地址：换过服务器的话，一眼就看得出填的还是旧的。
+        final at = uri.replace(userInfo: '').authority;
+        note = '${trouble.text}（$at），正在自动重试';
       }
       if (connected && clock.elapsed > const Duration(seconds: 30)) _fails = 0;
       s.setStatus(GroupPhase.connecting, note);
@@ -197,20 +204,37 @@ Future<WebSocket> openRelaySocket(Uri uri, String? token,
 }
 
 /// 连不上中继的原因，说给用户听。[fatal]：重试也没用，得改了设置再连。
-({String text, bool fatal}) relayTrouble(Object error) {
+Future<({String text, bool fatal})> relayTrouble(
+    Object error, String serverUrl) async {
   if (error is WebSocketException) {
+    // 请求到了服务器，但路上的「升级」被中间那层去掉了。
+    const stripped =
+        (text: '服务器在，但它前面的反向代理没有转发 WebSocket', fatal: false);
     switch (error.httpStatusCode) {
       case 401:
         return (text: '访问口令不对，请和服务器上的保持一致', fatal: true);
-      case 404:
-        return (text: '服务器版本太旧，请更新服务端镜像', fatal: false);
       case 409:
         return (text: '房间已经满了', fatal: false);
-      case 200 || 426:
-        // 请求到了服务器，但路上的「升级」被中间那层去掉了。
-        return (text: '服务器在，但它前面的反向代理没有转发 WebSocket', fatal: false);
+      case 426:
+        return stripped;
       case 429 || 503:
         return (text: '服务器正忙', fatal: false);
+      case final code && (200 || 404):
+        final base = serverUri(serverUrl)!;
+        final dio = guardedDio(
+            BaseOptions(connectTimeout: const Duration(seconds: 5)),
+            {base.host});
+        final which = await whichServer(dio, '$base');
+        dio.close(force: true);
+        return switch (which) {
+          OwnServer.web => (
+              text: '这是网页版的地址，组队用的是另一个，和排行榜是同一台',
+              fatal: true
+            ),
+          OwnServer.group when code == 200 => stripped,
+          OwnServer.group => (text: '服务器版本太旧，请更新服务端镜像', fatal: false),
+          null => (text: '这个地址上没有组队用的服务器', fatal: false),
+        };
     }
   }
   if (error is TlsException) {
@@ -222,12 +246,14 @@ Future<WebSocket> openRelaySocket(Uri uri, String? token,
 /// 「测试连接」：走一遍真正连接时的整条路——域名、证书、反向代理、口令。
 Future<({bool ok, String text})> testRelay(String serverUrl, String? token) async {
   final uri = relayUri(serverUrl, '/group/v2/info');
-  if (uri == null) return (ok: false, text: '服务器地址不对，应该像 https://ej.example.com');
+  if (uri == null) {
+    return (ok: false, text: '服务器地址不对，应该像 https://ej-backend.example.com');
+  }
   try {
     final ws = await openRelaySocket(uri, token);
     unawaited(ws.close());
     return (ok: true, text: '服务器连得上，口令也对，可以连接了');
   } catch (e) {
-    return (ok: false, text: relayTrouble(e).text);
+    return (ok: false, text: (await relayTrouble(e, serverUrl)).text);
   }
 }

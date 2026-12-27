@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/own_server.dart';
 import '../../services/vault/admin_config_client.dart';
 import '../../services/vault/auth_controller.dart';
-import '../../services/vault/config_sync_controller.dart';
 import '../common/failure.dart';
 
 /// Pre-flight check on what the user typed, or null when it's worth sending.
@@ -22,13 +22,9 @@ String? validateLoginInput({
   required String password,
 }) {
   if (needsServer) {
-    if (server.trim().isEmpty) {
-      return '请填写服务器地址，例如 http://192.168.1.9:48080';
-    }
-    try {
-      ConfigSyncController.normalizeServerUrl(server);
-    } on ArgumentError catch (e) {
-      return e.message?.toString() ?? '服务器地址无效';
+    if (server.trim().isEmpty) return '请填写网页版地址';
+    if (serverUri(server) == null) {
+      return '网页版地址不对，应该像 https://ej-front.example.com';
     }
   }
   if (username.trim().isEmpty) return '请填写用户名';
@@ -59,7 +55,7 @@ String humanizeLoginError(Object e) {
 }
 
 /// 网页版的登录页。账号是服务端唯一的那个管理员，由服务端核对，发回一个登录记录。
-/// 手机上没有这一页：那边在「同步与备份 → 高级 → 网页版」里登录。
+/// 手机上没有这一页：那边在「同步与备份 → 网页版服务器」里登录。
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
 

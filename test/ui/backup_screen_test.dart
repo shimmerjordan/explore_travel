@@ -4,12 +4,15 @@ import 'dart:io';
 import 'package:archive/archive.dart';
 import 'package:drift/drift.dart' show Value, driftRuntimeOptions;
 import 'package:drift/native.dart';
+import 'package:explore_journal/app/device_controller.dart';
 import 'package:explore_journal/app/providers.dart';
 import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/services/backup/backup_service.dart';
+import 'package:explore_journal/services/device/device_profile.dart';
 import 'package:explore_journal/services/fog/fog_cells.dart';
 import 'package:explore_journal/services/fog/fog_merge.dart';
 import 'package:explore_journal/services/fog/fow_compat.dart';
+import 'package:explore_journal/services/sync/local_folder_storage.dart';
 import 'package:explore_journal/services/sync/sync_storage.dart';
 import 'package:explore_journal/ui/backup/backup_screen.dart';
 import 'package:file_picker/file_picker.dart';
@@ -143,12 +146,17 @@ void main() {
     await settle(t, 4);
   }
 
+  /// 整行宽的那个主按钮。
+  Finder mainButton(String label) => find.ancestor(
+      of: find.text(label), matching: find.bySubtype<FilledButton>());
+
   Future<List<String>> titles() async =>
       [for (final j in await db.select(db.journalEntries).get()) j.title];
 
   Future<ProviderContainer> open(WidgetTester t,
-          [Size size = const Size(1368, 540)]) =>
-      openPage(t, size, const BackupScreen(), db: db);
+          [Size size = const Size(1368, 540),
+          List<Override> overrides = const []]) =>
+      openPage(t, size, const BackupScreen(), db: db, overrides: overrides);
 
   void testPage(String what, Future<void> Function(WidgetTester t) body) =>
       testWidgets(what, (t) async {
@@ -163,27 +171,37 @@ void main() {
     testPage('$name：各种状态都放得下', (t) async {
       final app = await open(t, size);
       final settings = app.read(settingsProvider.notifier);
-      expect(find.text('登录微软账号'), findsOneWidget);
-      await tap(t, '立即同步');
+      // 没登录时主按钮就是登录，不摆一个点不动的「立即同步」。
+      expect(mainButton('登录微软账号'), findsOneWidget);
+      expect(find.text('立即同步'), findsNothing);
+      await tap(t, '从云端恢复');
       expect(find.byType(AlertDialog), findsNothing, reason: '没登录，点不动');
 
       await settings.update((p) => p.copyWith(
           oneDriveRefreshToken: 'r', oneDriveAccount: '${'long' * 12}@x.com'));
       await t.pump();
       expect(find.text('已登录微软账号'), findsOneWidget);
+      expect(mainButton('立即同步'), findsOneWidget);
       await tap(t, '从云端恢复');
       await tap(t, '先清空这台设备上的');
       expect(find.textContaining('撤不回来'), findsOneWidget);
       expect(find.text('清空再恢复'), findsOneWidget);
       await tap(t, '取消');
 
+      // 网页版和车机的都直接摆着，不用先点开「高级」。
+      expect(find.widgetWithText(TextField, '网页版地址'), findsOneWidget);
+      expect(find.text('登录并推送当前配置'), findsOneWidget);
+      expect(find.text('把设置发到车机'), findsOneWidget);
       await tap(t, 'WebDAV');
       expect(app.read(settingsProvider).syncBackend, SyncBackend.webdav);
+      expect(find.text('先把上面三项填好'), findsOneWidget);
+      await tap(t, '立即同步');
+      expect(find.byType(AlertDialog), findsNothing, reason: '没填好，点不动');
       await settings.update((p) => p.copyWith(
           webdavUrl: 'http://127.0.0.1:1', webdavUser: 'u', webdavPass: 'p'));
       await t.pump();
+      expect(find.text('先把上面三项填好'), findsNothing);
       await tap(t, '高级');
-      expect(find.text('登录并推送当前配置'), findsOneWidget);
       await tap(t, '清除这台设备上的内容');
       expect(find.text('登录和密钥'), findsOneWidget);
       await tap(t, '登录和密钥');
@@ -196,6 +214,49 @@ void main() {
       await tap(t, '导入');
       await shows(t, '关着只添加');
     });
+  });
+
+  testPage('同步完记下时间，下次进来看得到；换个地方就是没同步过', (t) async {
+    final storage = LocalFolderStorage('${dir.path}/cloud');
+    final overrides = [
+      syncStorageProvider.overrideWith((ref) =>
+          ref.watch(settingsProvider.select((s) => s.syncBackend)) ==
+                  SyncBackend.webdav
+              ? LocalFolderStorage('${dir.path}/other')
+              : storage),
+    ];
+    final app = await open(t, const Size(1368, 540), overrides);
+    final settings = app.read(settingsProvider.notifier);
+    await settings.update((p) => p.copyWith(
+        oneDriveRefreshToken: 'r',
+        webdavUrl: 'http://127.0.0.1:1', webdavUser: 'u', webdavPass: 'p'));
+    await t.pump();
+    expect(find.textContaining('只传有变化的'), findsOneWidget);
+    await tap(t, '立即同步');
+    await shows(t, '同步好了');
+    await tap(t, '知道了');
+    await shows(t, '上次同步：刚刚');
+    await tap(t, 'WebDAV');
+    await shows(t, '只传有变化的');
+    expect(find.textContaining('上次同步'), findsNothing);
+  });
+
+  testPage('车机上，从手机搬过来排在最前面', (t) async {
+    await open(t, const Size(1368, 540), [
+      deviceProvider.overrideWith(
+          (ref) => DeviceNotifier(ref, const DeviceProfile(carChoice: true))),
+    ]);
+    double top(String text) => t.getTopLeft(find.text(text)).dy;
+    expect(top('从手机接收设置'), lessThan(top('登录微软账号')));
+  });
+
+  testPage('拖一下分屏，填到一半的还在', (t) async {
+    await open(t);
+    await t.enterText(
+        find.widgetWithText(TextField, '网页版地址'), 'https://half');
+    t.view.physicalSize = const Size(681, 540);
+    await settle(t, 4);
+    expect(find.text('https://half'), findsOneWidget);
   });
 
   testPage('打完地址直接点「测试连接」，用的是新打的', (t) async {

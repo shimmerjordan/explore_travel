@@ -116,8 +116,8 @@ class _LeaderboardScreenState extends ConsumerState<LeaderboardScreen> {
             '服务器地址',
             before.$1,
             (s, v) => s.copyWith(leaderboardServerUrl: v),
-            hint: 'https://ej.example.com',
-            helper: '空着就用组队填的那台，它们是同一种服务器',
+            hint: 'https://ej-backend.example.com',
+            helper: '空着就用组队填的那台。不是网页版的地址',
             keyboardType: TextInputType.url,
           ),
           SettingField(

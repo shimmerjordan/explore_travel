@@ -9,7 +9,7 @@ import 'package:explore_journal/services/device/device_profile.dart';
 import 'package:explore_journal/services/device/settings_transfer.dart';
 import 'package:explore_journal/services/device/shared_settings.dart';
 import 'package:explore_journal/ui/common/app_theme.dart';
-import 'package:explore_journal/ui/settings/device_transfer_screen.dart';
+import 'package:explore_journal/ui/backup/device_transfer_screen.dart';
 import 'package:explore_journal/ui/settings/update_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';

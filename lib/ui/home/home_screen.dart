@@ -8,10 +8,10 @@ import '../common/pixel.dart';
 import '../common/user_avatar.dart';
 import '../map/profile_sheet.dart';
 
-/// 「更多」页：底栏放不下的七个入口。
+/// 「更多」页：底栏放不下的八个入口。
 ///
-/// 每个功能只有一处入口：附近手账、组队、录制、足迹在底栏，排行榜在足迹页，图床和
-/// 导出导入在设置页。这里不重复它们。
+/// 每个功能只有一处入口：附近手账、组队、录制、足迹在底栏，排行榜在足迹页，图床在
+/// 设置页，网页版、车机互传和导入导出在「同步与备份」。这里不重复它们。
 class HomeScreen extends ConsumerWidget {
   const HomeScreen({super.key});
 
@@ -22,6 +22,7 @@ class HomeScreen extends ConsumerWidget {
     (_Tone.primary, Icons.layers_rounded, '图层', '/layers'),
     (_Tone.tertiary, Icons.auto_awesome_rounded, 'AI 规划', '/ai'),
     (_Tone.tertiary, Icons.headphones_rounded, '歌单', '/music'),
+    (_Tone.secondary, Icons.cloud_sync_rounded, '同步与备份', '/backup'),
     (_Tone.secondary, Icons.tune_rounded, '设置', '/settings'),
   ];
 
@@ -70,8 +71,9 @@ class HomeScreen extends ConsumerWidget {
             sliver: SliverPadding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
               sliver: SliverGrid(
-                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                  maxCrossAxisExtent: 240,
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  // 八个入口，两列四列都排得满，不会剩两个孤零零挂在下一行。
+                  crossAxisCount: MediaQuery.sizeOf(context).width < 720 ? 2 : 4,
                   mainAxisSpacing: 10,
                   crossAxisSpacing: 10,
                   mainAxisExtent: 72,
@@ -124,7 +126,7 @@ class _Tile extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Row(
             children: [
               Container(
@@ -137,7 +139,8 @@ class _Tile extends StatelessWidget {
               Expanded(
                 child: Text(
                   label,
-                  maxLines: 1,
+                  // 手机把界面调到特大时，「同步与备份」一行写不下。
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context)
                       .textTheme

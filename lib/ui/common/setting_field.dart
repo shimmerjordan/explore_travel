@@ -6,6 +6,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/providers.dart';
 import '../../core/prefs.dart';
 
+/// 一列输入框里，每个框四周留多少空。带说明的下面多留一点，不然说明和下一个框的名字
+/// 挤在一起，分不清是谁的。
+EdgeInsets fieldInsets({required bool helper}) =>
+    EdgeInsets.fromLTRB(16, 6, 16, helper ? 14 : 6);
+
 /// 一项文本设置：停手片刻、离开输入框、离开页面或切到别的应用时存一次；清空就是
 /// 撤掉这一项，存下空串。
 ///
@@ -22,7 +27,7 @@ class SettingField extends ConsumerStatefulWidget {
     this.secret = false,
     this.maxLines = 1,
     this.keyboardType,
-    this.padding = const EdgeInsets.fromLTRB(16, 6, 16, 6),
+    this.padding,
   });
 
   final String label;
@@ -42,7 +47,9 @@ class SettingField extends ConsumerStatefulWidget {
   final bool secret;
   final int maxLines;
   final TextInputType? keyboardType;
-  final EdgeInsetsGeometry padding;
+
+  /// 不给就是 [fieldInsets]。
+  final EdgeInsets? padding;
 
   static const settle = Duration(milliseconds: 600);
 
@@ -127,7 +134,7 @@ class _SettingFieldState extends ConsumerState<SettingField> {
 
   @override
   Widget build(BuildContext context) => Padding(
-        padding: widget.padding,
+        padding: widget.padding ?? fieldInsets(helper: widget.helper != null),
         child: TextField(
           controller: _text,
           focusNode: _focus,

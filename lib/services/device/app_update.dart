@@ -11,6 +11,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/own_server.dart';
+
 /// 应用内更新：看一份小清单，下载安装包，核对过再交给系统安装器。清单的格式和它放在哪里，
 /// 写在 docs/car.md 的「更新清单」一节；发版时由 scripts/update-manifest.py 生成。
 ///
@@ -87,23 +89,16 @@ AppRelease releaseFromPhone(Map<String, dynamic> app) => AppRelease(
 /// 安装包的真假靠清单里的指纹，清单的真假只能靠 https（仓库里那把签名钥匙是公开的，签名对
 /// 不能说明是我们发的）。不加密的 http 只有在自家局域网里才信得过。
 Uri? updateUrlFor(String? server) {
-  var s = (server ?? '').trim();
-  if (s.isEmpty) return null;
-  if (!s.contains('://')) s = 'http://$s';
-  final base = Uri.tryParse(s.endsWith('/') ? s : '$s/');
-  if (base == null || base.host.isEmpty) return null;
+  final base = serverUri(server ?? '');
+  if (base == null) return null;
   if (_exposed(base)) throw StateError('地址$_inTheClear');
-  return base.resolve(kUpdatePath);
+  return Uri.parse('$base/').resolve(kUpdatePath);
 }
 
 const _inTheClear = '是不加密的 http，又不在局域网里，不从那里更新';
 
 /// 不加密地走公网，路上谁都能改。
-bool _exposed(Uri u) => u.scheme == 'http' && !_athome.hasMatch(u.host);
-
-final _athome = RegExp(r'^(localhost|127\.|10\.|192\.168\.|169\.254\.'
-    r'|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.'
-    r'|[^.:]+$|.+\.(local|lan|home|internal)$)');
+bool _exposed(Uri u) => u.scheme == 'http' && !isHomeHost(u.host);
 
 /// 断了以后等多久再接着下。
 const _waits = [
@@ -408,7 +403,7 @@ class AppUpdater extends StateNotifier<UpdateState> {
         debugPrint('[Update] github: $e');
         if (e is StateError) rethrow;
         throw StateError(switch (mine) {
-          null => 'GitHub 连不上。在国内建议用自己的服务器：到「同步与备份 → 高级 → 网页版」里登录，'
+          null => 'GitHub 连不上。在国内建议用自己的服务器：到「同步与备份 → 网页版服务器」里登录，'
               '或者从手机把设置搬过来',
           StateError(:final message) => '自己的服务器：$message；GitHub 也连不上',
           FormatException() => '自己的服务器上还没有放安装包，GitHub 也连不上',

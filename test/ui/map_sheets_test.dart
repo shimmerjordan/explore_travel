@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -145,13 +146,19 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('更多页（$name）：七块一屏放得下', (tester) async {
+    testWidgets('更多页（$name）：八块一屏放得下', (tester) async {
       await pump(tester, size, const MaterialApp(home: HomeScreen()));
       for (final label in const [
-        '手账', '时间轴', '回放', '图层', 'AI 规划', '歌单', '设置', //
+        '手账', '时间轴', '回放', '图层', 'AI 规划', '歌单', '同步与备份', '设置', //
       ]) {
         final r = tester.getRect(find.text(label));
         expect(r.bottom, lessThan(size.height), reason: '$label $r');
+        expect(
+            tester
+                .renderObject<RenderParagraph>(find.text(label))
+                .didExceedMaxLines,
+            isFalse,
+            reason: '$label 没写全');
       }
       expect(tester.takeException(), isNull);
     });

@@ -123,7 +123,7 @@ class _UpdateScreenState extends ConsumerState<UpdateScreen> {
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
               child: Text(
                 server.isEmpty
-                    ? '从 GitHub 更新，国内可能连不上。在「同步与备份 → 高级 → 网页版」里登录过自己的服务器，就会先从那里更新。'
+                    ? '从 GitHub 更新，国内可能连不上。在「同步与备份 → 网页版服务器」里登录过自己的服务器，就会先从那里更新。'
                     : '先从自己的服务器更新，那里没有时再用 GitHub。\n$server',
                 style: muted,
               ),

@@ -200,16 +200,20 @@ void main() async {
     final nowhere = await join('x', url: '不是 地址');
     await until(() => nowhere.s.status.phase == GroupPhase.stopped);
     expect(nowhere.s.status.note, contains('服务器地址不对'));
-    final down = await join('y', url: 'http://127.0.0.1:9');
+    final down = await join('y', url: 'http://me:secret@127.0.0.1:9');
     await until(() => down.s.status.note != null);
-    expect(down.s.status, (phase: GroupPhase.connecting, note: '连不上服务器，正在自动重试'));
+    expect(down.s.status, (
+      phase: GroupPhase.connecting,
+      note: '连不上服务器（127.0.0.1:9），正在自动重试'
+    ));
   }, skip: skip);
 
   test('服务器还是旧版（没有这个接口）时说清楚', () async {
     server = await spawnBackend(env: {'EJ_MODULE_GROUP': '0'});
     final a = await join('aaa');
     await until(() => a.s.status.note != null);
-    expect(a.s.status.note, '服务器版本太旧，请更新服务端镜像，正在自动重试');
+    final at = Uri.parse(server.baseUrl).authority;
+    expect(a.s.status.note, '服务器版本太旧，请更新服务端镜像（$at），正在自动重试');
   }, skip: skip);
 
   test('测试连接：一句话说清是哪里的问题，不占席位', () async {
@@ -220,6 +224,8 @@ void main() async {
         (ok: false, text: '访问口令不对，请和服务器上的保持一致'));
     expect((await testRelay('ftp://x', null)).text, contains('服务器地址不对'));
     expect((await testRelay('http://127.0.0.1:9', null)).text, '连不上服务器');
+    expect((await testRelay('${server.baseUrl}/nope', null)).text,
+        '这个地址上没有组队用的服务器');
 
     // 反向代理没配升级：请求当普通的 GET 转给了服务端。
     final proxy = await HttpServer.bind('127.0.0.1', 0);
@@ -230,13 +236,36 @@ void main() async {
               .getUrl(Uri.parse('${server.baseUrl}${r.uri}')))
           .close();
       r.response.statusCode = up.statusCode;
-      await up.drain<void>();
-      await r.response.close();
+      await up.pipe(r.response);
       client.close();
     });
     expect((await testRelay('http://127.0.0.1:${proxy.port}', '口令 1')).text,
         contains('没有转发 WebSocket'));
   }, skip: skip);
+
+  test('填成了网页版的地址：直说，停下来不再重试', () async {
+    var asked = 0;
+    final web = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => web.close(force: true));
+    web.listen((r) async {
+      if (r.uri.path == '/healthz') {
+        r.response.write('{"status":"ok"}');
+      } else {
+        asked++;
+        r.response.write('<!DOCTYPE html>');
+      }
+      await r.response.close();
+    });
+    final url = 'http://127.0.0.1:${web.port}';
+    const why = '这是网页版的地址，组队用的是另一个，和排行榜是同一台';
+    expect(await testRelay(url, null), (ok: false, text: why));
+    expect(asked, 1);
+
+    final a = await join('aaa', url: url);
+    await until(() => a.s.status.phase == GroupPhase.stopped);
+    expect(a.s.status.note, why);
+    expect(asked, 2);
+  });
 }
 
 Future<void> until(bool Function() ok, {int seconds = 15}) async {

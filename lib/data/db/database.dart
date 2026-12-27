@@ -504,6 +504,11 @@ class AppDb extends _$AppDb {
           .getSingleOrNull())
       ?.value;
 
+  Stream<String?> watchMeta(String key) =>
+      (select(localMeta)..where((t) => t.key.equals(key)))
+          .watchSingleOrNull()
+          .map((row) => row?.value);
+
   /// [value] 为 null 时删除。
   Future<void> writeMeta(String key, String? value) async {
     if (value == null) {

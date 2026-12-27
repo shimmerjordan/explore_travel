@@ -194,6 +194,49 @@ class _RestoreDialogState extends State<_RestoreDialog> {
   }
 }
 
+/// 一组里最要紧的那件事：整行宽的按钮，下面一句说现在怎么样了。
+class MainAction extends StatelessWidget {
+  const MainAction({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.note,
+    required this.onPressed,
+    this.quiet = false,
+  });
+
+  final Widget icon;
+  final String label, note;
+  final VoidCallback? onPressed;
+
+  /// 一页里只有一个最要紧的，别的用淡一点的颜色。
+  final bool quiet;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final button = quiet ? FilledButton.tonalIcon : FilledButton.icon;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          button(
+            style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
+            onPressed: onPressed,
+            icon: icon,
+            label: Text(label),
+          ),
+          const SizedBox(height: 8),
+          Text(note,
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+        ],
+      ),
+    );
+  }
+}
+
 /// 口令输入框，默认遮住。
 class PasswordField extends StatefulWidget {
   const PasswordField(this.controller,

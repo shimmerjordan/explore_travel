@@ -76,6 +76,9 @@ class SyncEngine {
 
   final Ref ref;
 
+  /// 本机的键值表里，在这个位置上次同步完的时间记在哪一项。
+  static String doneKeyOf(SyncStorage storage) => 'sync_done:${storage.id}';
+
   /// 与云端双向同步。[credentialsPassphrase] 是给登录凭据加密的口令，空着就不带凭据。
   ///
   /// 口令由调用方传进来：引擎自己不碰设置，就不依赖 SharedPreferences，没有平台通道的
@@ -90,6 +93,10 @@ class SyncEngine {
       _run(storage, modules, credentialsPassphrase, onProgress, cancelToken,
           (sync) async {
         await sync.exchange(push: true);
+        // 有一部分没成的不算。
+        if (sync.pulled.errors.isEmpty) {
+          await sync.db.writeMeta(doneKeyOf(sync.storage), '${DateTime.now()}');
+        }
         return SyncUpResult(
             sync.uploaded, sync.deleted, sync.unchanged, sync.pulled);
       });

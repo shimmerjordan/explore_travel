@@ -2,8 +2,8 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
 import '../services/backup/backup_service.dart' show kVaultSecretKeys;
-import '../services/group/group_wire.dart' show relayUri;
 import '../services/security/secure_credentials.dart';
+import 'own_server.dart';
 import 'settings_file.dart';
 
 /// 轨迹粗细的档数与默认档，见 [AppSettings.trailLevel]。
@@ -128,13 +128,8 @@ class AppSettings {
     final own = _server(leaderboardServerUrl, leaderboardServerToken);
     if (own != null) return own;
     final (:url, :token) = relayServer;
-    final uri = relayUri(url, '');
-    return uri == null
-        ? (url: '', token: '')
-        : (
-            url: '${uri.replace(scheme: uri.scheme == 'ws' ? 'http' : 'https')}',
-            token: token
-          );
+    final uri = serverUri(url);
+    return uri == null ? (url: '', token: '') : (url: '$uri', token: token);
   }
 
   static ({String url, String token})? _server(String? url, String? token) =>

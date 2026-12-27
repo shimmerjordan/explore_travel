@@ -13,6 +13,8 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' show sha256;
 
+import '../../core/own_server.dart' show serverUri;
+
 /// 状态的种类。
 abstract final class StateKey {
   static const profile = 0;
@@ -432,31 +434,11 @@ String roomIdOf(String groupId) {
 }
 
 /// 把用户填的服务器地址变成 WebSocket 地址；认不出来返回 null。
-///
-/// 没写 http(s) 时按 https 处理（隧道和反向代理都是），只有内网 IP 例外——那里
-/// 基本不会有证书。
 Uri? relayUri(String input, String path, [Map<String, String>? query]) {
-  var s = input.trim().replaceAll('：', ':');
-  if (!s.contains('://')) {
-    final local =
-        RegExp(r'^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)');
-    s = '${local.hasMatch(s) ? 'ws' : 'wss'}://$s';
-  }
-  final uri = Uri.tryParse(s);
-  final scheme =
-      const {'http': 'ws', 'https': 'wss', 'ws': 'ws', 'wss': 'wss'}[uri?.scheme];
-  if (scheme == null || uri!.host.isEmpty || uri.host.contains(RegExp(r'[\s%]'))) {
-    return null;
-  }
-  // 有人会把完整的接口地址粘进来。
-  final prefix =
-      uri.path.replaceFirst(RegExp(r'(/group/v\d+(/\w+)?)?/*$'), '');
-  return Uri(
-    scheme: scheme,
-    userInfo: uri.userInfo,
-    host: uri.host,
-    port: uri.hasPort ? uri.port : null,
-    path: '$prefix$path',
+  final base = serverUri(input);
+  return base?.replace(
+    scheme: base.scheme == 'http' ? 'ws' : 'wss',
+    path: '${base.path}$path',
     queryParameters: query,
   );
 }

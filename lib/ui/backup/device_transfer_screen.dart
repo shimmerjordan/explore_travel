@@ -10,8 +10,8 @@ import '../../services/device/app_update.dart';
 import '../../services/device/settings_transfer.dart';
 import '../../services/device/shared_settings.dart';
 import '../common/failure.dart';
+import '../settings/update_screen.dart';
 import '../widgets/responsive_content.dart';
-import 'update_screen.dart';
 
 /// 把设置从手机搬到车机。两台设备都开着这一页：手机上出 6 位数字，车机上输进去。
 class DeviceTransferScreen extends StatefulWidget {
@@ -169,7 +169,7 @@ class _SendState extends ConsumerState<_Send> {
       children: [
         const Text('1. 让车机和手机连同一个 Wi‑Fi，或者让车机连手机开的热点。'),
         const SizedBox(height: 8),
-        const Text('2. 在车机上打开「设置 → 从手机接收设置」，输入这 6 位数字。'),
+        const Text('2. 在车机上打开「同步与备份 → 从手机接收设置」，输入这 6 位数字。'),
         const SizedBox(height: 16),
         Text(
           s.addresses.isEmpty

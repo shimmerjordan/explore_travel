@@ -1,6 +1,8 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 
+import '../../core/own_server.dart' show isHomeHost;
+
 /// Why [HttpGuardInterceptor] rejected a request, as a TYPE rather than a bare
 /// string.
 ///
@@ -55,7 +57,7 @@ class HttpGuardInterceptor extends Interceptor {
       RequestOptions options, RequestInterceptorHandler handler) {
     final uri = options.uri;
     if (uri.scheme == 'http' &&
-        !_isPrivate(uri.host) &&
+        !isHomeHost(uri.host) &&
         !allowCleartextHosts.contains(uri.host)) {
       handler.reject(
         DioException(
@@ -68,26 +70,6 @@ class HttpGuardInterceptor extends Interceptor {
       return;
     }
     handler.next(options);
-  }
-
-  /// True if [host] is a loopback, a RFC1918 IPv4, or Tailscale's
-  /// 100.64.0.0/10 CGN range. `.local` mDNS names are also accepted —
-  /// they only resolve on-LAN anyway.
-  static bool _isPrivate(String host) {
-    if (host.isEmpty) return false;
-    if (host == 'localhost' || host.endsWith('.local')) return true;
-    final p = host.split('.');
-    if (p.length != 4) return false;
-    final a = int.tryParse(p[0]);
-    final b = int.tryParse(p[1]);
-    if (a == null || b == null) return false;
-    if (a == 127) return true; // 127.0.0.0/8 loopback
-    if (a == 10) return true; // 10.0.0.0/8
-    if (a == 192 && b == 168) return true; // 192.168.0.0/16
-    if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-    if (a == 100 && b >= 64 && b <= 127) return true; // CGNAT (Tailscale)
-    if (a == 169 && b == 254) return true; // 169.254.0.0/16 link-local
-    return false;
   }
 }
 

@@ -4,7 +4,7 @@ import 'dart:math' as math;
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 
-import '../group/group_wire.dart' show relayUri;
+import '../../core/own_server.dart';
 import '../security/http_guard.dart';
 import 'leaderboard_model.dart';
 import 'leaderboard_service.dart';
@@ -56,13 +56,12 @@ class LeaderboardServer {
 
   Future<void> _sync(String url, String token, String me,
       Future<void> Function() publish) async {
-    final uri = relayUri(url, '');
+    final uri = serverUri(url);
     if (uri == null) {
       await publish();
       throw StateError('服务器地址填得不对');
     }
-    final base =
-        '${uri.replace(scheme: uri.scheme == 'ws' ? 'http' : 'https')}';
+    final base = '$uri';
     final dio = _dio(uri.host);
     try {
       await Future.wait([_pull(dio, base, me), publish()]);
@@ -71,7 +70,7 @@ class LeaderboardServer {
     } on DioException catch (e) {
       switch (e.response?.statusCode) {
         case 404:
-          throw StateError(_notHere);
+          throw await _notHere(dio, base);
         case 429:
           throw StateError(_tooOften);
         default:
@@ -82,8 +81,12 @@ class LeaderboardServer {
     }
   }
 
-  static const _notHere = '这个地址上没有排行榜服务',
-      _tooOften = '刷新得太勤了，过一分钟再来';
+  static const _tooOften = '刷新得太勤了，过一分钟再来';
+
+  static Future<StateError> _notHere(Dio dio, String base) async =>
+      StateError(await whichServer(dio, base) == OwnServer.web
+          ? '这是网页版的地址，排行榜用的是另一个，和组队是同一台'
+          : '这个地址上没有排行榜服务');
 
   Future<void> _pull(Dio dio, String base, String me) async {
     final who = '$base $me';
@@ -98,7 +101,7 @@ class LeaderboardServer {
     );
     if (r.statusCode == 304) return;
     // 填成了网页的地址，回来的是一张网页。
-    if (r.data is! List) throw StateError(_notHere);
+    if (r.data is! List) throw await _notHere(dio, base);
     final rows = {
       for (final row in (r.data as List).cast<Map<String, dynamic>>())
         LeaderboardEntry.fromJson(row): row

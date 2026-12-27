@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
+
+import '../../core/own_server.dart';
 import '../security/http_guard.dart';
 
 /// A successful `POST /api/session`.
@@ -104,7 +106,7 @@ class HttpAdminConfigClient implements AdminConfigClient {
       }
       return AdminLoginResult(token, j['is_default_password'] == true);
     } on DioException catch (e) {
-      throw _mapError(e, '登录失败', authMessage: '用户名或密码错误');
+      throw await _mapError(e, '登录失败', authMessage: '用户名或密码错误');
     }
   }
 
@@ -116,7 +118,7 @@ class HttpAdminConfigClient implements AdminConfigClient {
       if (j == null || j.isEmpty) return null;
       return j;
     } on DioException catch (e) {
-      throw _mapError(e, '读取配置失败');
+      throw await _mapError(e, '读取配置失败');
     }
   }
 
@@ -125,7 +127,7 @@ class HttpAdminConfigClient implements AdminConfigClient {
     try {
       await _dio.put('/api/config', data: cfg, options: _bearer(token));
     } on DioException catch (e) {
-      throw _mapError(e, '上传配置失败');
+      throw await _mapError(e, '上传配置失败');
     }
   }
 
@@ -137,7 +139,7 @@ class HttpAdminConfigClient implements AdminConfigClient {
       // A 401 means the session is already gone — that IS the outcome we
       // wanted, so it isn't a failure.
       if (e.response?.statusCode == 401) return;
-      throw _mapError(e, '注销会话失败');
+      throw await _mapError(e, '注销会话失败');
     }
   }
 
@@ -157,10 +159,19 @@ class HttpAdminConfigClient implements AdminConfigClient {
     return null;
   }
 
-  Exception _mapError(DioException e, String fallback,
-      {String authMessage = '会话已过期，请重新登录'}) {
+  Future<Exception> _mapError(DioException e, String fallback,
+      {String authMessage = '会话已过期，请重新登录'}) async {
     final code = e.response?.statusCode ?? 0;
     if (code == 401) return AdminAuthException(401, authMessage);
+    // Only an address the user typed can be the wrong one; the browser build
+    // talks to whoever served the page.
+    if (code == 404 && _dio.options.baseUrl.isNotEmpty) {
+      return AdminConfigException(
+          404,
+          await whichServer(_dio, '') == OwnServer.group
+              ? '这是组队和排行榜用的地址，网页版是另一个：在浏览器里打开能看到足迹的那个'
+              : '这个地址上没有网页版，要填在浏览器里打开能看到足迹的那个');
+    }
     // The server caps PUT /api/config at 256 KiB. Reporting that as a generic
     // failure would send the user hunting for a network problem that isn't
     // there.

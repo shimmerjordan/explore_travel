@@ -225,6 +225,13 @@ void main() {
       expect(await why(url, 'wrong'), '更新失败 · 服务器的访问口令不对');
       expect(await why(url, 'sekrit'), '');
       expect(await why('$url/nope'), '更新失败 · 这个地址上没有排行榜服务');
+      final web = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => web.close(force: true));
+      web.listen((q) => q.response
+        ..write(q.uri.path == '/healthz' ? '{"status":"ok"}' : '<!DOCTYPE html>')
+        ..close());
+      expect(await why('http://127.0.0.1:${web.port}'),
+          '更新失败 · 这是网页版的地址，排行榜用的是另一个，和组队是同一台');
       expect(await why('不是地址 '), '更新失败 · 服务器地址填得不对');
       expect(await why('http://127.0.0.1:1'), '更新失败 · 网络连不上');
       final full = await backend({'LB_MAX_MB': '0.0001'});

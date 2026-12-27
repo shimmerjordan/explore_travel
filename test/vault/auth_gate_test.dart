@@ -267,17 +267,17 @@ void main() {
       // old code silently sent the request anyway.
       final msg = validateLoginInput(
           needsServer: true, server: '  ', username: 'admin', password: 'pw');
-      expect(msg, '请填写服务器地址，例如 http://192.168.1.9:48080');
+      expect(msg, '请填写网页版地址');
     });
 
     test('native: a non-URL address is rejected with the reason', () {
       expect(
           validateLoginInput(
               needsServer: true,
-              server: '192.168.1.9:48080', // no scheme
+              server: 'ftp://192.168.1.9',
               username: 'admin',
               password: 'pw'),
-          '服务器地址要写全，以 http:// 或 https:// 开头');
+          contains('网页版地址不对'));
     });
 
     test('an empty username or password never spends a login attempt', () {

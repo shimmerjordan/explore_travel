@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
+import '../../core/own_server.dart';
 import '../../core/prefs.dart';
 import '../../core/settings_file.dart';
 import 'admin_config_client.dart';
@@ -89,25 +90,11 @@ class ConfigSyncController {
   /// session's own property; nothing outside [_adoptSession] can rewrite it.
   String? get sessionBaseUrl => _token == null ? null : _sessionBaseUrl;
 
-  /// Validate + normalize the console base URL. The user's own NAS is
-  /// frequently a LAN host (http://192.168.x.x:48080), so — unlike proxy
-  /// targets — private addresses and plain http are ALLOWED here (this is the
-  /// server the user explicitly trusts); we only require a parseable absolute
-  /// http(s) URL.
-  static String normalizeServerUrl(String raw) {
-    final s = raw.trim();
-    final u = Uri.tryParse(s);
-    if (u == null || !u.hasScheme || (u.scheme != 'http' && u.scheme != 'https') ||
-        u.host.isEmpty) {
-      throw ArgumentError('服务器地址要写全，以 http:// 或 https:// 开头');
-    }
-    return s.endsWith('/') ? s.substring(0, s.length - 1) : s;
-  }
-
   /// Log into the console and pull its config down (local-first merge).
   ///
   /// An empty [serverUrl] means same-origin — the browser build has no address
   /// to ask for, since the console serves the page and sends no CORS headers.
+  /// Anything else must be an address [serverUri] can read.
   /// Returns the server's own report of whether the admin password is still
   /// the shipped default.
   Future<bool> login({
@@ -115,7 +102,7 @@ class ConfigSyncController {
     required String username,
     required String password,
   }) async {
-    final url = serverUrl.trim().isEmpty ? '' : normalizeServerUrl(serverUrl);
+    final url = serverUrl.isEmpty ? '' : '${serverUri(serverUrl)!}';
     final client = _clientFactory(url);
     final result = await client.login(username, password);
     await _adoptSession(client, url, result.token);

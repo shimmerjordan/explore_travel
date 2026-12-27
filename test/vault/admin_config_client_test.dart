@@ -206,11 +206,10 @@ void main() {
   group('error copy the user actually reads', () {
     test('the cleartext guard\'s reason reaches the user, translated （F3）',
         () async {
-      // `http://synology:5000` — a bare hostname is not private, so the guard
-      // rejects it with the diagnostic in DioException.error and a NULL
-      // message. Reading only `message` turned all of this into
-      // "无法连接到服务器：登录失败".
-      final rig = _rig('http://synology:5000', (_) => _json(200, {}));
+      // The guard rejects a public host with the diagnostic in
+      // DioException.error and a NULL message. Reading only `message` turned
+      // all of this into "无法连接到服务器：登录失败".
+      final rig = _rig('http://nas.example.com:5000', (_) => _json(200, {}));
       Object? caught;
       try {
         await rig.client.login('admin', 'pw');
@@ -219,7 +218,8 @@ void main() {
       }
       expect(caught, isA<AdminConfigException>());
       final msg = (caught! as AdminConfigException).message;
-      expect(msg, contains('synology'), reason: 'name the host at fault');
+      expect(msg, contains('nas.example.com'),
+          reason: 'name the host at fault');
       expect(msg, contains('https://'));
       expect(msg, contains('局域网'), reason: 'and what to do instead');
       expect(msg, isNot(contains('登录失败')),
@@ -227,6 +227,11 @@ void main() {
       expect(msg, isNot(contains('Refused')), reason: 'no English at the user');
       // ignore: avoid_print
       print('CLEARTEXT → $msg');
+
+      // A bare name only means something to the router at home.
+      final home = _rig('http://synology:5000',
+          (_) => _json(200, {'ok': true, 'token': 't'}));
+      expect((await home.client.login('admin', 'pw')).token, 't');
     });
 
     test('429 becomes a wait instruction and carries Retry-After （F4）',
@@ -296,6 +301,40 @@ void main() {
       expect(msg, isNot(contains('certificate')));
       // ignore: avoid_print
       print('BAD CERT → $msg');
+    });
+
+    test('404: says which address was typed instead, without spending a login',
+        () async {
+      Future<(String, List<String>)> login(
+          String baseUrl, ResponseBody Function() healthz) async {
+        final rig = _rig(baseUrl, (o) {
+          if (o.path == '/healthz') return healthz();
+          return _json(404, {'error': 'not found'});
+        });
+        try {
+          await rig.client.login('admin', 'pw');
+        } on AdminConfigException catch (e) {
+          expect(e.statusCode, 404);
+          return (e.message, rig.adapter.uris);
+        }
+        fail('a 404 is not a login');
+      }
+
+      const typed = 'https://ej-backend.example.com';
+      final (group, asked) =
+          await login(typed, () => ResponseBody.fromString('ok', 200));
+      expect(group, startsWith('这是组队和排行榜用的地址，网页版是另一个'));
+      expect(asked, ['$typed/api/session', '$typed/healthz']);
+
+      final (stranger, _) =
+          await login(typed, () => ResponseBody.fromString('nope', 404));
+      expect(stranger, startsWith('这个地址上没有网页版'));
+
+      // The browser never typed an address, so none can be wrong.
+      final (page, same) =
+          await login('', () => fail('nothing to ask in the browser'));
+      expect(page, '登录失败（HTTP 404）：not found');
+      expect(same, ['/api/session']);
     });
 
     test('a reason that only exists in `error` is not dropped', () async {

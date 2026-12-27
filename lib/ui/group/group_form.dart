@@ -218,7 +218,7 @@ class _GroupFormState extends ConsumerState<GroupForm> {
               onChanged: _changed,
               decoration: const InputDecoration(
                 labelText: '服务器地址',
-                hintText: 'https://ej.example.com',
+                hintText: 'https://ej-backend.example.com',
               ),
             ),
             gap,

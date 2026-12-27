@@ -10,8 +10,10 @@ Explore Journal **不强制任何后端**：排行榜能靠二维码和组队互
 | `ej-backend` | **48081** | 社区排行榜 + 组队中继 | 第一、二部分 |
 | `web-front` | **48080** | 浏览器里回看足迹（配置保管 + 看板 + 静态托管） | 只在本文第三部分「Web 展示版接入」出现；部署见 [web-display-deploy.md](web-display-deploy.md) |
 
-下文里「**服务器地址**」在排行榜与组队两节指 ej-backend（如 `http://1.2.3.4:48081`），
-在 Web 展示版那节指 web-front（如 `http://<NAS>:48080`）。
+App 里排行榜和组队的「**服务器地址**」填 ej-backend（如 `http://1.2.3.4:48081`），「**网页版地址**」
+填 web-front（如 `http://<NAS>:48080`）。分不清就用浏览器打开看看：能看到登录页或足迹的是
+web-front；ej-backend 没有网页，打开是 404，在末尾加上 `/healthz` 会回一个 `ok`。填反了 App 也会
+认出来，告诉你该填哪个。
 
 > **2026-09-05 起两者合并进同一个镜像同一个容器**（仓库根的 `Dockerfile`，
 > supervisord 带起两个进程，各自仍以 UID 1000 / 65532 运行、各写自己的数据目录）。
@@ -411,6 +413,7 @@ docker exec ej-app supervisorctl -c /etc/supervisor/conf.d/supervisord.conf rest
 | 访问口令不对 | 和服务端的 `GROUP_TOKEN` 对一下，两边要一字不差 |
 | 服务器在，但它前面的反向代理没有转发 WebSocket | 给反向代理加上 `Upgrade` 那几行，见「方式 1」 |
 | 服务器版本太旧 | 更新服务端镜像。App 和服务端要一起升级 |
+| 这是网页版的地址 | 填成 web-front 了，换成 ej-backend 的地址 |
 | 连不上服务器 / 安全证书有问题 | 查地址、端口、域名和证书 |
 | 队友名字下写着「群组口令和你不一样」 | 两边改成同一个，再重新连接 |
 
@@ -418,8 +421,8 @@ docker exec ej-app supervisorctl -c /etc/supervisor/conf.d/supervisord.conf rest
 
 这条链路的方向和上面两节相反：**手机是配置的权威，往服务端推**；浏览器只读。
 
-1. **设置 → 同步与备份 → 高级 → 「网页版」**
-2. **服务器地址** 填 web-front 的地址（`http://<NAS>:48080`）
+1. **更多 → 同步与备份 → 「网页版服务器」**
+2. **网页版地址** 填 web-front 的地址（`http://<NAS>:48080`）
 3. **用户名** 默认 `admin`；**密码**是服务端的 admin 口令（新部署是 `admin`）
 4. 点 **「登录并推送当前配置」**
 

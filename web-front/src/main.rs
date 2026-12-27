@@ -1366,7 +1366,7 @@ fn handle_dav(
 /// a config without a usable URL. The distinction is invisible to the caller
 /// and the fix is the same, so telling them apart would only invite guessing.
 const DAV_UNCONFIGURED: &str = "这台服务器上还没有 WebDAV 的地址和账号，先在手机上把配置\
-推过来：设置 → 同步与备份 → 高级 → 网页版";
+推过来：更多 → 同步与备份 → 网页版服务器";
 
 fn no_store(out: Out) -> Out {
     out.with("Cache-Control", "no-store")

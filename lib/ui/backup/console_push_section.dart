@@ -2,18 +2,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
+import '../../core/own_server.dart';
 import '../../core/prefs.dart';
 import '../../services/vault/admin_config_client.dart' show AdminAuthException;
 import '../../services/vault/auth_controller.dart'
     show defaultPasswordWarningProvider, kConsoleLogoutNotNotifiedNotice;
-import '../../services/vault/config_sync_controller.dart'
-    show ConfigSyncController;
 import '../auth/login_screen.dart' show humanizeLoginError, validateLoginInput;
 import '../common/failure.dart';
 import '../common/section_header.dart';
-import 'backup_task.dart' show PasswordField;
+import '../common/setting_field.dart' show fieldInsets;
+import 'backup_task.dart' show MainAction, PasswordField;
 
-/// 「网页版」：把这台设备的同步配置推到自己搭的网页服务，浏览器打开就能只读查看足迹。
+/// 「网页版服务器」：把这台设备的同步配置推到自己搭的网页服务，浏览器打开就能只读查看足迹。
 /// 登录、推送、退出都在这里。
 class ConsolePushSection extends ConsumerStatefulWidget {
   const ConsolePushSection({super.key});
@@ -97,7 +97,7 @@ class _ConsolePushSectionState extends ConsumerState<ConsolePushSection> {
     var loggedIn = !login;
     try {
       if (login) {
-        final url = ConfigSyncController.normalizeServerUrl(_server.text);
+        final url = '${serverUri(_server.text)}';
         warn.state = await sync.login(
           serverUrl: url,
           username: _username.text.trim(),
@@ -170,12 +170,12 @@ class _ConsolePushSectionState extends ConsumerState<ConsolePushSection> {
     final moved = sync.isLoggedIn &&
         session != null &&
         _server.text.trim().isNotEmpty &&
-        !_sameServer(_server.text, session);
+        '${serverUri(_server.text)}' != session;
     final login = !sync.isLoggedIn || moved;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const SectionHeader('网页版'),
+        const SectionHeader('网页版服务器'),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
           child: Text('把云同步、图床和 AI 的配置推到自己搭的网页服务，浏览器打开就能看足迹，只能看不能改。',
@@ -184,50 +184,54 @@ class _ConsolePushSectionState extends ConsumerState<ConsolePushSection> {
                   .bodySmall
                   ?.copyWith(color: cs.onSurfaceVariant)),
         ),
-        _field(_server, '服务器地址',
-            hint: 'http://192.168.1.9:48080', keyboard: TextInputType.url),
+        _field(_server, '网页版地址',
+            hint: 'https://ej-front.example.com',
+            helper: '用浏览器打开能看到足迹的那个，不是组队、排行榜那个',
+            keyboard: TextInputType.url),
         _field(_username, '用户名'),
         Padding(
-          padding: _around,
+          padding: fieldInsets(helper: true),
           child: PasswordField(_password,
               label: '密码',
               helper: '不会存在这台设备上',
               onSubmitted: (_) => _push(login: login)),
         ),
-        ListTile(
-          leading: _busy
+        MainAction(
+          quiet: true,
+          icon: _busy
               ? const SizedBox.square(
-                  dimension: 24,
-                  child: CircularProgressIndicator(strokeWidth: 2.4))
+                  dimension: 18, child: CircularProgressIndicator(strokeWidth: 2))
               : Icon(login ? Icons.login_rounded : Icons.cloud_upload_rounded),
-          title: Text(_expired
+          label: _expired
               ? '重新登录并推送'
               : login
                   ? '登录并推送当前配置'
-                  : '推送当前配置'),
-          subtitle: Text(moved
+                  : '推送当前配置',
+          note: moved
               ? '服务器地址改过了，要重新登录'
               : login
                   ? '这台设备上没设过的，会先用服务器上存的补齐'
                   : _pushedAt == null
                       ? '已登录'
-                      : '已登录 · 上次推送 ${TimeOfDay.fromDateTime(_pushedAt!).format(context)}'),
-          enabled: !_busy,
-          onTap: () => _push(login: login),
+                      : '已登录 · 上次推送 ${TimeOfDay.fromDateTime(_pushedAt!).format(context)}',
+          onPressed: _busy ? null : () => _push(login: login),
         ),
+        if (_message != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Semantics(
+              liveRegion: true,
+              child: Text(_message!,
+                  style: TextStyle(
+                      color: _failed ? cs.error : cs.onSurfaceVariant)),
+            ),
+          ),
         if (sync.isLoggedIn)
           ListTile(
             leading: const Icon(Icons.logout_rounded),
             title: const Text('退出登录'),
             enabled: !_busy,
             onTap: _logout,
-          ),
-        if (_message != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: Text(_message!,
-                style:
-                    TextStyle(color: _failed ? cs.error : cs.onSurfaceVariant)),
           ),
         if (ref.watch(defaultPasswordWarningProvider))
           Container(
@@ -247,12 +251,10 @@ class _ConsolePushSectionState extends ConsumerState<ConsolePushSection> {
     );
   }
 
-  static const _around = EdgeInsets.fromLTRB(16, 6, 16, 6);
-
   Widget _field(TextEditingController controller, String label,
-          {String? hint, TextInputType? keyboard}) =>
+          {String? hint, String? helper, TextInputType? keyboard}) =>
       Padding(
-        padding: _around,
+        padding: fieldInsets(helper: helper != null),
         child: TextField(
           controller: controller,
           enabled: !_busy,
@@ -262,25 +264,10 @@ class _ConsolePushSectionState extends ConsumerState<ConsolePushSection> {
           decoration: InputDecoration(
             labelText: label,
             hintText: hint,
+            helperText: helper,
+            helperMaxLines: 2,
             border: const OutlineInputBorder(),
           ),
         ),
       );
-}
-
-/// 是不是同一台服务器：协议、主机名不分大小写，末尾有没有斜杠不要紧。
-bool _sameServer(String a, String b) {
-  (String, String, int, String)? key(String s) {
-    final u = Uri.tryParse(s.trim());
-    return u == null
-        ? null
-        : (
-            u.scheme.toLowerCase(),
-            u.host.toLowerCase(),
-            u.port,
-            u.path.endsWith('/') ? u.path.substring(0, u.path.length - 1) : u.path
-          );
-  }
-
-  return key(a) == key(b);
 }
