@@ -36,6 +36,7 @@ import 'app/providers.dart'
 import 'services/device/device_bridge.dart';
 import 'services/device/device_profile.dart';
 import 'services/fog/fow_link.dart' show fowLinkServiceProvider;
+import 'services/map/tile_loader.dart' show tileLoader;
 import 'services/vault/auth_controller.dart';
 import 'ui/auth/login_screen.dart';
 import 'services/debug/log_buffer.dart';
@@ -194,12 +195,14 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
   Timer? _visitKick;
 
   /// 打开应用、从后台回来，过一会儿与世界迷雾对一次（设置里开了才有动作），没传完的手账
-  /// 照片也接着传，隔了一天就看看有没有新版本。等一等是让地图先画完、网络先连上。
+  /// 照片也接着传，隔了一天就看看有没有新版本、整理一次底图缓存。等一等是让地图先画完、
+  /// 网络先连上。
   void _syncFogSoon() {
     _fogSync?.cancel();
     _fogSync = Timer(const Duration(seconds: 15), () {
       ref.read(fowLinkServiceProvider).autoSync();
       ref.read(uploadQueueProvider).resume();
+      unawaited(tileLoader.store?.tidy());
       if (ref.read(deviceProvider).facts.sdk > 0) {
         ref.read(updateProvider.notifier).checkDaily();
       }

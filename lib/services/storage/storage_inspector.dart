@@ -8,7 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../core/journal_content.dart';
 import '../../data/db/database.dart';
 import '../imghost/upload_queue.dart';
-import '../map/cached_tile_provider.dart';
+import '../map/tile_loader.dart';
 import '../media/journal_draft.dart';
 
 /// One measured bucket of on-disk data: total bytes + file count.
@@ -143,17 +143,7 @@ class StorageInspector {
     final paths = await _paths();
     final dir = Directory(p.join(paths.cache, 'explore_map_tiles'));
     final before = await _dirSize(dir);
-    await mapTileCacheManager.emptyCache();
-    // emptyCache clears the index; sweep any stragglers on disk too.
-    if (await dir.exists()) {
-      await for (final e in dir.list(recursive: true, followLinks: false)) {
-        if (e is File) {
-          try {
-            await e.delete();
-          } catch (_) {}
-        }
-      }
-    }
+    await tileLoader.store?.clear();
     return before - await _dirSize(dir);
   }
 

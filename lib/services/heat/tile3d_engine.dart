@@ -1,21 +1,20 @@
 import 'package:flutter/painting.dart' show decodeImageFromList;
 import 'dart:ui' as ui;
 
-import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../models/models.dart';
-import '../map/cached_tile_provider.dart' show cachedTileBytes;
-import '../map/tile_providers.dart' show rasterTileUrl;
+import '../map/tile_loader.dart' show tileLoader;
+import '../map/tile_providers.dart';
 import 'heat_source.dart';
 import 'heat_tile_provider.dart' show bakeHeatTile;
 
 /// Tile store behind the 3D heat map — the loading half of the
 /// Google-Maps-style renderer:
 ///
-///  * base raster tiles fetched through the SAME on-disk cache as the 2D map
-///    (`mapTileCacheManager`), so anything you've browsed in 2D is instantly
-///    there in 3D and everything works offline within covered regions;
+///  * base raster tiles come from the same [tileLoader] as the 2D map, so
+///    anything you've browsed in 2D is instantly there in 3D and everything
+///    works offline within covered regions;
 ///  * while a tile is in flight the renderer asks [baseTileOrAncestor] and
 ///    draws the best cached ANCESTOR's sub-rect scaled up (the classic
 ///    "blurry-then-sharp" progressive loading);
@@ -26,19 +25,21 @@ import 'heat_tile_provider.dart' show bakeHeatTile;
 ///
 /// Listeners fire once per arrived tile batch; the painter repaints on it.
 class Tile3DEngine extends ChangeNotifier {
-  final MapProvider provider;
-  final MapStyle style;
-  final String? customOsmUrl;
-  final String? ovitalUrl;
+  final TileTemplate _from;
   HeatSnapshot _heat;
 
   Tile3DEngine({
-    required this.provider,
-    required this.style,
+    required MapProvider provider,
+    required MapStyle style,
     required HeatSnapshot heat,
-    this.customOsmUrl,
-    this.ovitalUrl,
-  }) : _heat = heat;
+    String? customOsmUrl,
+    String? ovitalUrl,
+  })  : _heat = heat,
+        _from = rasterTileTemplate(
+            provider: provider,
+            style: style,
+            customOsmUrl: customOsmUrl,
+            ovitalUrl: ovitalUrl);
 
   /// 已经画好的瓦片先留着，新的一张张烘好再换下来，换样式时不会整屏一闪。
   set heat(HeatSnapshot snap) {
@@ -59,7 +60,6 @@ class Tile3DEngine extends ChangeNotifier {
   final _baseFailed = <int, DateTime>{};
   final _heatFailed = <int>{};
   final _used = <int>{};
-  Dio? _dio;
   bool _disposed = false;
 
   static int _key(int z, int x, int y) => (z << 40) | (x << 20) | y;
@@ -171,30 +171,10 @@ class Tile3DEngine extends ChangeNotifier {
       return;
     }
     _pendingBase.add(k);
+    final url = tileUrl(_from, x, y, z);
     () async {
       try {
-        final url = rasterTileUrl(
-          provider: provider,
-          style: style,
-          customOsmUrl: customOsmUrl,
-          ovitalUrl: ovitalUrl,
-          z: z,
-          x: x,
-          y: y,
-        );
-        Uint8List bytes;
-        if (kIsWeb) {
-          // No file system on web; the browser HTTP cache does the caching.
-          _dio ??= Dio();
-          final r = await _dio!.get<List<int>>(url,
-              options: Options(responseType: ResponseType.bytes));
-          bytes = Uint8List.fromList(r.data ?? const []);
-        } else {
-          // Same persistent cache as the 2D map — shared offline coverage.
-          bytes = await cachedTileBytes(url);
-        }
-        if (bytes.isEmpty) throw StateError('empty tile');
-        final img = await decodeImageFromList(bytes);
+        final img = await decodeImageFromList(await tileLoader.bytes(url));
         if (_disposed) {
           img.dispose();
           return;
@@ -205,6 +185,7 @@ class Tile3DEngine extends ChangeNotifier {
       } catch (e) {
         _baseFailed[k] = DateTime.now();
         debugPrint('[HEAT3D] tile $z/$x/$y failed: $e');
+        tileLoader.discard(url);
       } finally {
         _pendingBase.remove(k);
       }

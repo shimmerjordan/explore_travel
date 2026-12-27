@@ -15,7 +15,7 @@ import '../../core/prefs.dart';
 import '../../data/db/database.dart';
 import '../../services/geo/coord_converter.dart';
 import '../../services/group/group_session.dart' show groupColorOf;
-import '../../services/map/tile_providers.dart';
+import '../../services/map/base_tile_layer.dart';
 import '../../services/playback/keep_awake.dart';
 import '../../services/playback/quick_video_encoder_sink.dart';
 import '../../services/playback/replay_model.dart';
@@ -272,7 +272,7 @@ class _ReplayPlayerState extends ConsumerState<ReplayPlayer>
         },
       ),
       children: [
-        buildTileLayer(
+        BaseTileLayer(
           provider: s.mapProvider,
           style: s.mapStyle,
           customOsmUrl: s.customOsmTileUrl,

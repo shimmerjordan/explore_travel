@@ -16,13 +16,17 @@ import 'package:explore_journal/app/providers.dart';
 import 'package:explore_journal/app/recording_controller.dart';
 import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/main.dart';
+import 'package:explore_journal/models/models.dart' show MapProvider;
 import 'package:explore_journal/services/device/device_profile.dart';
 import 'package:explore_journal/services/geo/coord_converter.dart';
+import 'package:explore_journal/services/map/tile_loader.dart';
 import 'package:explore_journal/services/map/fog_tile_layer.dart';
 import 'package:explore_journal/services/ai/chat_session.dart';
 import 'package:explore_journal/ui/companion/companion_card.dart';
 import 'package:explore_journal/ui/heat/heat_tilt_screen.dart';
 import 'package:explore_journal/ui/map/map_screen.dart';
+
+import '../support/fake_tiles.dart';
 
 /// 单次定位永远要不到，位置只会从流里来：车库里启动、出库后才有信号。
 class _FakeGeo extends GeolocatorPlatform {
@@ -85,6 +89,7 @@ const _screens = {
   '车机分屏特大 524×415': (Size(524, 415), 43.0),
   '手机横屏 852×393': (Size(852, 393), 24.0),
   '手机竖屏 393×852': (Size(393, 852), 40.0),
+  '手机竖屏特大 302×671': (Size(302, 671), 31.0),
   '手机分屏 411×400': (Size(411, 400), 24.0),
   '手机分屏大 357×353': (Size(357, 353), 0.0),
 };
@@ -100,6 +105,8 @@ void main() {
     geo = _FakeGeo();
     GeolocatorPlatform.instance = geo;
     db = AppDb.forTesting(NativeDatabase.memory());
+    // 底图全都取不到，好看住“加载不出来”那条提示。
+    tileLoader = TileLoader(fetch: (_) async => throw 'offline');
   });
   tearDown(() => db.close());
 
@@ -126,6 +133,8 @@ void main() {
       child: const ExploreJournalApp(),
     ));
     for (var i = 0; i < 12; i++) {
+      expect(find.textContaining('没有这里的地图'), findsNothing,
+          reason: '图还没回来，不能先说没有');
       await tester.pump(const Duration(milliseconds: 100));
     }
   }
@@ -134,6 +143,15 @@ void main() {
   Future<void> close(WidgetTester tester) async {
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 1));
+  }
+
+  Future<void> useGoogle(WidgetTester tester) async {
+    await ProviderScope.containerOf(tester.element(find.byType(MapScreen)))
+        .read(settingsProvider.notifier)
+        .update((s) => s.copyWith(mapProvider: MapProvider.google));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
   }
 
   MapCamera camera(WidgetTester tester) =>
@@ -213,18 +231,29 @@ void main() {
 
         final layer =
             tester.getSemantics(find.bySemanticsLabel(RegExp('^记录到图层：'))).label;
-        check([...labels, layer, '编辑足迹', 'GPS 无定位']
-          ..remove('GPS 无定位')); // 读数不是按钮，不要求 48dp
+        String source() => tester
+            .getSemantics(find.bySemanticsLabel(RegExp('^地图供应商：')))
+            .label;
+        expect(source(), contains('高德'), reason: '没选过时用高德');
+        expect(tester.getSize(find.text('2026 川藏线自驾和朋友一起')).width,
+            greaterThan(52),
+            reason: '图层名起码露出四个字');
+        // 换成高德以外的，加载不出来那条提示才点得动，也要够大、不压着别的。
+        await useGoogle(tester);
+        final broken = tester
+            .getSemantics(find.bySemanticsLabel(RegExp('格地图加载不出来')))
+            .label;
+        check([...labels, source(), layer, broken, '编辑足迹']);
         await tester.tap(find.bySemanticsLabel('编辑足迹'));
         await tester.pump();
+        // 窄窗里编辑条占满底下一行，这几样先让开。
+        final squeezed = size.width > size.height && size.width < 640;
         check([
           for (final l in labels)
-            // 窄窗里编辑条占满底下一行，这两颗先让开。
-            if (size.width <= size.height ||
-                size.width >= 640 ||
-                !const ['AI 旅伴', '打开模拟行走面板'].contains(l))
-              l,
+            if (!squeezed || !const ['AI 旅伴', '打开模拟行走面板'].contains(l)) l,
+          source(),
           layer,
+          if (!squeezed) broken,
           '退出编辑',
           '擦掉足迹',
           '补上足迹',
@@ -259,6 +288,79 @@ void main() {
       await close(tester);
     });
   }
+
+  group('底图还没齐', () {
+    testWidgets('等久了说正在加载第几格；高德取不到是没网，别家取不到才劝换一家',
+        (tester) async {
+      final net = Completer<Uint8List>();
+      tileLoader = TileLoader(fetch: (_) => net.future);
+      await open(tester, size: const Size(393, 852));
+      expect(find.textContaining('正在加载地图 0/'), findsOneWidget);
+
+      net.completeError('offline');
+      for (var i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(find.textContaining('正在加载地图'), findsNothing);
+      expect(find.textContaining('格加载不出来，网好了会自动补上'), findsOneWidget);
+      await useGoogle(tester);
+      await tester.tap(find.textContaining('格加载不出来，点这里换一家地图'));
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('地图供应商'), findsOneWidget);
+      expect(find.text('奥维'), findsOneWidget);
+      await close(tester);
+    });
+
+    testWidgets('半秒内就有结果的，不闪那一下', (tester) async {
+      tileLoader = TileLoader(
+          fetch: (_) => Future.delayed(
+              const Duration(milliseconds: 150), () => throw 'offline'));
+      await open(tester, size: const Size(393, 852));
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(find.textContaining('正在加载地图'), findsNothing);
+      }
+      await close(tester);
+    });
+
+    testWidgets('这家在这里没有地图：说清楚，点一下就能换；只缺几格、是海都不说',
+        (tester) async {
+      Future<void> look(Uint8List Function(int x) tile) async {
+        PaintingBinding.instance.imageCache
+          ..clear()
+          ..clearLiveImages();
+        final net = Completer<void>();
+        tileLoader = TileLoader(fetch: (url) async {
+          await net.future;
+          return tile(int.parse(Uri.parse(url).queryParameters['x']!));
+        });
+        await open(tester, size: const Size(393, 852));
+        net.complete();
+        for (var i = 0; i < 12; i++) {
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)));
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(find.textContaining('加载'), findsNothing);
+      }
+
+      final note = find.text('高德没有这里的地图，点这里换一家');
+      await look((_) => amapSea);
+      expect(note, findsNothing);
+      await close(tester);
+      await look((x) => x.isEven ? amapNoMap : amapSea);
+      expect(note, findsNothing);
+      await close(tester);
+
+      await look((_) => amapNoMap);
+      await tester.tap(note);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('地图供应商'), findsOneWidget);
+      await close(tester);
+    });
+  });
 
   testWidgets('只读的网页版：没有录制和编辑，底部说明是只读', (tester) async {
     final handle = tester.ensureSemantics();

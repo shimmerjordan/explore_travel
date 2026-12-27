@@ -23,9 +23,11 @@ import '../../services/group/group_session.dart' show GroupPhase;
 import '../../services/heat/heat3d_camera.dart';
 import '../../services/heat/heat_source.dart';
 import '../../services/location/track_link.dart';
+import '../../services/map/base_tile_layer.dart';
 import '../../services/map/fog_tile_layer.dart';
 import '../../services/map/tile_providers.dart';
 import '../common/adaptive.dart';
+import '../common/setting_field.dart';
 import '../common/confirm.dart';
 import '../common/format.dart';
 import '../common/journal_image.dart';
@@ -38,6 +40,7 @@ import '../companion/companion_card.dart';
 import '../heat/heat_style_sheet.dart';
 import '../heat/heat_tilt_screen.dart';
 import '../journal/journal_page.dart' as journal_ui;
+import '../settings/map_keys_sheet.dart';
 import '../widgets/top_toast.dart';
 import 'globe_gesture.dart';
 import 'map_location.dart';
@@ -51,6 +54,7 @@ part 'map_nav_bar.dart';
 part 'map_nearby_sheet.dart';
 part 'map_peers.dart';
 part 'map_pins_layer.dart';
+part 'map_source.dart';
 
 /// 地图页订阅的路由观察者，由 main.dart 挂到 GoRouter.observers 上。定义在
 /// 这里而不是入口文件，是为了让 map_screen 不必反向 import main.dart。
@@ -107,6 +111,10 @@ class _MapScreenState extends ConsumerState<MapScreen>
 
   /// 录制时相机跟着人走。手一拖就停，点定位键或重新开始录制再恢复；没录制时不起作用。
   final _follow = ValueNotifier<bool>(true);
+
+  /// 屏幕上的底图加载到哪了。
+  final _tiles =
+      ValueNotifier<TileStatus>((total: 0, waiting: 0, failed: 0, noMap: 0));
 
   /// 上次的相机位置读回来之前不加载底图，免得先下一屏别处的。
   bool _cameraReady = false;
@@ -205,6 +213,7 @@ class _MapScreenState extends ConsumerState<MapScreen>
     _globe.dispose();
     _rotation.dispose();
     _follow.dispose();
+    _tiles.dispose();
     super.dispose();
   }
 
@@ -636,11 +645,12 @@ class _MapScreenState extends ConsumerState<MapScreen>
               // 底图始终按原亮度画：夜间配色压暗的是上面的迷雾，走过的路露出来的
               // 仍是明亮的原图。
               if (settings.loaded && _cameraReady)
-                buildTileLayer(
+                BaseTileLayer(
                   provider: settings.mapProvider,
                   style: settings.mapStyle,
                   customOsmUrl: settings.customOsmTileUrl,
                   ovitalUrl: settings.ovitalTileUrl,
+                  status: _tiles,
                 ),
               // Cold-start guard: until prefs AND the layer list are loaded
               // we can't know the real veil/visible layers, and the frames
@@ -704,57 +714,46 @@ class _MapScreenState extends ConsumerState<MapScreen>
     if (!_globe.touching) FogTileLayer.setGestureActive(false);
   }
 
-  /// 左上角：底图、夜间、热图、指南针，和正在记录的图层。
-  Widget _topLeft(AppSettings settings, {required bool oneRow}) {
+  /// 左上角的按钮：底图、夜间、热图，地图转着时还有指南针。
+  Widget _mapButtons(AppSettings settings) {
     final satellite = settings.mapStyle == MapStyle.satellite;
     void update(AppSettings Function(AppSettings) f) =>
         ref.read(settingsProvider.notifier).update(f);
-    return Flex(
-      // 横屏高度金贵，图层胶囊并进同一行；竖屏另起一行。
-      direction: oneRow ? Axis.horizontal : Axis.vertical,
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
+    // 手机分屏时只有三百多宽，一行放不下就换行，不然会被资料卡盖住。
+    return Wrap(
       spacing: 8,
+      runSpacing: 8,
       children: [
-        // 手机分屏时只有三百多宽，一行放不下就换行，不然会被资料卡盖住。
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            _MapFab(
-              icon: satellite ? Icons.satellite_alt : Icons.map_outlined,
-              semanticLabel:
-                  satellite ? '底图：卫星影像，点按切换为标准地图' : '底图：标准地图，点按切换为卫星影像',
-              onTap: () => update((p) => p.copyWith(
-                  mapStyle: satellite ? MapStyle.standard : MapStyle.satellite)),
-            ),
-            _MapFab(
-              icon: settings.darkMap
-                  ? Icons.dark_mode_rounded
-                  : Icons.light_mode_outlined,
-              semanticLabel: settings.darkMap ? '地图夜间配色已开，点按关闭' : '地图夜间配色已关，点按开启',
-              onTap: () => update((p) => p.copyWith(darkMap: !p.darkMap)),
-            ),
-            _MapFab(
-              icon: Icons.local_fire_department_rounded,
-              semanticLabel: '进入 3D 热力图',
-              longPressHint: '调整热图样式',
-              onTap: _enterHeat,
-              onLongPress: () => showHeatStyleSheet(context),
-            ),
-            ValueListenableBuilder(
-              valueListenable: _rotation,
-              builder: (_, degrees, __) => degrees.abs() <= 0.5
-                  ? const SizedBox.shrink()
-                  : _CompassButton(
-                      bearingDeg: degrees,
-                      onTap: () => _mapCtrl.rotate(0),
-                    ),
-            ),
-          ],
+        _MapFab(
+          icon: satellite ? Icons.satellite_alt : Icons.map_outlined,
+          semanticLabel:
+              satellite ? '底图：卫星影像，点按切换为标准地图' : '底图：标准地图，点按切换为卫星影像',
+          onTap: () => update((p) => p.copyWith(
+              mapStyle: satellite ? MapStyle.standard : MapStyle.satellite)),
         ),
-        // 名字长了就截短，不压到资料卡上。
-        if (oneRow) const Flexible(child: _LayerChip()) else const _LayerChip(),
+        _MapFab(
+          icon: settings.darkMap
+              ? Icons.dark_mode_rounded
+              : Icons.light_mode_outlined,
+          semanticLabel: settings.darkMap ? '地图夜间配色已开，点按关闭' : '地图夜间配色已关，点按开启',
+          onTap: () => update((p) => p.copyWith(darkMap: !p.darkMap)),
+        ),
+        _MapFab(
+          icon: Icons.local_fire_department_rounded,
+          semanticLabel: '进入 3D 热力图',
+          longPressHint: '调整热图样式',
+          onTap: _enterHeat,
+          onLongPress: () => showHeatStyleSheet(context),
+        ),
+        ValueListenableBuilder(
+          valueListenable: _rotation,
+          builder: (_, degrees, __) => degrees.abs() <= 0.5
+              ? const SizedBox.shrink()
+              : _CompassButton(
+                  bearingDeg: degrees,
+                  onTap: () => _mapCtrl.rotate(0),
+                ),
+        ),
       ],
     );
   }
@@ -772,29 +771,68 @@ class _MapScreenState extends ConsumerState<MapScreen>
     final right = pad.right + (rail ? 24.0 : 16.0);
     final bottom = pad.bottom + (rail ? 16.0 : kNavBarHeight + 12);
     final editing = _editMode != _EditMode.none;
+    final width = MediaQuery.sizeOf(context).width;
     // 车机分屏又把界面放大时，横屏也只有五百多宽：图层另起一行，资料卡只留头像。
-    final narrow = MediaQuery.sizeOf(context).width < 640;
-    // 窄窗里编辑条要占满底下一行，旅伴头像和信号读数先让开。
+    final narrow = width < 640;
+    // 窄窗里编辑条要占满底下一行，旅伴头像、信号读数和底图的提示先让开。
     final squeezed = editing && rail && narrow;
+    // 横屏高度金贵，够宽就把两个胶囊并进按钮那一行。
+    final oneRow = rail && width >= 820;
+    final editPanel = Center(
+      heightFactor: 1,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: _EditPanel(
+          mode: _editMode,
+          radius: _brushRadius,
+          onMode: (m) => setState(() => _editMode = m),
+          onRadius: (r) => setState(() => _brushRadius = r),
+        ),
+      ),
+    );
 
     return [
       Positioned(
         top: top,
         left: 12,
         right: pad.right + (rail ? 88.0 : 12.0),
-        child: Row(
+        child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           spacing: 8,
           children: [
-            Expanded(
-              child: Align(
-                alignment: Alignment.topLeft,
-                child: _topLeft(settings, oneRow: rail && !narrow),
-              ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 8,
+              children: [
+                Expanded(
+                  child: !oneRow
+                      ? _mapButtons(settings)
+                      : Row(spacing: 8, children: [
+                          _mapButtons(settings),
+                          const _MapSourceChip(),
+                          // 图层名字长了就截短，不压到资料卡上。
+                          const Flexible(child: _LayerChip()),
+                        ]),
+                ),
+                _ProfileCard(
+                    compact: rail && narrow,
+                    onTap: () => showProfileSheet(context)),
+              ],
             ),
-            _ProfileCard(
-                compact: rail && narrow,
-                onTap: () => showProfileSheet(context)),
+            // 另起一行就不用再让着资料卡。竖屏一行放得下，名字太长就截短，免得把下面的
+            // 编辑条往下顶；横着的窄窗并排不下，叠起来。
+            if (!rail)
+              const Row(
+                spacing: 8,
+                children: [_MapSourceChip(), Flexible(child: _LayerChip())],
+              )
+            else if (!oneRow)
+              const Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [_MapSourceChip(), _LayerChip()],
+              ),
+            if (editing && !rail) editPanel,
           ],
         ),
       ),
@@ -888,43 +926,33 @@ class _MapScreenState extends ConsumerState<MapScreen>
             ],
           ),
         ),
-      if (editing)
+      if (editing && rail)
         Positioned(
-          top: rail ? null : top + 112,
-          bottom: rail ? bottom : null,
-          left: rail && !narrow ? 84 : 12,
-          right: rail ? (narrow ? right + 56 : 148) : 12,
-          child: Center(
-            heightFactor: 1,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 440),
-              child: _EditPanel(
-                mode: _editMode,
-                radius: _brushRadius,
-                onMode: (m) => setState(() => _editMode = m),
-                onRadius: (r) => setState(() => _brushRadius = r),
-              ),
-            ),
-          ),
+          bottom: bottom,
+          left: narrow ? 12 : 84,
+          right: narrow ? right + 56 : 148,
+          child: editPanel,
         ),
-      // 底部正中的说明：只读模式，以及「再缩几次进 3D 地球」。
+      // 底部正中的说明：底图还没齐、只读模式，以及「再缩几次进 3D 地球」。
       Positioned(
         left: 84,
         right: 84,
         bottom: bottom + (rail ? 0 : 40),
-        child: IgnorePointer(
-          child: ValueListenableBuilder(
-            valueListenable: _globe,
-            builder: (_, tries, __) => Column(
-              spacing: 8,
-              children: [
-                if (tries > 0)
-                  _MapNote(kIsWeb
+        child: ValueListenableBuilder(
+          valueListenable: _globe,
+          builder: (_, tries, __) => Column(
+            spacing: 8,
+            children: [
+              if (!squeezed) _TileNote(_tiles, brief: rail && narrow),
+              if (tries > 0)
+                IgnorePointer(
+                  child: _MapNote(kIsWeb
                       ? '再点 ${_globe.left} 次「−」进入 3D 地球'
                       : '再缩小 ${_globe.left} 次进入 3D 地球'),
-                if (viewOnly) const _MapNote('只读 · 展示模式'),
-              ],
-            ),
+                ),
+              if (viewOnly)
+                const IgnorePointer(child: _MapNote('只读 · 展示模式')),
+            ],
           ),
         ),
       ),
@@ -969,7 +997,8 @@ class _MapScreenState extends ConsumerState<MapScreen>
 /// 压在地图上的一句短说明。
 class _MapNote extends StatelessWidget {
   final String text;
-  const _MapNote(this.text);
+  final Widget? leading;
+  const _MapNote(this.text, {this.leading});
   @override
   Widget build(BuildContext context) => Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
@@ -977,8 +1006,18 @@ class _MapNote extends StatelessWidget {
           color: MapChrome.readout,
           borderRadius: BorderRadius.circular(4),
         ),
-        child: Text(text,
-            textAlign: TextAlign.center,
-            style: const TextStyle(color: MapChrome.onChrome, fontSize: 13)),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 8,
+          children: [
+            if (leading != null) leading!,
+            Flexible(
+              child: Text(text,
+                  textAlign: TextAlign.center,
+                  style:
+                      const TextStyle(color: MapChrome.onChrome, fontSize: 13)),
+            ),
+          ],
+        ),
       );
 }

@@ -9,7 +9,7 @@ import 'package:latlong2/latlong.dart';
 import '../../app/providers.dart';
 import '../../core/app_version.dart';
 import '../../services/geo/coord_converter.dart';
-import '../../services/map/tile_providers.dart';
+import '../../services/map/base_tile_layer.dart';
 import '../../services/security/http_guard.dart';
 import '../common/failure.dart';
 import '../common/location_help.dart';
@@ -86,7 +86,7 @@ class _LocationPickerScreenState extends ConsumerState<_LocationPickerScreen> {
         onPositionChanged: (pos, _) => _centerVN.value = pos.center,
       ),
       children: [
-        buildTileLayer(
+        BaseTileLayer(
           provider: s.mapProvider,
           style: s.mapStyle,
           customOsmUrl: s.customOsmTileUrl,

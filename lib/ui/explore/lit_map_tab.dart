@@ -6,7 +6,7 @@ import 'package:latlong2/latlong.dart';
 import '../../app/providers.dart';
 import '../../models/models.dart';
 import '../../services/geo/admin_regions.dart';
-import '../../services/map/tile_providers.dart';
+import '../../services/map/base_tile_layer.dart';
 import '../common/empty_state.dart';
 import '../common/pixel.dart';
 import 'figure.dart';
@@ -82,7 +82,7 @@ class _LitMapTabState extends ConsumerState<LitMapTab>
                 0.066, 0.222, 0.022, 0, 34, //
                 0, 0, 0, 1, 0,
               ]),
-              child: buildTileLayer(
+              child: BaseTileLayer(
                 provider: provider,
                 style: s.mapStyle,
                 customOsmUrl: s.customOsmTileUrl,

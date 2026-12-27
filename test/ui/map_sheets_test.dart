@@ -13,6 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:explore_journal/app/providers.dart';
 import 'package:explore_journal/data/db/database.dart';
 import 'package:explore_journal/main.dart';
+import 'package:explore_journal/models/models.dart';
 import 'package:explore_journal/services/geo/coord_converter.dart';
 import 'package:explore_journal/ui/heat/heat_style_sheet.dart';
 import 'package:explore_journal/ui/home/home_screen.dart';
@@ -296,6 +297,35 @@ void main() {
     await settle(tester);
     expect(pin, findsOneWidget);
     expect(find.byType(MapScreen), findsOneWidget);
+    handle.dispose();
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('在首页换地图供应商：默认高德，点了就换；奥维要先填地址', (tester) async {
+    final handle = tester.ensureSemantics();
+    final box = await pump(tester, _screens['手机竖屏']!, const ExploreJournalApp());
+    Finder chip(String name) => find.bySemanticsLabel('地图供应商：$name，点按更换');
+    MapProvider using() => box.read(settingsProvider).mapProvider;
+    expect(using(), MapProvider.amap);
+
+    await tester.tap(chip('高德'));
+    await settle(tester);
+    await tapVisible(tester, find.text('Google'));
+    expect(using(), MapProvider.google);
+    expect(find.text('地图供应商'), findsNothing, reason: '选完就关上');
+
+    await tester.tap(chip('Google'));
+    await settle(tester);
+    await tapVisible(tester, find.text('奥维'));
+    expect(using(), MapProvider.google, reason: '还没有地址，先不换');
+    await tester.enterText(find.widgetWithText(TextField, '奥维地图地址'),
+        r'http://192.168.1.9:8080/{$z}/{$x}/{$y}');
+    await tester.tapAt(const Offset(200, 8)); // 打完字马上点外面关掉
+    await settle(tester);
+    expect(using(), MapProvider.ovital, reason: '填好了直接换过去');
+    expect(chip('奥维'), findsOneWidget);
+
     handle.dispose();
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 1));

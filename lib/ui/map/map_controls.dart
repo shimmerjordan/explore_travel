@@ -61,6 +61,68 @@ class _MapFab extends StatelessWidget {
   }
 }
 
+/// 左上的胶囊按钮：一个小图标、一个名字，点开选别的。
+class _MapChip extends StatelessWidget {
+  const _MapChip({
+    required this.label,
+    required this.leading,
+    required this.text,
+    required this.onTap,
+  });
+
+  /// 读屏用。光念一个名字听不出这是什么、点了会怎样。
+  final String label;
+  final Widget leading;
+  final String text;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+        button: true,
+        label: label,
+        child: Material(
+          elevation: 3,
+          color: MapChrome.panel,
+          borderRadius: BorderRadius.circular(6),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(6),
+            onTap: onTap,
+            child: ExcludeSemantics(
+              child: SizedBox(
+                height: 48,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      leading,
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 112),
+                          child: Text(
+                            text,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: MapChrome.onChrome,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ),
+                      const Icon(Icons.expand_more_rounded,
+                          color: MapChrome.onChrome, size: 18),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+}
+
 /// 左上的图层胶囊：显示正在记录的图层，点开选图层、开关显示。
 class _LayerChip extends ConsumerWidget {
   const _LayerChip();
@@ -72,59 +134,19 @@ class _LayerChip extends ConsumerWidget {
     final activeId = ref.watch(effectiveActiveLayerIdProvider);
     final active = layers.firstWhere((l) => l.id == activeId,
         orElse: () => layers.first);
-    return Semantics(
-      button: true,
-      // 读屏只看得到一个孤零零的图层名，得说清这是什么、点了会怎样。
+    return _MapChip(
       label: '记录到图层：${active.name}，点按切换图层',
-      child: Material(
-        elevation: 3,
-        color: MapChrome.panel,
-        borderRadius: BorderRadius.circular(6),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(6),
-          onTap: () => _showLayerSheet(context),
-          child: ExcludeSemantics(
-            child: SizedBox(
-              height: 48,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    // 像素方块色标，与「更多」页的分组色标同语言。
-                    Container(
-                      width: 10,
-                      height: 10,
-                      decoration: BoxDecoration(
-                        color: Color(active.colorValue),
-                        border:
-                            Border.all(color: MapChrome.chromeBorder, width: 1),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 112),
-                        child: Text(
-                          active.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              color: MapChrome.onChrome,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                    ),
-                    const Icon(Icons.expand_more_rounded,
-                        color: MapChrome.onChrome, size: 18),
-                  ],
-                ),
-              ),
-            ),
-          ),
+      onTap: () => _showLayerSheet(context),
+      // 像素方块色标，与「更多」页的分组色标同语言。
+      leading: Container(
+        width: 10,
+        height: 10,
+        decoration: BoxDecoration(
+          color: Color(active.colorValue),
+          border: Border.all(color: MapChrome.chromeBorder, width: 1),
         ),
       ),
+      text: active.name,
     );
   }
 }

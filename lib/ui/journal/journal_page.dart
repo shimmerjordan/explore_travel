@@ -15,7 +15,7 @@ import '../../core/journal_content.dart';
 import '../../data/db/database.dart';
 import '../../services/geo/coord_converter.dart';
 import '../../services/geo/track_interpolator.dart';
-import '../../services/map/tile_providers.dart';
+import '../../services/map/base_tile_layer.dart';
 import '../../services/media/exif_service.dart';
 import '../../services/media/journal_draft.dart';
 import '../../services/media/journal_media_store.dart';
@@ -803,11 +803,12 @@ class _MapStrip extends ConsumerWidget {
                   const InteractionOptions(flags: InteractiveFlag.none),
             ),
             children: [
-              buildTileLayer(
+              BaseTileLayer(
                 provider: s.mapProvider,
                 style: s.mapStyle,
                 customOsmUrl: s.customOsmTileUrl,
                 ovitalUrl: s.ovitalTileUrl,
+                small: true,
               ),
               MarkerLayer(markers: [
                 Marker(

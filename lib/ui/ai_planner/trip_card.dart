@@ -5,7 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/providers.dart';
 import '../../services/ai/chat_session.dart';
 import '../../services/ai/trip_plan.dart';
-import '../../services/map/tile_providers.dart';
+import '../../services/map/base_tile_layer.dart';
 import '../common/format.dart';
 import '../companion/chat_view.dart';
 
@@ -86,11 +86,12 @@ class TripCard extends ConsumerWidget {
                 ),
               ),
               children: [
-                buildTileLayer(
+                BaseTileLayer(
                   provider: s.mapProvider,
                   style: s.mapStyle,
                   customOsmUrl: s.customOsmTileUrl,
                   ovitalUrl: s.ovitalTileUrl,
+                  small: true,
                 ),
                 PolylineLayer(polylines: [
                   Polyline(points: points, color: cs.primary, strokeWidth: 3),
