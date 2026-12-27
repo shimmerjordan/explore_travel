@@ -10,7 +10,10 @@ import '../widgets/responsive_content.dart';
 
 /// 更新：看有没有新版本，下载，交给系统安装。
 class UpdateScreen extends ConsumerStatefulWidget {
-  const UpdateScreen({super.key});
+  /// 从开屏弹窗的「去更新」进来时直接开始下载（用流量仍会先问）。
+  const UpdateScreen({super.key, this.autoStart = false});
+
+  final bool autoStart;
 
   @override
   ConsumerState<UpdateScreen> createState() => _UpdateScreenState();
@@ -32,6 +35,10 @@ class _UpdateScreenState extends ConsumerState<UpdateScreen> {
         _me = me;
         _daily = p.getBool(AppUpdater.kDaily) ?? true;
       });
+      if (widget.autoStart &&
+          ref.read(updateProvider).step == UpdateStep.available) {
+        await _download();
+      }
     }();
   }
 
@@ -110,7 +117,7 @@ class _UpdateScreenState extends ConsumerState<UpdateScreen> {
               ),
             SwitchListTile(
               secondary: const Icon(Icons.event_repeat_rounded),
-              title: const Text('每天看一次有没有新版本'),
+              title: const Text('打开应用时自动检查新版本'),
               subtitle: const Text('只看不下载，不会带上这台设备的任何信息'),
               value: _daily,
               onChanged: (v) async {

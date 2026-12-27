@@ -1074,8 +1074,12 @@ fn handle_metrics(state: &AppState, req: &Request) -> Out {
     let uptime = state.started.elapsed().as_secs();
     let mut doc = state.metrics.snapshot_json(uptime, metrics::rss_mb());
     let is_default = state.admin.lock().unwrap().is_default;
+    // Asked with no lock held: a hung backend costs this poll its two seconds
+    // and nobody else anything.
+    let backend_status = state.backend.as_ref().and_then(backend::Backend::status);
     if let Some(obj) = doc.as_object_mut() {
         obj.insert("is_default_password".into(), json!(is_default));
+        obj.insert("backend_status".into(), json!(backend_status));
     }
     no_store(Out::json(200, doc))
 }
@@ -1797,6 +1801,88 @@ mod tests {
         };
         assert!(login("new server password").starts_with("HTTP/1.1 401"));
         assert!(login("old server password").starts_with("HTTP/1.1 200"));
+    }
+
+    /// The console learns the version from the backend, gets only the two keys
+    /// it shows, and is never held up or broken by a backend that isn't there.
+    #[test]
+    fn metrics_carry_the_backend_version_and_update_only() {
+        use std::io::Read;
+        // Answers every request with `reply`; `None` accepts and stays silent.
+        fn fake(reply: Option<(&'static str, &'static str)>) -> String {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            thread::spawn(move || {
+                let mut held = Vec::new();
+                for s in l.incoming() {
+                    let mut s = s.unwrap();
+                    let _ = s.read(&mut [0u8; 4096]).unwrap();
+                    match reply {
+                        Some((status, body)) => write!(
+                            s,
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .unwrap(),
+                        None => held.push(s),
+                    }
+                }
+            });
+            url
+        }
+        // The metrics document of a server whose backend is at `url`.
+        fn metrics_of(url: String) -> Value {
+            let mut state = test_state();
+            state.backend = Some(backend::Backend::new(url, "t".into()));
+            let token = state.sessions.create([0; 32]);
+            let mut s = std::net::TcpStream::connect(start(state)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(
+                s,
+                "GET /api/metrics HTTP/1.1\r\nHost: x\r\nCookie: ej_session={token}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut got = String::new();
+            s.read_to_string(&mut got).unwrap();
+            assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+            let doc: Value = serde_json::from_str(got.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert!(doc["is_default_password"].is_boolean() && doc["requests"].is_u64(), "{doc}");
+            doc
+        }
+
+        let full = r#"{"uptimeSec":5,"rssMb":40,"modules":{"group":{"rooms":1}},
+            "version":{"version":"2.0.0","build":100},
+            "update":{"available":true,"version":"2.1.0","build":200,"checkedAt":1,"how":"x"}}"#;
+        assert_eq!(
+            metrics_of(fake(Some(("200 OK", full))))["backend_status"],
+            json!({
+                "version": {"version": "2.0.0", "build": 100},
+                "update": {"available": true, "version": "2.1.0", "build": 200, "checkedAt": 1, "how": "x"},
+            })
+        );
+        // A backend from before these fields.
+        assert_eq!(
+            metrics_of(fake(Some(("200 OK", r#"{"uptimeSec":5}"#))))["backend_status"],
+            json!({"version": null, "update": null})
+        );
+
+        // Nobody listening, an error, nonsense, and one that never answers.
+        let closed = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        for url in [
+            closed,
+            fake(Some(("500 Internal Server Error", r#"{"version":1}"#))),
+            fake(Some(("200 OK", "not json"))),
+            fake(None),
+        ] {
+            let began = Instant::now();
+            let doc = metrics_of(url);
+            assert!(doc.as_object().unwrap().contains_key("backend_status"), "{doc}");
+            assert_eq!(doc["backend_status"], Value::Null);
+            assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        }
     }
 
     /// Buckets must not share a counter: spending one to exhaustion has to

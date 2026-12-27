@@ -1,0 +1,43 @@
+# explore_journal 自动升级（可选）—— watchtower
+#
+# 每天看一次 `ej-app` 用的镜像 tag 有没有变；变了就拉新镜像、按原来的配置重建容器、
+# 删掉旧镜像。只管 `ej-app` 这一个，NAS 上别的容器不碰。
+#
+# ── 怎么并用 ────────────────────────────────────────────────────────────
+# 叠在部署用的那份 compose 后面起：
+#
+#   docker compose -f docker-compose.nas.yml -f docker-compose.watchtower.yml up -d
+#   # 或仓库根的那份：
+#   docker compose -f docker-compose.ghcr.yml -f deploy/docker-compose.watchtower.yml up -d
+#
+# QNAP Container Station / 群晖 Container Manager 只有一个 YAML 框的，把下面
+# `watchtower:` 那一段贴进同一个 `services:` 下面即可（本文件同样不用 `${变量}`）。
+#
+# ── 重建容器为什么是安全的 ──────────────────────────────────────────────
+# 数据在宿主挂载的 /data 上，不在容器里。但升级没人看着，新版本可能迁移数据布局，
+# NAS 的备份任务最好把那个目录带上。
+#
+# ── 什么时候不该用 ──────────────────────────────────────────────────────
+# * 想保守一点：把 `image:` 钉到版本 tag（`:v2.1.0`、`:sha-1a2b3c4`）而不用
+#   `:latest`。钉住的 tag 不会变，watchtower 也就什么都不做 —— 这时不必起它，看
+#   /admin 上的「有新版本」提示，自己挑时间改 tag。
+# * 本机构建的镜像（仓库根 docker-compose.yml 那种 `build:`）没有远端可比。
+# * 下面挂了 docker.sock：拿到它等于拿到宿主机的 root。不愿给任何容器这个权限的，
+#   就继续手动 `docker compose pull && docker compose up -d`。
+
+services:
+  watchtower:
+    # 原版 containrrr 镜像已经不再收修复。想换社区维护的分支，改这一行为
+    #   image: ghcr.io/nicholas-fedor/watchtower:latest
+    # 下面的 command 不用动。
+    image: containrrr/watchtower:latest
+    container_name: ej-watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    # 宿主 Docker 29 及以上会拒绝原版默认的旧 API 版本：日志里出现
+    # `client version 1.25 is too old` 就打开下面两行，值取日志里报的最低版本。
+    # 老一些的 Docker 不认这么新的版本号，所以默认不设。
+    # environment:
+    #   DOCKER_API_VERSION: "1.44"
+    command: --interval 86400 --cleanup ej-app

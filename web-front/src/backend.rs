@@ -1,8 +1,9 @@
 //! The backend sharing the container (leaderboard and relay), reached over
-//! loopback for the whole-server export and import. Absent when web-front runs
-//! on its own: `deploy/entrypoint.sh` sets both variables.
+//! loopback for the whole-server export and import, and asked which version it
+//! runs for the console. Absent when web-front runs on its own:
+//! `deploy/entrypoint.sh` sets both variables.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::Read;
 use std::time::Duration;
 
@@ -11,7 +12,14 @@ pub struct Backend {
     token: String,
     // Its own agent: the WebDAV proxy's resolver refuses loopback on purpose.
     agent: ureq::Agent,
+    status_url: String,
+    // And another for the status: the console waits on this one, so it gives up
+    // far sooner than a transfer of the whole leaderboard may.
+    status_agent: ureq::Agent,
 }
+
+/// Far more than `/api/status` ever is.
+const MAX_STATUS: u64 = 256 << 10;
 
 impl Backend {
     pub fn from_env() -> Option<Backend> {
@@ -21,7 +29,31 @@ impl Backend {
 
     pub fn new(url: String, token: String) -> Backend {
         let agent = ureq::builder().redirects(0).timeout(Duration::from_secs(60)).build();
-        Backend { url: format!("{}/internal/data", url.trim_end_matches('/')), token, agent }
+        let status_agent = ureq::builder().redirects(0).timeout(Duration::from_secs(2)).build();
+        let base = url.trim_end_matches('/');
+        Backend {
+            url: format!("{base}/internal/data"),
+            status_url: format!("{base}/api/status"),
+            token,
+            agent,
+            status_agent,
+        }
+    }
+
+    /// The `version` and `update` of the backend's status, and nothing else of
+    /// it. `None` for anything short of a good answer: the console shows
+    /// "unknown", which is no reason to fail or to log every ten seconds.
+    pub fn status(&self) -> Option<Value> {
+        let res = self.status_agent.get(&self.status_url).call().ok()?;
+        if res.status() != 200 {
+            return None;
+        }
+        let mut body = Vec::new();
+        res.into_reader().take(MAX_STATUS).read_to_end(&mut body).ok()?;
+        let doc: Value = serde_json::from_slice(&body).ok()?;
+        let doc = doc.as_object()?;
+        let pick = |k: &str| doc.get(k).cloned().unwrap_or(Value::Null);
+        Some(json!({"version": pick("version"), "update": pick("update")}))
     }
 
     /// Everything the backend keeps.

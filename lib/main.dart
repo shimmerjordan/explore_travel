@@ -13,6 +13,8 @@ import 'ui/globe/globe_screen.dart';
 import 'ui/layers/layers_screen.dart';
 import 'ui/settings/settings_screen.dart';
 import 'ui/settings/ai_settings_screen.dart';
+import 'ui/settings/update_prompt.dart';
+import 'ui/settings/update_screen.dart';
 import 'ui/settings/storage_screen.dart';
 import 'ui/journal/journal_screen.dart';
 import 'ui/playback/playback_screen.dart';
@@ -35,6 +37,7 @@ import 'app/providers.dart'
         uploadQueueProvider;
 import 'services/device/device_bridge.dart';
 import 'services/device/device_profile.dart';
+import 'services/device/app_update.dart' show UpdateState, UpdateStep;
 import 'services/fog/fow_link.dart' show fowLinkServiceProvider;
 import 'services/map/tile_loader.dart' show tileLoader;
 import 'services/vault/auth_controller.dart';
@@ -148,6 +151,9 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
   /// 不属于哪一页的提示（启动时的后台整理）从这里弹。
   final _messenger = GlobalKey<ScaffoldMessengerState>();
 
+  /// 更新弹窗压在所有页面之上，挂根导航。
+  final _navKey = GlobalKey<NavigatorState>();
+
   @override
   void initState() {
     super.initState();
@@ -189,14 +195,25 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
         _syncFogSoon();
         _resumed = AppLifecycleListener(onResume: _syncFogSoon);
       }
+      if (!kIsWeb && ref.read(deviceProvider).facts.sdk > 0) {
+        // 开屏更新提示：一次运行最多弹一回；上次装好更新后的第一次打开报一声。
+        final updater = ref.read(updateProvider.notifier);
+        ref.listenManual(updateProvider, (_, s) => _offerUpdate(s));
+        updater.ready.then((_) {
+          if (updater.justUpdated case final v? when mounted) {
+            _messenger.currentState
+                ?.showSnackBar(SnackBar(content: Text('已更新到 $v')));
+          }
+        });
+      }
     });
   }
 
   Timer? _visitKick;
 
   /// 打开应用、从后台回来，过一会儿与世界迷雾对一次（设置里开了才有动作），没传完的手账
-  /// 照片也接着传，隔了一天就看看有没有新版本、整理一次底图缓存。等一等是让地图先画完、
-  /// 网络先连上。
+  /// 照片也接着传，整理一次底图缓存，并自动检查新版本（冷启动每次都查，从后台回来隔够
+  /// 六个钟头才再查）。等一等是让地图先画完、网络先连上。
   void _syncFogSoon() {
     _fogSync?.cancel();
     _fogSync = Timer(const Duration(seconds: 15), () {
@@ -204,9 +221,32 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
       ref.read(uploadQueueProvider).resume();
       unawaited(tileLoader.store?.tidy());
       if (ref.read(deviceProvider).facts.sdk > 0) {
-        ref.read(updateProvider.notifier).checkDaily();
+        ref.read(updateProvider.notifier).checkAuto(resumed: _coldDone);
       }
+      _coldDone = true;
     });
+  }
+
+  bool _coldDone = false;
+  bool _prompted = false;
+
+  /// 发现新版本（或上次下好还没装的）弹一次窗。点过「忽略此版本」的那版不弹；
+  /// 「下次再说」管到这次运行为止，下次打开还会问。
+  void _offerUpdate(UpdateState s) {
+    if (!s.hasNew || _prompted) return;
+    _prompted = true;
+    () async {
+      final updater = ref.read(updateProvider.notifier);
+      if (await updater.isSkipped()) return;
+      final now = ref.read(updateProvider);
+      final context = _navKey.currentContext;
+      if (!now.hasNew || context == null || !context.mounted) return;
+      await showUpdatePrompt(context, now,
+          onGo: () => _navKey.currentState?.push(MaterialPageRoute<void>(
+              builder: (_) =>
+                  UpdateScreen(autoStart: now.step != UpdateStep.ready))),
+          onSkip: updater.skipVersion);
+    }();
   }
 
   Timer? _fogSync;
@@ -221,6 +261,7 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
   }
 
   GoRouter _makeRouter() => GoRouter(
+    navigatorKey: _navKey,
     // Re-evaluate the redirect whenever auth state flips (login / logout).
     refreshListenable: ref.read(authControllerProvider),
     // 地图页靠它感知「有整页路由压在自己上面」，好把 GPS 流停掉（MapScreen

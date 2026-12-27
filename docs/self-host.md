@@ -335,6 +335,38 @@ docker exec ej-app supervisorctl -c /etc/supervisor/conf.d/supervisord.conf rest
 钉版本（可复现、可回滚）：把 compose 里 `image:` 那行的 `:latest` 换成
 `:sha-<7位提交号>`，再 `up -d`。
 
+### 新版本提示
+
+用合并镜像时，后端启动约 30 秒后、之后每 6 小时，取一次 GitHub Release 上最新正式版的
+更新清单，和镜像自带的那份比构建号。有新版时：
+
+- `/admin` 看板顶部出现提示条，带升级命令；
+- `/api/status` 的 `update` 字段不再是 `null`；
+- 容器日志里对每个新版本告警一次。
+
+它只提示，不会自己升级。在 compose 的 `environment:` 里可以调：`EJ_UPDATE_CHECK: "0"`
+整个关掉（不再出网）；`EJ_UPDATE_URL` 换一个清单地址（NAS 够不着 GitHub 时指向镜像站）。
+仓库根的两份 compose 没有透传这两个变量，只写进 `.env` 不生效，要在 `environment:` 下
+加一行。
+
+单独部署的 `ej-backend` 镜像里没有更新清单，不知道自己的构建号，所以不检查也不提示。
+
+### 自动升级（可选）
+
+[`deploy/docker-compose.watchtower.yml`](../deploy/docker-compose.watchtower.yml) 起一个
+watchtower，每天看一次 `ej-app` 的镜像有没有更新，有就拉取、重建容器、删掉旧镜像：
+
+```bash
+docker compose -f docker-compose.ghcr.yml -f deploy/docker-compose.watchtower.yml up -d
+```
+
+取舍：
+
+- 省掉手动升级；代价是升级时间不由你挑，容器会重启一次（正在组队的会短暂掉线重连）。
+- 只对 `:latest` 这类会移动的 tag 有意义。要可复现、可回滚就钉版本 tag，别起它。
+- watchtower 要挂 `/var/run/docker.sock`，等于给了它宿主机的 root。
+- 旧镜像会被删掉，回退要按版本 tag 重新拉。数据目录请放进 NAS 的备份任务。
+
 安全模型速记：
 
 - 排行榜条目自带 **Ed25519 签名**，服务器验签 + TOFU 公钥锁定 + LWW 时间戳，

@@ -438,23 +438,57 @@ void main() {
       expect(describeFailure(of(u).error), contains('空间不够，还差'));
     });
 
-    test('自动检查一天最多一次，没成也不出声，关掉就不联网', () async {
+    test('自动检查：打开就查，回来不满六个钟头不再查，关掉、断网都不联网', () async {
       final u = await open(server: '${depot.url('empty')}');
-      await u.checkDaily();
+      await u.checkAuto();
       expect(depot.asked, hasLength(2));
       expect(of(u).step, UpdateStep.none);
       expect(of(u).error, isNull);
-      await u.checkDaily();
-      expect(depot.asked, hasLength(2));
+      await u.checkAuto(); // 冷启动每次都查
+      expect(depot.asked, hasLength(4));
+      await u.checkAuto(resumed: true); // 刚查过，从后台回来不再查
+      expect(depot.asked, hasLength(4));
 
       SharedPreferences.setMockInitialValues({AppUpdater.kDaily: false});
-      await u.checkDaily();
-      expect(depot.asked, hasLength(2));
+      await u.checkAuto();
+      expect(depot.asked, hasLength(4));
 
-      SharedPreferences.setMockInitialValues({});
+      final long = DateTime.now()
+          .subtract(const Duration(hours: 7))
+          .millisecondsSinceEpoch;
+      SharedPreferences.setMockInitialValues({'update.checked_at': long});
       me['online'] = false;
-      await u.checkDaily();
-      expect(depot.asked, hasLength(2));
+      await u.checkAuto(resumed: true);
+      expect(depot.asked, hasLength(4)); // 断网不查
+      me['online'] = true;
+      await u.checkAuto(resumed: true);
+      expect(depot.asked, hasLength(6)); // 隔够了就再查
+    });
+
+    test('「忽略此版本」只挡这一版的提示，版本号变了重新算', () async {
+      final u = await open(server: '${depot.url('')}');
+      await u.checkAuto();
+      expect(of(u).step, UpdateStep.available);
+      expect(await u.isSkipped(), isFalse);
+      await u.skipVersion();
+      expect(await u.isSkipped(), isTrue);
+      depot.files['app/latest.json'] =
+          utf8.encode(manifest(build: 10).replaceFirst('"0.3.0"', '"0.4.0"'));
+      await u.check();
+      expect(of(u).release!.version, '0.4.0');
+      expect(await u.isSkipped(), isFalse);
+    });
+
+    test('装好更新后再打开，记得是更新到了哪一版', () async {
+      final inner = Directory('${dir.path}/update')..createSync(recursive: true);
+      File('${inner.path}/release.json').writeAsStringSync(jsonEncode({
+        'from': '${depot.url('')}/app/latest.json',
+        'body': manifest(),
+      }));
+      me['build'] = 9;
+      final u = await open(server: '${depot.url('')}');
+      expect(u.justUpdated, '0.3.0');
+      expect(of(u).step, UpdateStep.none);
     });
   });
 

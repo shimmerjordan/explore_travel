@@ -57,6 +57,9 @@
 再验过旧数据布局的迁移之后，才把双架构 manifest 推到 GHCR。改成手动是刻意的——
 每次发正式版，`latest` 都会指过来，而 NAS 上 `compose pull` 拉的正是它。预发布不动 `latest`。
 
+有新的正式版时 `/admin` 顶部会提示。想让 NAS 自己升级，见
+[docs/self-host.md](../docs/self-host.md) 的「自动升级（可选）」。
+
 NAS 上不需要源码、不需要编译器：
 
 ```bash

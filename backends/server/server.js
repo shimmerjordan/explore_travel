@@ -44,6 +44,14 @@ const cfg = {
   groupMaxMemoryMb: Number(process.env.GROUP_MAX_MEMORY_MB || 64),
   groupBytesPerSec: Number(process.env.GROUP_BYTES_PER_SEC || 128 * 1024),
   groupConnectsPerMin: Number(process.env.GROUP_CONNECTS_PER_MIN || 30),
+  // 新版本检查（lib/update.js），默认开。两个 _MS 是给测试缩短等待用的。
+  updateCheck: !['0', 'false', 'no', 'off'].includes(
+    (process.env.EJ_UPDATE_CHECK || '').trim().toLowerCase(),
+  ),
+  updateUrl: process.env.EJ_UPDATE_URL || '',
+  selfManifest: process.env.EJ_SELF_MANIFEST || '',
+  updateDelayMs: Number(process.env.EJ_UPDATE_DELAY_MS || NaN),
+  updateIntervalMs: Number(process.env.EJ_UPDATE_INTERVAL_MS || NaN),
 };
 
 // Which modules to run. Both default ON, and an unrecognised value keeps the
@@ -90,6 +98,8 @@ if (MODULES.length === 0) {
   process.exit(2);
 }
 
+const update = require('./lib/update')(cfg);
+
 const router = new Router();
 for (const m of MODULES) {
   for (const r of m.routes || []) {
@@ -107,6 +117,8 @@ router.add('GET', '/api/status', (req, res) => {
   sendJson(res, 200, {
     uptimeSec: Math.round(process.uptime()),
     rssMb: Math.round(mem.rss / 1048576),
+    version: update.version,
+    update: update.status(),
     modules: Object.fromEntries(
       MODULES.map((m) => [m.name, m.status ? m.status() : {}]),
     ),
@@ -226,6 +238,7 @@ function shutdown(sig) {
   shuttingDown = true;
   log.info('main', `${sig} — shutting down`);
   server.close();
+  update.stop();
   const bye = MODULES.map(async (m) => {
     try {
       await m.shutdown?.();

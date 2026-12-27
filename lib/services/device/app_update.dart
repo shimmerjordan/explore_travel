@@ -16,7 +16,7 @@ import '../../core/own_server.dart';
 /// 应用内更新：看一份小清单，下载安装包，核对过再交给系统安装器。清单的格式和它放在哪里，
 /// 写在 docs/car.md 的「更新清单」一节；发版时由 scripts/update-manifest.py 生成。
 ///
-/// 只在用户点「检查更新」和 [AppUpdater.checkDaily] 时联网，请求里没有任何设备信息。
+/// 只在用户点「检查更新」和 [AppUpdater.checkAuto] 时联网，请求里没有任何设备信息。
 
 /// 清单在自己的服务器上的位置。
 const kUpdatePath = 'app/latest.json';
@@ -279,7 +279,11 @@ class AppUpdater extends StateNotifier<UpdateState> {
   }
 
   static const kDaily = 'update.daily';
+  static const kSkip = 'update.skip';
   static const _kCheckedAt = 'update.checked_at';
+
+  /// 从后台回来时，离上次检查超过这么久才再查一次；冷启动每次都查。
+  static const _againAfter = Duration(hours: 6);
   static const _native = MethodChannel('explorejournal/update');
 
   /// 用户自己的服务器地址，每次现读。
@@ -292,6 +296,9 @@ class AppUpdater extends StateNotifier<UpdateState> {
 
   /// 上次下到一半的、下好没装的都认出来了；已经装上的清掉了。
   late final Future<void> ready;
+
+  /// 上一次装好更新到了哪一版，[ready] 完成后可读，开屏报一次。
+  String? justUpdated;
 
   HttpClient? _client;
   var _stop = Completer<void>();
@@ -313,6 +320,8 @@ class AppUpdater extends StateNotifier<UpdateState> {
       final release =
           AppRelease.parse(m['body'] as String, Uri.parse(m['from'] as String));
       if (release.build <= ((await self())['build'] as int)) {
+        // 下载过的那一版现在正跑着：上次装上了。
+        justUpdated = release.version;
         return await _clear();
       }
       await _offer(release);
@@ -340,20 +349,40 @@ class AppUpdater extends StateNotifier<UpdateState> {
 
   Future<void> check() => _check(quiet: false);
 
-  /// 每天最多看一次有没有新版本。只看不下载，没看成也不声张。
-  Future<void> checkDaily() async {
+  /// 打开应用时自动检查：冷启动（[resumed] 为 false）每次都查一次；从后台回来时
+  /// 离上次查过至少 [_againAfter] 才再查。只看不下载，没查成也不声张。
+  Future<void> checkAuto({bool resumed = false}) async {
     try {
       final p = await SharedPreferences.getInstance();
       if (!(p.getBool(kDaily) ?? true)) return;
       final now = DateTime.now().millisecondsSinceEpoch;
-      final gone = now - (p.getInt(_kCheckedAt) ?? 0);
-      if (gone.abs() < Duration.millisecondsPerDay) return;
+      if (resumed &&
+          now - (p.getInt(_kCheckedAt) ?? 0) < _againAfter.inMilliseconds) {
+        return;
+      }
       if ((await self())['online'] != true) return;
       await p.setInt(_kCheckedAt, now);
       await _check(quiet: true);
     } catch (e) {
-      debugPrint('[Update] daily: $e');
+      debugPrint('[Update] auto: $e');
     }
+  }
+
+  /// 「忽略此版本」：这一版不再在开屏时提示。版本号变了会重新提示；
+  /// 更新页上仍然可以手动更新。
+  Future<void> skipVersion() async {
+    final v = state.release?.version;
+    if (v == null) return;
+    final p = await SharedPreferences.getInstance();
+    await p.setString(kSkip, v);
+  }
+
+  /// 现在这个新版本是不是被点过「忽略此版本」。
+  Future<bool> isSkipped() async {
+    final v = state.release?.version;
+    if (v == null) return false;
+    final p = await SharedPreferences.getInstance();
+    return p.getString(kSkip) == v;
   }
 
   Future<void> _check({required bool quiet}) async {

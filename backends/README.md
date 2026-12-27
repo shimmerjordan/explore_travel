@@ -67,6 +67,9 @@ curl http://localhost:48081/api/status      # 模块状态/内存/在线人数
 | `GROUP_BYTES_PER_SEC` | 131072 | 单条连接每秒最多收多少字节。超了只是读得慢一点，不断线也不丢 |
 | `GROUP_CONNECTS_PER_MIN` | 30 | 每个 IP 每分钟最多连几次，超了回 429 |
 | `LOG_LEVEL` | info | trace/info/warn/error |
+| `EJ_UPDATE_CHECK` | 开 | 启动约 30 秒后、之后每 6 小时查一次有没有新的正式版，结果在 `GET /api/status` 的 `update` 字段。只提示不升级。`0`/`false`/`no`/`off` 关掉 |
+| `EJ_UPDATE_URL` | GitHub Release 上最新正式版的 `latest.json` | 查哪个清单。够不着 GitHub 时指向镜像站 |
+| `EJ_SELF_MANIFEST` | `/app-dist/latest.json` | 自己是哪一版（合并镜像自带）。读不到就报 `package.json` 的版本、`build` 为 `null`，这时没法比较，不检查 |
 
 ### 只跑一半的两个例子
 

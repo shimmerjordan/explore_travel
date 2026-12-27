@@ -60,6 +60,10 @@ services:
       LB_WRITE_TOKEN: ""
       GROUP_TOKEN: ""
       LOG_LEVEL: "info"
+      # 后端每 6 小时看一次有没有新的正式版，有就在 /admin 和 /api/status 里提示。
+      # 只提示不动手（自动升级见同目录的 docker-compose.watchtower.yml）；不想让它
+      # 出网就设 "0"。
+      EJ_UPDATE_CHECK: "1"
       # ── 两个服务都要的那一对 ────────────────────────────────────────
       # 限流是**按客户端 IP 分桶**的，而两个服务各有一个开关，**必须一起设**：
       #

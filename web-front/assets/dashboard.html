@@ -414,6 +414,8 @@ figcaption { margin-top: var(--sp-2); }
   </div>
 
   <p class="statusline" id="statusline" hidden>
+    <span class="stat"><span class="stat-k">版本</span><span class="stat-v" id="s-version">—</span></span>
+    <span class="sep" aria-hidden="true">·</span>
     <span class="stat"><span class="stat-k">运行</span><span class="stat-v" id="s-uptime">—</span></span>
     <span class="sep" aria-hidden="true">·</span>
     <span class="stat"><span class="stat-k">内存</span><span class="stat-v" id="s-rss">—</span></span>
@@ -475,6 +477,16 @@ figcaption { margin-top: var(--sp-2); }
     </div>
     <p class="alert" id="pw-alert" hidden role="alert"></p>
   </form>
+</section>
+
+<!-- 有新版本。这一页只告诉人怎么升级，自己不动手。 -->
+<section class="banner" id="update-banner" hidden aria-labelledby="update-title">
+  <h2 id="update-title">有新版本</h2>
+  <p class="lede">
+    发现新版本 <span class="num" id="update-version">—</span>：在 NAS 上运行
+    <span class="route">docker compose pull &amp;&amp; docker compose up -d</span>
+    即可升级，或在 compose 里启用 watchtower 自动升级。
+  </p>
 </section>
 
 <main id="main">
@@ -793,7 +805,10 @@ figcaption { margin-top: var(--sp-2); }
     show(el("statusline"), next === VIEW_DATA);
     show(el("rss-note"), next === VIEW_DATA);
     show(el("logout"), next === VIEW_DATA);
-    if (next !== VIEW_DATA) { show(el("banner"), false); }
+    if (next !== VIEW_DATA) {
+      show(el("banner"), false);
+      show(el("update-banner"), false);
+    }
     if (next === VIEW_LOGIN) {
       var u = el("login-user");
       if (u && !u.disabled) { u.focus(); }
@@ -840,11 +855,27 @@ figcaption { margin-top: var(--sp-2); }
     setText(el("s-refreshed"), fmtClock(Date.now() / 1000));
 
     show(el("banner"), d.is_default_password === true);
+    renderVersion(d.backend_status);
 
     renderRoutes(d);
     renderLoginFailures(d);
     renderSpark(samples);
     renderRecent(Array.isArray(d.recent) ? d.recent : []);
+  }
+
+  /* 版本号重新打包时可以不变，带上构建号才分得清新旧。 */
+  function fmtVersion(v) {
+    if (!v || typeof v.version !== "string") { return ""; }
+    return typeof v.build === "number" ? v.version + "（构建 " + v.build + "）" : v.version;
+  }
+
+  /* status 是后端那份的摘录；后端不在时整个是 null。 */
+  function renderVersion(status) {
+    setText(el("s-version"), fmtVersion(status && status.version) || "未知");
+    var update = status && status.update;
+    var latest = update && update.available === true ? fmtVersion(update) : "";
+    if (latest) { setText(el("update-version"), latest); }
+    show(el("update-banner"), !!latest);
   }
 
   /* 路由行按名字复用，只改动过的格子。总计落在 tfoot：计划里那六个「状态卡片」

@@ -14,10 +14,15 @@ const readline = require('node:readline');
 
 const { sortedJson, canonicalOf } = require('../server/lib/canonical');
 
+// 有的用例停掉以后还要拿同一份数据再开一次，所以等整个文件跑完才删。
+const dataDirs = [];
+process.on('exit', () => {
+  for (const d of dataDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
 async function startServer(env = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ejbe-test-'));
-  // 有的用例停掉以后还要拿同一份数据再开一次，所以等整个文件跑完才删。
-  process.on('exit', () => fs.rmSync(dataDir, { recursive: true, force: true }));
+  dataDirs.push(dataDir);
   const child = spawn(
     process.execPath,
     [path.join(__dirname, '..', 'server', 'server.js')],
@@ -35,8 +40,10 @@ async function startServer(env = {}) {
   );
   child.stderr.on('data', (d) => process.stderr.write(d));
   // 端口让系统挑，看它自己报的是几。先挑好一个再告诉它的话，可能正好有人在用。
+  const logs = [];
   const port = await new Promise((resolve, reject) => {
     readline.createInterface({ input: child.stdout }).on('line', (line) => {
+      logs.push(line);
       const at = /listening on \S+:(\d+) /.exec(line);
       if (at) resolve(Number(at[1]));
     });
@@ -47,6 +54,7 @@ async function startServer(env = {}) {
     base: `http://127.0.0.1:${port}`,
     port,
     dataDir,
+    logs,
     stop: () =>
       new Promise((resolve) => {
         if (child.exitCode !== null) return resolve();
