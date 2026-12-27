@@ -160,12 +160,14 @@ class _ProfileSheetState extends ConsumerState<_ProfileSheet> {
               ),
             ),
           const SizedBox(height: 16),
-          Row(
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
             children: [
               Text(km2 == null ? 'Lv …' : 'Lv ${level.level}',
                   style: PixelText.label
                       .copyWith(fontSize: 16, color: cs.onSurface)),
-              const Spacer(),
               Text(km2 == null ? '正在统计…' : '再走 ${fmtArea(level.remaining)} 升级',
                   style: hint),
             ],

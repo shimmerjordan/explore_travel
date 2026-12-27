@@ -8,6 +8,7 @@ import 'package:explore_journal/ui/permissions/permissions_screen.dart';
 import 'package:explore_journal/ui/settings/device_screen.dart';
 import 'package:explore_journal/ui/settings/settings_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -127,6 +128,20 @@ void main() {
       expect(find.text('记录模式'), findsOneWidget);
       expect(find.text('上车自动记录'), findsNothing);
       await close(t);
+    });
+
+    testWidgets('手机上把界面调到特大，几档选项也不把标题挤折行', (t) async {
+      for (final width in [392.0, 392 / 1.3]) {
+        await open(t, const SettingsScreen(),
+            facts: _phone, size: Size(width, 874));
+        for (final title in ['主题', '界面大小', '记录模式']) {
+          final text = t.renderObject<RenderParagraph>(find.text(title));
+          expect(text.size.width,
+              greaterThanOrEqualTo(text.getMaxIntrinsicWidth(double.infinity)),
+              reason: '$title，屏宽 $width');
+        }
+        await close(t);
+      }
     });
 
     testWidgets('换界面大小：先存下、关好库，再重建并回到设置页', (t) async {

@@ -84,7 +84,12 @@ void main() {
         expect(r.height, greaterThanOrEqualTo(48));
         expect(r.width, greaterThanOrEqualTo(48));
       }
-      expect(find.text('全部'), findsOneWidget);
+      final mode = t.getRect(find.bySemanticsLabel('山脊视图'));
+      final range = t.getRect(find.bySemanticsLabel(RegExp('^时间范围：全部')));
+      if (range.top > mode.top) {
+        expect(size.width, lessThan(393), reason: '放得下就在一行');
+        expect(range.left, mode.left);
+      }
       handle.dispose();
       await t.tap(find.byTooltip('热图样式'));
       await settle(t);

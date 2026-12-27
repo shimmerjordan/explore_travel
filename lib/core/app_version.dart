@@ -11,4 +11,4 @@
 /// 这里没有代码生成步骤，改用断言把漂移拦在 CI 上。
 library;
 
-const String kAppVersion = '2.0.0';
+const String kAppVersion = '2.1.0';

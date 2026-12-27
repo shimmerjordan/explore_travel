@@ -45,6 +45,9 @@ ThemeData buildAppTheme(Brightness brightness) {
           surfaceContainerHigh: const Color(0xFF24343F),
         )
       : seeded.copyWith(
+          // vibrant 算出来的主色容器是荧光青 #00FDEA，和下面两组淡色不是一路。
+          primaryContainer: const Color(0xFFB5EAE2),
+          onPrimaryContainer: const Color(0xFF00413B),
           secondary: const Color(0xFF875200),
           onSecondary: Colors.white,
           secondaryContainer: const Color(0xFFFFE0B0),

@@ -24,7 +24,7 @@
 
 | Area | What you get |
 |------|--------------|
-| 🗺️ Maps | OSM / 高德 / Google / your own Ovital instance × standard / satellite · live switching · GCJ-02 ↔ WGS-84 conversion · **offline-first base map** (cached tiles draw first and refresh in the background after 60 days; up to 100k tiles) · reopens where you left off · opt-in rotation + compass · location dot grows a heading arrow when moving (>0.5 m/s) · **3D globe** (pinch past min zoom → textured day/night sphere with footprint heat-map) |
+| 🗺️ Maps | 高德 (default) / Google / OSM / your own Ovital instance × standard / satellite, switched from the top left of the map · GCJ-02 ↔ WGS-84 conversion · **offline-first base map** (cached tiles draw first and refresh in the background after 60 days; up to 100k tiles) · coarse tiles always lie underneath, so zooming out never shows an empty screen however slow the network is · reopens where you left off · opt-in rotation + compass · location dot grows a heading arrow when moving (>0.5 m/s) · **3D globe** (pinch past min zoom → textured day/night sphere with footprint heat-map) |
 | 🌫️ Fog of war | Fog of World–compatible 64×64 bitmap tiles for storage / stats / sync · a walked road is a **one-cell line** in the data and a soft-edged corridor on screen, as wide as Fog of World draws it at every zoom · recorded here, re-imported from GPX, or round-tripped through Fog of World: **pixel-identical** · drawn as map tiles in a background isolate, so panning and pinching never re-rasterise · dark / light veil × normal / dense, or your own colour · five trail thickness steps · per-layer colour · GPS-dropout split |
 | 👤 Profile & avatar | One sheet, opened from the map's profile card or the avatar on the menu page: avatar (256×256 / ≤30 KB), nickname (saved once, on 保存), level, peerId copy · avatar inlined into leaderboard entries + peer markers |
 | 🏆 Leaderboard | **Decentralised and signed** · Ed25519 keypair per device · newest `statsAt` wins per peerId · TOFU on publicKey · area lit up and your share of the Earth · swapped automatically with the people in your group · optional server of your own ([API](docs/leaderboard-server-api.md)): opening the page syncs once and fetches only the top 100 and the avatars you don't have yet · always included in backups |
@@ -34,7 +34,7 @@
 | 🧭 Footprint | Area lit up and share of the Earth · countries, provinces and cities you have been to, matched on the device by which boundary your fog falls into · visited cities light up as a whole on the map · distance, days out, longest trip, rhythm of the day, most visited places · yearly summary card |
 | 🗓️ Timeline | Where you went each day, how long you stayed and how you got there · stays are detected automatically, unsure ones are asked about · places can be renamed, merged or removed |
 | 🔥 Heat map | The more often you pass, the brighter it glows; tilt it and it becomes 3D ridges · all time / this year / last 30 days / custom dates · places scaled by days spent |
-| ☁️ Sync & Backup (同步与备份) | One page: sync, Fog of World, import / export, and a folded 高级 · **one import button** that recognises a backup, a `Sync.zip`, loose tile files or GPX / KML / KMZ / GeoJSON, says what is inside and what will happen before touching anything · big archives are read piece by piece, so a 1 GB backup imports in about 200 MB of memory · everything included by default, modules can be unticked · **two-way cloud sync** (OneDrive / WebDAV): merge first, then upload only what changed; an interrupted run picks up where it stopped and an idle one costs a single request · adds, edits and deletes all propagate (row-level LWW, per-cell three-way fog merge, deletion records) · cross-device **layer remap by uuid** · secret fields stripped from exports |
+| ☁️ Sync & Backup (同步与备份) | Its own page under 更多: sync, phone ↔ car, Fog of World, the web console, import / export, and a folded 高级 · **one import button** that recognises a backup, a `Sync.zip`, loose tile files or GPX / KML / KMZ / GeoJSON, says what is inside and what will happen before touching anything · big archives are read piece by piece, so a 1 GB backup imports in about 200 MB of memory · everything included by default, modules can be unticked · **two-way cloud sync** (OneDrive / WebDAV): merge first, then upload only what changed; an interrupted run picks up where it stopped and an idle one costs a single request · adds, edits and deletes all propagate (row-level LWW, per-cell three-way fog merge, deletion records) · cross-device **layer remap by uuid** · secret fields stripped from exports |
 | 🌫️ Fog of World interop | **Reads and writes Fog of World's own Sync folder** (OneDrive / WebDAV / a folder on this device): roads walked in either app show up in both, checked automatically when the app opens · only ever adds: never deletes on its side, and cells you erased here don't come back · manual import of `Sync.zip`, snapshots or loose tile files (optionally replacing a layer) · export as `Sync.zip` |
 | 🖼️ Image host | Per-journal `public` / `private` level · GitHub direct (Contents API) + jsDelivr/Statically CDN · private repo read back with a token and cached on disk · photos shrunk to 2560 px and stripped of EXIF before upload · your own host (Lsky/兰空, EasyImage, Chevereto, Telegraph-Image), photo URL found in the reply automatically · upload queue that resumes after going offline · path hierarchy `self/yyyy/mm/continent/country/province/city/title-id/uuid.ext` |
 | 🤖 AI | OpenAI-compatible (SiliconFlow / OpenAI / DeepSeek…) · companion that chats, looks at photos and takes voice calls · streaming trip planning you can stop, resume or leave running · 30-day plan history · route mini-map + energy estimates |
@@ -337,14 +337,14 @@ flutter build linux --release
 
 ### 3. First-run setup
 
-Open the app → **设置** (Settings):
+All of it is optional; recording and the map work without any of it.
 
-1. **AI** — paste your SiliconFlow / OpenAI API key & pick a model.
-2. **同步与备份** — sign in to OneDrive, or pick WebDAV and fill in URL + user + password
+1. **同步与备份** (under 更多) — sign in to OneDrive, or pick WebDAV and fill in URL + user + password
    (「测试连接」 says whether it works), then 「立即同步」.
-3. **组队** (Group) — pick a 群组 ID and a 群组口令 with your friends, and everyone enters the same two; everything you send is encrypted with a key derived from the passphrase.
-4. **地图提供商** — switch between OSM / 高德 / Google as you like.
-5. **记录模式** — High / Balanced / Saver. Saver is fine for daily commutes.
+2. **AI 服务** (更多 → 设置) — paste your SiliconFlow / OpenAI API key & pick a model.
+3. **记录模式** (更多 → 设置) — High / Balanced / Saver. Saver is fine for daily commutes.
+4. **组队** (Group, in the bottom bar) — pick a 群组 ID and a 群组口令 with your friends, and everyone enters the same two; everything you send is encrypted with a key derived from the passphrase.
+5. **Map source** — 高德 by default. Tap its name at the top left of the map to switch to Google, OSM or your own Ovital.
 
 Then go to **地图** → tap **开始记录** → walk around → fog lights up.
 
@@ -412,19 +412,19 @@ Taking a photo opens the system camera, so no camera permission is needed.
 
 ```
 <app support>/explore_journal.sqlite   # primary DB (Drift)
-<app support>/explore_map_tiles.db     # base-map cache, re-downloaded if deleted
 <app support>/pending_track.jsonl      # fixes not yet in the database
 <app support>/recorder_log.txt         # recorder event log, no positions
 <app documents>/journal_media/*        # journal photos
 <app documents>/admin_regions/*        # boundaries of the regions you have been to
 <app documents>/group_voice/*          # voice clips from your group
+<app cache>/explore_map_tiles/*        # base-map cache, re-downloaded if deleted
 Android Keystore / iOS Keychain        # all credentials (PATs, passwords, API keys)
 ```
 
 Exported GPX / KML files, backups and videos are written to a temporary directory first; you
 choose where to save or share them.
 
-All of the above except the Keystore is inside the auto-backup scope (`backup_rules.xml`), so
+All of the above except the base-map cache and the Keystore is inside the auto-backup scope (`backup_rules.xml`), so
 data survives in-place upgrades ("覆盖安装") and device transfers. Credentials cannot be moved by
 the OS: on the new phone sign in to your cloud again, fill in 「密码口令」 and tap 「立即同步」, and the
 rest come back from the encrypted copy.
@@ -470,7 +470,8 @@ If you'd rather not run a server, a virtual LAN lets the "same Wi-Fi" mode work 
 | Symptom | Fix |
 |---------|-----|
 | `Some Android licenses not accepted` | `flutter doctor --android-licenses`, answer `y` |
-| Map tiles blank on 高德/Google | Some networks block these — switch to OSM in Settings |
+| The map won't load, or is blank abroad | Switch the source at the top left of the map: 高德 inside China, Google or OSM elsewhere (高德 has no close-up map outside China) |
+| 404 when signing in to the web console | The two server addresses are swapped. 「网页版地址」 takes the one that shows your footprint in a browser (`ej-front`); 组队 and the leaderboard take the other (`ej-backend`), which answers 404 in a browser |
 | Trail stops when the screen is locked | Open 设置 → 权限与后台 and grant whatever isn't ticked, above all 始终允许 location and the battery exemption |
 | Notification says 轨迹没有在记了 | Fix what it names: no location permission, location switched off in the system, or only an approximate location |
 | WebDAV "530" or InRelease errors | Verify URL ends with the WebDAV root (e.g. `https://dav.jianguoyun.com/dav/`) |
@@ -507,7 +508,7 @@ lib/
 │   ├── imghost/       GitHub / custom host + upload queue
 │   ├── leaderboard/   Ed25519-signed, LWW-merged standings
 │   ├── location/      Foreground service, on-disk buffer, noise and joining rules
-│   ├── map/           Tile sources, offline cache, fog tiles (painted in an isolate)
+│   ├── map/           Tile sources, download queue and disk cache, coarse backdrop, fog tiles (painted in an isolate)
 │   ├── media/         Journal photos: storing, shrinking, EXIF, drafts
 │   ├── music/         GD 音乐台: search and playback
 │   ├── playback/      Replay data, merged trips, video export
@@ -551,7 +552,7 @@ Organised so a single feature lives in one folder.
 - [x] Read-only web "memory" version (import → display, PWA)
 - [x] Encrypted config store + optional Rust/Docker `web-front` (console / export / read-only WebDAV proxy)
 - [x] CI: manual run → build web → `web-build` branch → Vercel / Cloudflare Pages
-- [x] Mobile-side "push settings to NAS" UI (同步与备份 → 高级 → 网页版)
+- [x] Mobile-side "push settings to NAS" UI (同步与备份 → 网页版服务器)
 - [ ] Apple Watch / Wear OS companion
 - [ ] Real-time peer cursors on shared map
 

@@ -240,18 +240,28 @@ class _SegmentedTile<T> extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ListTile(
         leading: Icon(icon),
-        title: Text(title),
-        trailing: SegmentedButton<T>(
-          style: const ButtonStyle(
-            padding:
-                WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 8)),
-            textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 12)),
-          ),
-          // 四档再带上勾，窄屏手机放不下。
-          showSelectedIcon: segments.length < 4,
-          segments: segments,
-          selected: {selected},
-          onSelectionChanged: (v) => onChanged(v.first),
+        // 右边放不下就折到标题下面，别把标题挤成几行。
+        title: Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 16,
+          children: [
+            Text(title),
+            SegmentedButton<T>(
+              style: const ButtonStyle(
+                // 每档最窄从 64 收到 48。
+                visualDensity: VisualDensity(horizontal: -4),
+                padding: WidgetStatePropertyAll(
+                    EdgeInsets.symmetric(horizontal: 8)),
+                textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 12)),
+              ),
+              // 四档再带上勾，窄屏手机放不下。
+              showSelectedIcon: segments.length < 4,
+              segments: segments,
+              selected: {selected},
+              onSelectionChanged: (v) => onChanged(v.first),
+            ),
+          ],
         ),
       );
 }

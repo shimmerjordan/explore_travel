@@ -577,35 +577,27 @@ class _Heat3DViewState extends ConsumerState<Heat3DView>
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
                 child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     IconButton(
                       tooltip: '回到平面地图',
                       icon: const Icon(Icons.close_rounded, color: Colors.white),
                       onPressed: _exit,
                     ),
-                    // The chips take whatever is left after the fixed icon
-                    // buttons and shrink to fit rather than overflow — the bar
-                    // is tight on a narrow phone once every control is in.
+                    // 窄屏上一行放不下，时间范围折到第二行；不整体缩小，缩了就不好按。
                     Expanded(
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerLeft,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              _ModeToggle(
-                                regionMode: _regionMode,
-                                onChanged: (want) {
-                                  if (want != _regionMode) _toggleRegionMode();
-                                },
-                              ),
-                              const SizedBox(width: 6),
-                              _TimeRangeChip(settings: s),
-                            ],
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          _ModeToggle(
+                            regionMode: _regionMode,
+                            onChanged: (want) {
+                              if (want != _regionMode) _toggleRegionMode();
+                            },
                           ),
-                        ),
+                          _TimeRangeChip(settings: s),
+                        ],
                       ),
                     ),
                     IconButton(
@@ -849,6 +841,7 @@ class _Pill extends StatelessWidget {
   Widget build(BuildContext context) => SizedBox(
         height: 48,
         child: Center(
+          widthFactor: 1,
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
             decoration: BoxDecoration(
