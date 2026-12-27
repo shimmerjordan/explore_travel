@@ -296,7 +296,11 @@ test('存盘：一阵写只落一次盘，写不进去过会儿再试', async (t
   await new Promise((r) => setTimeout(r, 80));
   assert.strictEqual(writes, 0);
   fs.rmSync(path.join(dir, 'sub'));
-  await new Promise((r) => setTimeout(r, 120));
+  // 真的写到盘上要多久说不准，盘忙的时候能有几百毫秒。
+  for (let i = 0; i < 500 && !fs.existsSync(file); i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  await new Promise((r) => setTimeout(r, 80));
   assert.strictEqual(writes, 1);
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(file)), { n: 100 });
 

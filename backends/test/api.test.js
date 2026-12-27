@@ -133,7 +133,7 @@ test('persistence survives restart', async (t) => {
   });
   await srv.stop(); // SIGTERM → flush
 
-  const srv2 = await startServer({ DATA_DIR: srv.dataDir, PORT: String(srv.port + 1) });
+  const srv2 = await startServer({ DATA_DIR: srv.dataDir });
   t.after(() => srv2.stop());
   const list = await (await fetch(`${srv2.base}/entries`)).json();
   assert.strictEqual(list.length, 1);

@@ -10,6 +10,7 @@ const http = require('node:http');
 const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
+const readline = require('node:readline');
 
 const { sortedJson, canonicalOf } = require('../server/lib/canonical');
 
@@ -17,35 +18,33 @@ async function startServer(env = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ejbe-test-'));
   // 有的用例停掉以后还要拿同一份数据再开一次，所以等整个文件跑完才删。
   process.on('exit', () => fs.rmSync(dataDir, { recursive: true, force: true }));
-  const port = env.PORT ? Number(env.PORT) : 20000 + Math.floor(Math.random() * 20000);
   const child = spawn(
     process.execPath,
     [path.join(__dirname, '..', 'server', 'server.js')],
     {
       env: {
         ...process.env,
-        PORT: String(port),
+        PORT: '0',
         HOST: '127.0.0.1',
         DATA_DIR: dataDir,
-        LOG_LEVEL: 'error',
+        LOG_LEVEL: 'info',
         ...env,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
   child.stderr.on('data', (d) => process.stderr.write(d));
-  const base = `http://127.0.0.1:${port}`;
-  // Wait for readiness.
-  for (let i = 0; i < 100; i++) {
-    try {
-      const r = await fetch(`${base}/healthz`);
-      if (r.ok) break;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 50));
-    if (i === 99) throw new Error('server did not start');
-  }
+  // 端口让系统挑，看它自己报的是几。先挑好一个再告诉它的话，可能正好有人在用。
+  const port = await new Promise((resolve, reject) => {
+    readline.createInterface({ input: child.stdout }).on('line', (line) => {
+      const at = /listening on \S+:(\d+) /.exec(line);
+      if (at) resolve(Number(at[1]));
+    });
+    child.once('exit', (code) => reject(new Error(`server exited early (${code})`)));
+    setTimeout(() => reject(new Error('server did not start')), 20000).unref();
+  });
   return {
-    base,
+    base: `http://127.0.0.1:${port}`,
     port,
     dataDir,
     stop: () =>

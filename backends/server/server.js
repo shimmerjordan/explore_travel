@@ -214,7 +214,7 @@ server.on('upgrade', (req, socket) => {
 server.listen(cfg.port, cfg.host, () => {
   log.info(
     'main',
-    `listening on ${cfg.host}:${cfg.port} data=${cfg.dataDir} ` +
+    `listening on ${cfg.host}:${server.address().port} data=${cfg.dataDir} ` +
       `modules=${MODULES.map((m) => m.name).join('+')} ` +
       `lbAuth=${cfg.lbWriteToken ? 'on' : 'off'} groupAuth=${cfg.groupToken ? 'on' : 'off'}`,
   );
