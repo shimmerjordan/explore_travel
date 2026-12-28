@@ -18,11 +18,17 @@ import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Dart 侧 `DeviceBridge` 与 `gpsFixes` 的对端。界面和录制服务各有一个引擎，两边都挂。 */
+/** 界面和录制服务各有一个引擎，两边都要用的通道挂在这里。对端是 `DeviceBridge`、`gpsFixes` 等。 */
 internal object DeviceChannel {
-    fun attach(engine: FlutterEngine, context: Context, relaunch: ((String) -> Unit)? = null) {
+    /** 返回的那个要在引擎没了的时候叫一声。 */
+    fun attach(
+        engine: FlutterEngine, context: Context, relaunch: ((String) -> Unit)? = null
+    ): () -> Unit {
         val messenger = engine.dartExecutor.binaryMessenger
         val app = context.applicationContext
+        val ears = MulticastLock(app)
+        MethodChannel(messenger, "explorejournal/multicast_lock").setMethodCallHandler(ears)
+        MethodChannel(messenger, "explorejournal/link").setMethodCallHandler(LinkNet(app))
         EventChannel(messenger, "explorejournal/gps").setStreamHandler(GpsSource(app))
         MethodChannel(messenger, "explorejournal/device").setMethodCallHandler { call, result ->
             when (call.method) {
@@ -39,10 +45,12 @@ internal object DeviceChannel {
                     AutoRecord.schedule(app)
                     result.success(null)
                 }
+                "facts" -> result.success(facts(app, null))
                 "info" -> result.success(info(app))
                 else -> result.notImplemented()
             }
         }
+        return ears::release
     }
 
     /** 交给 Dart `main` 的启动参数，字段见 `DeviceProfile.parse`。只报事实，不下结论。 */
@@ -98,6 +106,7 @@ internal object DeviceChannel {
                 Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                     .setType("*/*")),
             "camera" to opens(Intent(MediaStore.ACTION_IMAGE_CAPTURE)),
+            "freeBytes" to context.filesDir.usableSpace,
         )
     }
 }

@@ -13,6 +13,7 @@ class BackgroundLocation {
   static Future<void> stop() async {}
   static Future<void> switchDevice({required bool car}) async {}
   static void reload() {}
+  static void linkAway() {}
   static Future<Map<String, dynamic>?> status() async => null;
   static Future<bool> wasRecording() async => false;
   static Future<bool> isServiceRunning() async => false;

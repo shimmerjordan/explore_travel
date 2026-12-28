@@ -56,10 +56,10 @@ class SyncIndex {
     return '2:?';
   }
 
-  String get _cacheKey => _cacheKeyOf(_storage);
-  static String _cacheKeyOf(SyncStorage storage) => 'sync_index:${storage.id}';
+  String get _cacheKey => _cacheKeyOf(_storage.id);
+  static String _cacheKeyOf(String storage) => 'sync_index:$storage';
 
-  static Future<void> forget(AppDb db, SyncStorage storage) =>
+  static Future<void> forget(AppDb db, String storage) =>
       db.writeMeta(_cacheKeyOf(storage), null);
 
   String? operator [](String file) => _entries[file];

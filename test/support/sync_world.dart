@@ -477,7 +477,7 @@ class SyncWorld {
   /// 忘掉同步进度（相当于清过本机数据再恢复）。
   Future<void> forget(SyncDevice d) async {
     now++;
-    await d.container.read(syncEngineProvider).forget(cloud);
+    await d.container.read(syncEngineProvider).forget(cloud.id);
     for (final layer in layers) {
       final held = await d.cells(layer);
       for (final MapEntry(key: c, value: t) in swept.entries) {

@@ -434,7 +434,7 @@ class AppUpdater extends StateNotifier<UpdateState> {
         if (e is StateError) rethrow;
         throw StateError(switch (mine) {
           null => 'GitHub 连不上。在国内建议用自己的服务器：到「同步与备份 → 网页版服务器」里登录，'
-              '或者从手机把设置搬过来',
+              '或者和手机同步一次设置',
           StateError(:final message) => '自己的服务器：$message；GitHub 也连不上',
           FormatException() => '自己的服务器上还没有放安装包，GitHub 也连不上',
           _ => '自己的服务器和 GitHub 都连不上，看看网络',
@@ -565,10 +565,12 @@ class AppUpdater extends StateNotifier<UpdateState> {
   }
 
   /// 从手机直接拿来的安装包（见 [releaseFromPhone]），省得再下载。[fill] 负责把内容写进
-  /// 给它的文件。真假不用再核对：一路上每一块都验过，装之前还要比签名。
+  /// 给它的文件，空间不够时一开始就抛。真假不用再核对：一路上每一块都验过，装之前还要比签名。
   Future<void> adopt(AppRelease release, Future<void> Function(File) fill) async {
     await ready;
     if (state.busy) return;
+    final size = release.packages.single.size;
+    if (_noRoom(await self(), size * 3) case final why?) throw StateError(why);
     await _clear();
     state = UpdateState(UpdateStep.downloading,
         release: release, package: release.packages.single);
@@ -577,12 +579,12 @@ class AppUpdater extends StateNotifier<UpdateState> {
       final part = await _file('part');
       await fill(part);
       await part.rename((await _file('apk')).path);
-      state = state.to(UpdateStep.ready, received: state.package!.size);
+      state = state.to(UpdateStep.ready, received: size);
     } catch (e) {
       debugPrint('[Update] adopt: $e');
       await _clear();
       state = UpdateState(UpdateStep.none,
-          error: StateError('没有从手机上拿完，回到两台设备配对的那一页再来一次'));
+          error: StateError('安装包没有收完，在发它来的手机上再发一次'));
     }
   }
 

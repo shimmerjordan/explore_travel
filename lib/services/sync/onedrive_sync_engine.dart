@@ -34,6 +34,7 @@ typedef SyncProgress = void Function(int done, int total, String label);
 /// 同一时刻只跑一个同步。云同步和世界迷雾互通改的是同一份迷雾，叠在一起只会互相打断。
 class SyncGate {
   bool _busy = false;
+  bool get busy => _busy;
 
   Future<T> run<T>(Future<T> Function() body) async {
     if (_busy) throw StateError('上一次同步还没做完，请等它结束');
@@ -121,8 +122,8 @@ class SyncEngine {
         return any ? sync.pulled : null;
       });
 
-  /// 忘掉在这个位置的同步进度，下次当作头一次。
-  Future<void> forget(SyncStorage storage) async {
+  /// 忘掉在这个位置（[SyncStorage.id]）的同步进度，下次当作头一次。
+  Future<void> forget(String storage) async {
     final db = ref.read(dbProvider);
     await db.writeMeta(_Sync.seenKeyOf(storage), null);
     await SyncIndex.forget(db, storage);
@@ -287,7 +288,7 @@ class _Sync {
 
   Future<void> _open() async {
     _report(0, '查看云端有哪些变化…');
-    _seen = (await _readJson(seenKeyOf(storage)))
+    _seen = (await _readJson(seenKeyOf(storage.id)))
         .map((k, v) => MapEntry(k, _Seen.parse(v as List)));
     _loaded = true;
     await index.load(cancelToken: cancelToken);
@@ -724,10 +725,10 @@ class _Sync {
 
   // ─── 进度与失败 ─────────────────────────────────────────────────────────
 
-  static String seenKeyOf(SyncStorage storage) => 'sync_seen:${storage.id}';
+  static String seenKeyOf(String storage) => 'sync_seen:$storage';
 
   Future<void> saveSeen() async {
-    if (_loaded) await db.writeMeta(seenKeyOf(storage), jsonEncode(_seen));
+    if (_loaded) await db.writeMeta(seenKeyOf(storage.id), jsonEncode(_seen));
   }
 
   int _permille = 0, _finished = 0;

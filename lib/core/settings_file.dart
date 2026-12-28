@@ -62,11 +62,13 @@ Map<String, DateTime> settingTimes(
 /// 把 [theirs] 并进 [mine]：逐项比时间，后改的赢，没动过的输给动过的。所以新装的设备盖不掉
 /// 别处配好的，手机和车机各改各的也都留得住。
 ///
-/// [replace] = 整个换成对方的。[sync] = 后台同步，不动 [kCloudLinks]。
+/// [replace] = 整个换成对方的。[sync] = 后台同步，不动 [kCloudLinks]。[only] = 两台设备直接
+/// 互传时只管这几项，别的原样留着。
 SettingsDoc mergeSettings(SettingsDoc mine, SettingsDoc theirs,
-    {bool replace = false, bool sync = false}) {
+    {bool replace = false, bool sync = false, Set<String>? only}) {
   final values = {...mine.values}, times = {...mine.times};
   final links = {if (sync) ...kCloudLinks.expand((link) => link)};
+  bool wanted(String k) => only == null || only.contains(k);
 
   // 密码导出时都去掉了，空着只说明对方没带，不说明对方清掉了。
   bool carried(String k) =>
@@ -82,7 +84,8 @@ SettingsDoc mergeSettings(SettingsDoc mine, SettingsDoc theirs,
       _blank(values[k]) || sameSetting(values[k], factorySettings[k]);
 
   for (final k in factorySettings.keys) {
-    if (kDeviceOnlySettings.contains(k) ||
+    if (!wanted(k) ||
+        kDeviceOnlySettings.contains(k) ||
         kIdentitySettings.contains(k) ||
         links.contains(k)) {
       continue;
@@ -107,14 +110,20 @@ SettingsDoc mergeSettings(SettingsDoc mine, SettingsDoc theirs,
     }
   }
   if (sync) {
+    // 云同步能跑起来，说明用哪一家已经选好了；直接互传时这台可能一家都还没连过。
+    final fresh = only != null &&
+        links.every((k) => k == 'syncBackend' || _blank(values[k]));
     for (final link in kCloudLinks) {
-      if (link.every((k) => _blank(values[k])) &&
-          !link.contains('syncBackend')) {
-        link.where(carried).forEach(take);
+      if (link.contains('syncBackend')
+          ? fresh
+          : link.every((k) => _blank(values[k]))) {
+        link.where((k) => wanted(k) && carried(k)).forEach(take);
       }
     }
   }
-  _mergeIdentity(values, times, theirs, replace: replace);
+  if (kIdentitySettings.every(wanted)) {
+    _mergeIdentity(values, times, theirs, replace: replace);
+  }
   return (values: values, times: times);
 }
 
@@ -227,12 +236,16 @@ class SettingsFile {
         : last.toUtc().add(const Duration(milliseconds: 1));
   }
 
-  /// 把归档里的一份并进来，返回换掉了几项、其中几项是密码。
+  /// 把归档里的、或者另一台设备直接递过来的一份并进来，返回换掉了几项、其中几项是密码。
   Future<(int, int)> merge(SettingsDoc theirs,
-      {DateTime? updatedAt, bool replace = false, bool sync = false}) async {
+      {DateTime? updatedAt,
+      bool replace = false,
+      bool sync = false,
+      Set<String>? only}) async {
     final j = read();
     final mine = _doc(j);
-    final merged = mergeSettings(mine, theirs, replace: replace, sync: sync);
+    final merged =
+        mergeSettings(mine, theirs, replace: replace, sync: sync, only: only);
     final links = {if (sync) ...kCloudLinks.expand((link) => link)};
     var taken = 0, secrets = 0, ahead = false;
     for (final k in factorySettings.keys) {
@@ -253,7 +266,7 @@ class SettingsFile {
     }
     final own = this.updatedAt;
     await _write(merged.values, merged.times,
-        cloud: sync
+        cloud: sync && only == null
             ? {
                 for (final MapEntry(:key, :value) in theirs.values.entries)
                   if (value != null &&

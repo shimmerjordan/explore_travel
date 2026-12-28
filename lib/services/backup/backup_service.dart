@@ -216,7 +216,7 @@ class BackupService {
           credentialsPassword: credentialsPassword,
           onProgress: onProgress));
       if (modules.contains('journal')) {
-        final photos = await _localPhotos();
+        final photos = (await localPhotos()).here;
         for (final (i, MapEntry(key: name, value: path))
             in photos.entries.indexed) {
           onProgress?.call(i, photos.length, '导出手账照片…');
@@ -245,19 +245,20 @@ class BackupService {
   /// 备份里放照片的文件夹。
   static const _photosDir = 'journal_media';
 
-  /// 手账里只存在这台设备上的照片：文件名 → 在哪儿。传到图床的，手账里有地址就够了；云同步
-  /// 也不带，照片太大。
-  Future<Map<String, String>> _localPhotos() async {
-    final out = <String, String>{};
+  /// 手账里没传图床、只存在设备上的照片：这台有的（文件名 → 在哪儿），和这台没有的。传到图床的
+  /// 手账里有地址就够了；云同步也不带，照片太大。
+  Future<({Map<String, String> here, Set<String> missing})> localPhotos() async {
+    final here = <String, String>{}, missing = <String>{};
     for (final e in await db.journalWithLocalImages()) {
       for (final src in journalImages(e.mediaPaths, e.richContent)) {
         if (isRemoteImage(src)) continue;
-        if (await JournalMediaStore.find(src) case final path?) {
-          out[p.basename(src)] = path;
-        }
+        final path = await JournalMediaStore.find(src);
+        path == null
+            ? missing.add(p.basename(src))
+            : here[p.basename(src)] = path;
       }
     }
-    return out;
+    return (here: here, missing: missing);
   }
 
   /// 导出成「路径 → 内容」。[onProgress] 每个模块报一次。

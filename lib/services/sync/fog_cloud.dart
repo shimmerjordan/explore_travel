@@ -126,12 +126,12 @@ class FogCloud {
   }
 
   /// 忘掉在这个位置的迷雾进度。
-  static Future<void> forget(AppDb db, SyncStorage storage) =>
+  static Future<void> forget(AppDb db, String storage) =>
       (db.delete(db.fogSyncBases)
             ..where((b) =>
-                b.target.equals(storage.id) |
-                (b.target.isBiggerThanValue('${storage.id}/') &
-                    b.target.isSmallerThanValue('${storage.id}0'))))
+                b.target.equals(storage) |
+                (b.target.isBiggerThanValue('$storage/') &
+                    b.target.isSmallerThanValue('${storage}0'))))
           .go();
 
   Future<void> _loadLayers() async {

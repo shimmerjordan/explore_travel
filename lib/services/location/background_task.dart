@@ -7,7 +7,10 @@ import 'package:geolocator/geolocator.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../../models/models.dart';
+import '../debug/error_log.dart';
 import '../device/device_bridge.dart';
+import '../link/link_desk.dart' show LinkPlace;
+import '../link/recorder_link.dart';
 import 'car_track.dart';
 import 'gps_fix.dart';
 import 'recorder_log.dart';
@@ -24,6 +27,10 @@ const String _kRecordingFlagKey = 'recording_active';
 /// back to the UI isolate using the foreground_task `sendDataToMain` channel.
 @pragma('vm:entry-point')
 void backgroundCallback() {
+  PlatformDispatcher.instance.onError = (e, st) {
+    ErrorLog.add(e, st);
+    return false; // 照旧打到系统日志里
+  };
   FlutterForegroundTask.setTaskHandler(_LocationTaskHandler());
 }
 
@@ -38,6 +45,9 @@ const String kStoppedFromNotification = 'stopped_from_notification';
 /// 录制服务起来了。多半是界面自己叫起来的；车机上也可能是原生的定时检查拉起来的，界面开着
 /// 也不知道，得告诉它一声。
 const String kServiceStarted = 'service_started';
+
+/// 界面 → 录制服务：把互联的端口让给界面。
+const String kLinkAway = 'link_away';
 
 /// 界面来问录制近况时的命令名，答复也用它，见 [BackgroundLocation.status]。
 const String _kStatus = 'status';
@@ -109,6 +119,16 @@ class _LocationTaskHandler extends TaskHandler {
   static const double _kMoveMeters = 25;
   static const Duration _kStationaryAfter = Duration(minutes: 3);
   static const Duration _kStationaryPoll = Duration(minutes: 2);
+
+  /// 车机上界面没开着时，替它等手机。
+  late final _link = RecorderLink(LinkPlace(
+    recorder: () async => _status(),
+    record: (on) async {
+      // 在录才有这个服务，所以「开始」不用做什么。停下来这个 isolate 就没了，先让答复发出去。
+      if (!on) Timer(const Duration(seconds: 1), _stopFromNotification);
+      return null;
+    },
+  ));
 
   bool get _stationary =>
       _lastMovedAt.millisecondsSinceEpoch != 0 &&
@@ -323,6 +343,7 @@ class _LocationTaskHandler extends TaskHandler {
         RecorderLog.add('一分钟没有定位');
       }
       _refreshNotification(car.parked ? ' · 停车中' : '');
+      _link.beat();
       return;
     }
     // Stall threshold: a couple of expected intervals, with a floor so we
@@ -444,6 +465,10 @@ class _LocationTaskHandler extends TaskHandler {
   @override
   Future<void> onDestroy(DateTime timestamp) async {
     await _sub?.cancel();
+    // 正替手机写着库的话等它写完：写到一半没人收尾，库会一直锁到进程结束。
+    if (_car != null) {
+      await _link.close().timeout(const Duration(seconds: 20), onTimeout: () {});
+    }
   }
 
   @override
@@ -460,32 +485,37 @@ class _LocationTaskHandler extends TaskHandler {
         if (_ready && _car == null) _startStream();
       case 'reload':
         if (_ready) _startStream(reload: true);
+      case kLinkAway:
+        if (_car != null) _link.away();
       case _kStatus:
-        final car = _car, fix = _lastFix;
-        FlutterForegroundTask.sendDataToMain({
-          'cmd': _kStatus,
-          'runningMs': _running.elapsedMilliseconds,
-          'source': car != null
-              ? 'GPS 直读，每秒一次'
-              : '系统定位${_forceLm ? '（GPS 直连）' : ''}，${_mode.label}档',
-          'fixes': _fixes,
-          'written': _written,
-          if (_lastFixAt.millisecondsSinceEpoch > 0)
-            'lastFixMs': _lastFixAt.millisecondsSinceEpoch,
-          if (fix != null) ...{
-            'satellites': fix.satellites,
-            'accuracy': fix.accuracy,
-            'hasSpeed': fix.speed != null,
-            'hasHeading': fix.heading != null,
-            'clockSkewMs': fix.systemBootMs - (fix.timeMs - fix.elapsedMs),
-          },
-          if (car != null) ...{
-            'sleeps': car.sleeps,
-            'rejected': car.rejected,
-            'parked': car.parked,
-          },
-        });
+        FlutterForegroundTask.sendDataToMain({'cmd': _kStatus, ..._status()});
     }
+  }
+
+  Map<String, dynamic> _status() {
+    final car = _car, fix = _lastFix;
+    return {
+      'runningMs': _running.elapsedMilliseconds,
+      'source': car != null
+          ? 'GPS 直读，每秒一次'
+          : '系统定位${_forceLm ? '（GPS 直连）' : ''}，${_mode.label}档',
+      'fixes': _fixes,
+      'written': _written,
+      if (_lastFixAt.millisecondsSinceEpoch > 0)
+        'lastFixMs': _lastFixAt.millisecondsSinceEpoch,
+      if (fix != null) ...{
+        'satellites': fix.satellites,
+        'accuracy': fix.accuracy,
+        'hasSpeed': fix.speed != null,
+        'hasHeading': fix.heading != null,
+        'clockSkewMs': fix.systemBootMs - (fix.timeMs - fix.elapsedMs),
+      },
+      if (car != null) ...{
+        'sleeps': car.sleeps,
+        'rejected': car.rejected,
+        'parked': car.parked,
+      },
+    };
   }
 }
 
@@ -633,6 +663,11 @@ class BackgroundLocation {
   /// 坐标系的设置变了，让正在跑的录制重新读一遍。
   static void reload() {
     if (supported) FlutterForegroundTask.sendDataToTask({'cmd': 'reload'});
+  }
+
+  /// 界面来等手机了，请录制服务让开端口，见 recorder_link.dart。
+  static void linkAway() {
+    if (supported) FlutterForegroundTask.sendDataToTask({'cmd': kLinkAway});
   }
 
   /// 问录制服务近况。没在录、或者两秒没回话时为空。

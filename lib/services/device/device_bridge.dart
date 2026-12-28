@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'device_profile.dart';
+
 /// 和原生一侧（DeviceChannel.kt）说话的地方。界面与录制服务两个 isolate 都能用；别的平台没有
 /// 这条通道，问什么都当「没有」。
 abstract final class DeviceBridge {
@@ -32,6 +34,10 @@ abstract final class DeviceBridge {
 
   /// 自动记录的开关变了，原生据此挂上或撤掉定时检查。
   static Future<void> autoRecordChanged() => _call<void>('autoRecordChanged');
+
+  /// 界面是从启动参数里拿到它的，录制服务没有启动参数，得来问。
+  static Future<DeviceProfile> profile() async =>
+      DeviceProfile.parse([await _call<String>('facts') ?? '']).profile;
 
   /// 诊断用的现状快照。
   static Future<Map<String, dynamic>> info() async =>

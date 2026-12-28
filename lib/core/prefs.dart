@@ -881,7 +881,7 @@ class PrefsStore {
     if (gone.isNotEmpty) await _hold(p, held.difference(gone));
 
     final file = SettingsFile(p);
-    // 一次换好几把（从手机搬设置）时先整份写下来：要一把一把搬进安全存储，中途断电的话
+    // 一次换好几把（和手机同步设置）时先整份写下来：要一把一把搬进安全存储，中途断电的话
     // 下次启动接着搬，不会新旧混着。
     if (keys.length != 1) await file.change(changes, byUser: byUser);
     final marks = await _lockAway(p, keys, inFile: keys.length != 1);
@@ -938,16 +938,20 @@ class PrefsStore {
   }
 
   /// 存着的全部密码，封进加密备份用。有一把读不出来就抛：少了几把的，不能拿去换掉云端那份。
-  static Future<Map<String, dynamic>> secrets() async {
+  /// [skipLost] = 读不出来的跳过。
+  static Future<Map<String, dynamic>> secrets({bool skipLost = false}) async {
     final j = (await SettingsFile.open()).read();
     final creds = SecureCredentials();
-    return {
-      for (final k in kVaultSecretKeys)
-        if ((j[k] ?? '') != '')
-          k: j[k] == kSecureSentinel
-              ? await creds.read(k) ??
-                  (throw StateError('这台设备存着的密码一时读不出来，重启应用再试'))
-              : j[k],
-    };
+    final all = <String, dynamic>{};
+    for (final k in kVaultSecretKeys) {
+      if ((j[k] ?? '') == '') continue;
+      final v = j[k] == kSecureSentinel ? await creds.read(k) : j[k];
+      if (v != null) {
+        all[k] = v;
+      } else if (!skipLost) {
+        throw StateError('这台设备存着的密码一时读不出来，重启应用再试');
+      }
+    }
+    return all;
   }
 }

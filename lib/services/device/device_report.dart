@@ -16,9 +16,10 @@ typedef WindowFacts = ({
 });
 
 /// 把各处拿到的情况整理成能读的几段。缺的不写，不拿「未知」凑数；不含任何位置坐标。
+/// [window] 在界面没开着时为空。
 List<ReportSection> deviceReport({
   required DeviceProfile profile,
-  required WindowFacts window,
+  required WindowFacts? window,
   required Map<String, dynamic> info,
   required Map<String, dynamic>? recorder,
   required DateTime now,
@@ -36,13 +37,14 @@ List<ReportSection> deviceReport({
     if (f.abis.isNotEmpty) ('处理器', f.abis.join('、')),
     if (f.widthPx > 0)
       ('屏幕', '${f.widthPx} × ${f.heightPx} 像素，系统密度 ${f.systemDpi}'),
-    (
-      '界面',
-      '${n(window.width)} × ${n(window.height)}，像素比 ${n(window.pixelRatio)}，'
-          '文字 ×${window.textScale.toStringAsFixed(2)}，'
-          '边距 上 ${n(window.top)} 下 ${n(window.bottom)} '
-          '左 ${n(window.left)} 右 ${n(window.right)}'
-    ),
+    if (window != null)
+      (
+        '界面',
+        '${n(window.width)} × ${n(window.height)}，像素比 ${n(window.pixelRatio)}，'
+            '文字 ×${window.textScale.toStringAsFixed(2)}，'
+            '边距 上 ${n(window.top)} 下 ${n(window.bottom)} '
+            '左 ${n(window.left)} 右 ${n(window.right)}'
+      ),
     (
       '当作',
       '${profile.isCar ? '车机' : '手机'}'

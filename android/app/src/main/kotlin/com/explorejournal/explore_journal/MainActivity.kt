@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Point
-import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.provider.MediaStore
 import android.view.WindowManager
@@ -14,20 +13,8 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
-/**
- * Besides applying the UI size and hooking up [DeviceChannel], adds
- * `explorejournal/multicast_lock`.
- *
- * Why the latter exists: by default the Android Wi-Fi driver silently drops
- * incoming multicast packets to save power. Our group-discovery datagrams
- * therefore never reach `RawDatagramSocket` on un-rooted phones (some
- * vendor-modified ROMs and rooted devices override the default and seem to
- * "just work" — hence the symptom of one phone seeing the other but not
- * vice versa). Acquiring a `MulticastLock` re-enables multicast reception
- * for as long as it's held.
- */
 class MainActivity : FlutterActivity() {
-    private var lock: WifiManager.MulticastLock? = null
+    private var detach: (() -> Unit)? = null
     private var sound: SoundFocus? = null
     private val updates by lazy { AppUpdate(this) }
     private val saves by lazy { SaveFile(this) }
@@ -89,7 +76,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        DeviceChannel.attach(flutterEngine, this) { route ->
+        detach = DeviceChannel.attach(flutterEngine, this) { route ->
             nextRoute = route
             recreate()
         }
@@ -97,30 +84,6 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler(updates)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "explorejournal/save_file")
             .setMethodCallHandler(saves)
-        MethodChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            "explorejournal/multicast_lock"
-        ).setMethodCallHandler { call, result ->
-            when (call.method) {
-                "acquire" -> {
-                    if (lock == null) {
-                        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                        lock = wm.createMulticastLock("explore_journal_group").apply {
-                            setReferenceCounted(false)
-                            acquire()
-                        }
-                    } else if (lock?.isHeld == false) {
-                        lock?.acquire()
-                    }
-                    result.success(lock?.isHeld == true)
-                }
-                "release" -> {
-                    if (lock?.isHeld == true) lock?.release()
-                    result.success(true)
-                }
-                else -> result.notImplemented()
-            }
-        }
         val soundChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger, "explorejournal/sound_focus")
         sound = SoundFocus(applicationContext, soundChannel).also(soundChannel::setMethodCallHandler)
@@ -139,7 +102,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        try { if (lock?.isHeld == true) lock?.release() } catch (_: Throwable) {}
+        detach?.invoke()
         sound?.giveBack()
         super.onDestroy()
     }
