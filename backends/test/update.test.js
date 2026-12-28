@@ -36,7 +36,8 @@ async function fakeRelease(t, first) {
     server.closeAllConnections();
     server.close();
   });
-  reply.url = `http://127.0.0.1:${server.address().port}/latest.json`;
+  reply.base = `http://127.0.0.1:${server.address().port}`;
+  reply.url = `${reply.base}/latest.json`;
   return reply;
 }
 
@@ -117,6 +118,43 @@ test('跟着重定向走（GitHub 的下载地址就是 302）', async (t) => {
   });
   const s = await backend(t, { EJ_UPDATE_URL: release.url });
   await until('the update', async () => (await status(s)).update !== null);
+});
+
+test('对面是发布列表时，预发布也认得出来', async (t) => {
+  const release = await fakeRelease(t, (req, res) => {
+    if (req.url === '/releases') {
+      return send(
+        JSON.stringify([
+          {
+            draft: true,
+            assets: [{ name: 'latest.json', browser_download_url: 'ftp://nope/latest.json' }],
+          },
+          {
+            prerelease: true,
+            assets: [
+              { name: 'notes.txt', browser_download_url: `http://${req.headers.host}/notes.txt` },
+              { name: 'latest.json', browser_download_url: `http://${req.headers.host}/latest.json` },
+            ],
+          },
+        ]),
+      )(req, res);
+    }
+    send(manifest('2.1.0-pre.1', 200))(req, res);
+  });
+  const s = await backend(t, { EJ_UPDATE_URL: `${release.base}/releases` });
+  await until('the prerelease update', async () => (await status(s)).update !== null);
+  const body = await status(s);
+  assert.strictEqual(body.update.version, '2.1.0-pre.1');
+  assert.strictEqual(body.update.build, 200);
+  assert.strictEqual(newVersionWarnings(s).length, 1);
+});
+
+test('列表里全是草稿、没有清单可拿时 update 保持 null', async (t) => {
+  const release = await fakeRelease(t, send(JSON.stringify([{ draft: true, assets: [] }])));
+  const s = await backend(t, { EJ_UPDATE_URL: release.url });
+  await until('two checks', () => release.hits >= 2);
+  assert.strictEqual((await status(s)).update, null);
+  assert.ok(s.logs.some((l) => /\[warn\].*version check failed/.test(l)));
 });
 
 test('EJ_UPDATE_CHECK=0/false/off 时一个请求都不发', async (t) => {

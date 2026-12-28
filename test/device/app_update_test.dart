@@ -465,10 +465,17 @@ void main() {
       expect(depot.asked, hasLength(6)); // 隔够了就再查
     });
 
-    test('「忽略此版本」只挡这一版的提示，版本号变了重新算', () async {
+    test('「忽略此版本」只挡这一版的提示，版本号或 build 号变了重新算', () async {
       final u = await open(server: '${depot.url('')}');
       await u.checkAuto();
       expect(of(u).step, UpdateStep.available);
+      expect(await u.isSkipped(), isFalse);
+      await u.skipVersion();
+      expect(await u.isSkipped(), isTrue);
+      // 版本号没变、只是 build 号升了（pre 重新打包），也算新的一版。
+      depot.files['app/latest.json'] = utf8.encode(manifest(build: 10));
+      await u.check();
+      expect(of(u).release!.version, '0.3.0');
       expect(await u.isSkipped(), isFalse);
       await u.skipVersion();
       expect(await u.isSkipped(), isTrue);
@@ -477,6 +484,42 @@ void main() {
       await u.check();
       expect(of(u).release!.version, '0.4.0');
       expect(await u.isSkipped(), isFalse);
+    });
+
+    test('GitHub 那头是发布列表时，预发布也认得出来', () async {
+      depot.files['releases'] = utf8.encode(jsonEncode([
+        {
+          'draft': true,
+          'assets': [
+            {'name': 'latest.json', 'browser_download_url': '${depot.url('none')}'}
+          ],
+        },
+        {
+          'prerelease': true,
+          'tag_name': 'v0.3.0-pre.1',
+          'assets': [
+            {'name': 'notes.txt', 'browser_download_url': '${depot.url('empty')}'},
+            {
+              'name': 'latest.json',
+              'browser_download_url': '${depot.url('app/latest.json')}'
+            },
+          ],
+        },
+      ]));
+      final u = await open(github: depot.url('releases'));
+      await u.check();
+      expect(of(u).step, UpdateStep.available);
+      expect(of(u).release!.version, '0.3.0');
+
+      // 列表里全是草稿、没有清单可拿时，说清楚原因，不炸。
+      depot.files['releases'] = utf8.encode(jsonEncode([
+        {'draft': true, 'assets': []},
+      ]));
+      Directory('${dir.path}/update').deleteSync(recursive: true);
+      final none = await open(github: depot.url('releases'));
+      await none.check();
+      expect(of(none).step, UpdateStep.none);
+      expect(of(none).error, isNotNull);
     });
 
     test('装好更新后再打开，记得是更新到了哪一版', () async {

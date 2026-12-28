@@ -21,8 +21,9 @@ import '../../core/own_server.dart';
 /// 清单在自己的服务器上的位置。
 const kUpdatePath = 'app/latest.json';
 
-final _github = Uri.parse('https://github.com/shimmerjordan/explore_travel'
-    '/releases/latest/download/latest.json');
+/// GitHub 的 `/releases/latest` 不认预发布，走列表接口：pre 号升了、版本号没升也看得到。
+final _github = Uri.parse('https://api.github.com/repos/shimmerjordan'
+    '/explore_travel/releases?per_page=5');
 
 class AppPackage {
   const AppPackage(this.abis, this.url, this.size, this.sha256);
@@ -368,21 +369,21 @@ class AppUpdater extends StateNotifier<UpdateState> {
     }
   }
 
-  /// 「忽略此版本」：这一版不再在开屏时提示。版本号变了会重新提示；
-  /// 更新页上仍然可以手动更新。
+  /// 「忽略此版本」：这一版不再在开屏时提示。按版本号加 build 号记，
+  /// 哪一个变了都重新提示；更新页上仍然可以手动更新。
   Future<void> skipVersion() async {
-    final v = state.release?.version;
-    if (v == null) return;
+    final r = state.release;
+    if (r == null) return;
     final p = await SharedPreferences.getInstance();
-    await p.setString(kSkip, v);
+    await p.setString(kSkip, '${r.version}(${r.build})');
   }
 
   /// 现在这个新版本是不是被点过「忽略此版本」。
   Future<bool> isSkipped() async {
-    final v = state.release?.version;
-    if (v == null) return false;
+    final r = state.release;
+    if (r == null) return false;
     final p = await SharedPreferences.getInstance();
-    return p.getString(kSkip) == v;
+    return p.getString(kSkip) == '${r.version}(${r.build})';
   }
 
   Future<void> _check({required bool quiet}) async {
@@ -427,7 +428,7 @@ class AppUpdater extends StateNotifier<UpdateState> {
         mine = e;
       }
       try {
-        return await _read(client, _githubUrl);
+        return await _readGithub(client, _githubUrl);
       } catch (e) {
         debugPrint('[Update] github: $e');
         if (e is StateError) rethrow;
@@ -444,28 +445,56 @@ class AppUpdater extends StateNotifier<UpdateState> {
     }
   }
 
-  Future<(AppRelease, String, Uri)> _read(HttpClient client, Uri url) async {
-    Future<String> get() async {
-      final res = await (await client.getUrl(url)).close();
-      if (res.redirects.any((r) => _exposed(r.location))) {
-        throw StateError('清单转去的地址$_inTheClear');
-      }
-      if (res.statusCode == HttpStatus.notFound) {
-        throw const FormatException('not found');
-      }
-      if (res.statusCode != HttpStatus.ok) {
-        throw HttpException('HTTP ${res.statusCode}');
-      }
-      final body = BytesBuilder();
-      await for (final chunk in res) {
-        body.add(chunk);
-        if (body.length > 256 << 10) throw const FormatException('too long');
-      }
-      return utf8.decode(body.takeBytes());
+  Future<String> _get(HttpClient client, Uri url) async {
+    final res = await (await client.getUrl(url)).close();
+    if (res.redirects.any((r) => _exposed(r.location))) {
+      throw StateError('清单转去的地址$_inTheClear');
     }
+    if (res.statusCode == HttpStatus.notFound) {
+      throw const FormatException('not found');
+    }
+    if (res.statusCode != HttpStatus.ok) {
+      throw HttpException('HTTP ${res.statusCode}');
+    }
+    final body = BytesBuilder();
+    await for (final chunk in res) {
+      body.add(chunk);
+      if (body.length > 256 << 10) throw const FormatException('too long');
+    }
+    return utf8.decode(body.takeBytes());
+  }
 
-    final body = await get().timeout(const Duration(seconds: 20));
+  Future<(AppRelease, String, Uri)> _read(HttpClient client, Uri url) async {
+    final body =
+        await _get(client, url).timeout(const Duration(seconds: 20));
     return (AppRelease.parse(body, url), body, url);
+  }
+
+  /// GitHub 那头回的是发布列表（含预发布），取最新一条不是草稿的挂着的 latest.json；
+  /// 比 build 号，所以版本号没变、只是重新打包过也认得出来。
+  /// 地址上也可以直接放一份清单（自建镜像），那就照用。
+  Future<(AppRelease, String, Uri)> _readGithub(
+      HttpClient client, Uri url) async {
+    final list =
+        await _get(client, url).timeout(const Duration(seconds: 20));
+    final m = jsonDecode(list);
+    if (m is! List) return (AppRelease.parse(list, url), list, url);
+    for (final r in m) {
+      if (r is! Map || r['draft'] == true || r['assets'] is! List) continue;
+      for (final a in r['assets'] as List) {
+        if (a is! Map ||
+            a['name'] != 'latest.json' ||
+            a['browser_download_url'] is! String) {
+          continue;
+        }
+        final at = Uri.parse(a['browser_download_url'] as String);
+        if ((at.scheme != 'http' && at.scheme != 'https') || _exposed(at)) {
+          continue;
+        }
+        return await _read(client, at);
+      }
+    }
+    throw const FormatException('no latest.json in recent releases');
   }
 
   /// 开始或接着下。正在用流量时先问过用户，再带着 [onMetered] 进来。

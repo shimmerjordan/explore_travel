@@ -3,7 +3,8 @@
 // 新版本检查：只提示，不动自己（换镜像是 compose / watchtower 的事）。
 //
 // 自己是哪一版，看镜像自带的安卓更新清单（跟镜像同一次构建出来的）；最新是哪一版，看
-// GitHub Release 上挂的同一份清单。比的是 build 号 —— 版本号字符串重新打包时可以不变。
+// GitHub Release 上挂的同一份清单，预发布也算。比的是 build 号 —— 版本号字符串重新打包时
+// 可以不变。
 //
 // 不放进 MODULES：那是能开能关的服务，「全关了就拒绝启动」的判断不该算上它。
 
@@ -12,8 +13,9 @@ const path = require('node:path');
 const log = require('./log');
 
 const DEFAULT_MANIFEST = '/app-dist/latest.json';
+// GitHub 的 /releases/latest 不认预发布，走列表接口：pre 号升了、版本号没升也看得到。
 const DEFAULT_URL =
-  'https://github.com/shimmerjordan/explore_travel/releases/latest/download/latest.json';
+  'https://api.github.com/repos/shimmerjordan/explore_travel/releases?per_page=5';
 const DEFAULT_DELAY_MS = 30 * 1000;
 const DEFAULT_INTERVAL_MS = 6 * 3600 * 1000;
 const TIMEOUT_MS = 15 * 1000;
@@ -47,7 +49,7 @@ function readSelf(file) {
   return { version: require(path.join(__dirname, '..', '..', 'package.json')).version, build: null };
 }
 
-async function fetchManifest(url) {
+async function fetchText(url) {
   const res = await fetch(url, {
     headers: { accept: 'application/json', 'user-agent': 'explore-journal-backend' },
     signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -64,7 +66,39 @@ async function fetchManifest(url) {
     if (size > MAX_BYTES) throw new Error(`manifest larger than ${MAX_BYTES} bytes`);
     chunks.push(chunk);
   }
-  const latest = parseManifest(Buffer.concat(chunks).toString('utf8'));
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+/**
+ * 取最新一版。GitHub 那头回的是发布列表（含预发布），拿最新一条不是草稿的挂着的
+ * latest.json；地址上也可以直接放一份清单（自建镜像、测试桩），那就照用。
+ */
+async function fetchLatest(url) {
+  const text = await fetchText(url);
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    throw new Error('not a valid manifest');
+  }
+  if (Array.isArray(doc)) {
+    for (const rel of doc) {
+      if (!rel || rel.draft === true || !Array.isArray(rel.assets)) continue;
+      const asset = rel.assets.find(
+        (a) =>
+          a &&
+          a.name === 'latest.json' &&
+          typeof a.browser_download_url === 'string' &&
+          /^https?:\/\//.test(a.browser_download_url),
+      );
+      if (!asset) continue;
+      const latest = parseManifest(await fetchText(asset.browser_download_url));
+      if (!latest) throw new Error('not a valid manifest');
+      return latest;
+    }
+    throw new Error('no latest.json in recent releases');
+  }
+  const latest = parseManifest(text);
   if (!latest) throw new Error('not a valid manifest');
   return latest;
 }
@@ -83,7 +117,7 @@ module.exports = (cfg) => {
 
   async function check() {
     try {
-      const latest = await fetchManifest(url);
+      const latest = await fetchLatest(url);
       if (latest.build > version.build) {
         update = {
           available: true,
