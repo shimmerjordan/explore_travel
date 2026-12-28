@@ -29,12 +29,13 @@
 | 👤 Profile & avatar | One sheet, opened from the map's profile card or the avatar on the menu page: avatar (256×256 / ≤30 KB), nickname (saved once, on 保存), level, peerId copy · avatar inlined into leaderboard entries + peer markers |
 | 🏆 Leaderboard | **Decentralised and signed** · Ed25519 keypair per device · newest `statsAt` wins per peerId · TOFU on publicKey · area lit up and your share of the Earth · swapped automatically with the people in your group · optional server of your own ([API](docs/leaderboard-server-api.md)): opening the page syncs once and fetches only the top 100 and the avatars you don't have yet · always included in backups |
 | 📍 Tracking | Android foreground service (`flutter_foreground_task`) — survives screen-off / Doze / process-kill and auto-resumes · 3 power modes: **High 1 s / 2 m · Balanced 10 s / 15 m · Saver 30 s / 40 m** · every fix is written to disk before it reaches the database, so a power cut loses nothing · a trip recorded by two devices counts once · **camera auto-follows while recording** (manual pan opts out; locate FAB re-arms) · GPS signal chip keyed to fix + accuracy, not staleness |
-| 🚗 Car head units | Installs on Android head units (built for the 2024 Tank 400 Hi4-T, not yet tried in a real car) · starts recording when the car does and splits trips at ignition-off · layouts for wide landscape and split screen, sized for arm's length · uses satellite time, so a wrong head-unit clock does no harm · in-app updates · copy your phone's settings over with a 6-digit code · [guide](docs/car.md) |
+| 🚗 Car head units | Installs on Android head units (built for the 2024 Tank 400 Hi4-T, not yet tried in a real car) · starts recording when the car does and splits trips at ignition-off · layouts for wide landscape and split screen, sized for arm's length · uses satellite time, so a wrong head-unit clock does no harm · in-app updates · syncs with your phone, see the next row · [guide](docs/car.md) |
+| 🔗 Device link | Phone ↔ car or phone ↔ phone: tracks, fog, journal, photos and settings (credentials included) go **straight from one device to the other**, encrypted, with no mobile data and no cloud · pair once with a 6-digit code, then they find each other and sync on their own · phone hotspot, car hotspot or the same Wi-Fi · exports both devices' logs as one zip, hands over a newer APK · **car**: reachable while it is only recording, with the app closed; start and stop its recording from the phone · **another phone**: open the page on both; if it is yours every setting syncs, if it is someone else's only servers, group, AI and map do, and footprints are merged only if you switch that on |
 | 🗂️ Layers | Create, merge, hide, tag · per-layer colour and strength, uncoloured by default like Fog of World · import GPX / KML / KMZ / GeoJSON or light up roads from photos · export GPX / KML |
 | 🧭 Footprint | Area lit up and share of the Earth · countries, provinces and cities you have been to, matched on the device by which boundary your fog falls into · visited cities light up as a whole on the map · distance, days out, longest trip, rhythm of the day, most visited places · yearly summary card |
 | 🗓️ Timeline | Where you went each day, how long you stayed and how you got there · stays are detected automatically, unsure ones are asked about · places can be renamed, merged or removed |
 | 🔥 Heat map | The more often you pass, the brighter it glows; tilt it and it becomes 3D ridges · all time / this year / last 30 days / custom dates · places scaled by days spent |
-| ☁️ Sync & Backup (同步与备份) | Its own page under 更多: sync, phone ↔ car, Fog of World, the web console, import / export, and a folded 高级 · **one import button** that recognises a backup, a `Sync.zip`, loose tile files or GPX / KML / KMZ / GeoJSON, says what is inside and what will happen before touching anything · big archives are read piece by piece, so a 1 GB backup imports in about 200 MB of memory · everything included by default, modules can be unticked · **two-way cloud sync** (OneDrive / WebDAV): merge first, then upload only what changed; an interrupted run picks up where it stopped and an idle one costs a single request · adds, edits and deletes all propagate (row-level LWW, per-cell three-way fog merge, deletion records) · cross-device **layer remap by uuid** · secret fields stripped from exports |
+| ☁️ Sync & Backup (同步与备份) | Its own page under 更多: sync, nearby devices, Fog of World, the web console, import / export, and a folded 高级 · **one import button** that recognises a backup, a `Sync.zip`, loose tile files or GPX / KML / KMZ / GeoJSON, says what is inside and what will happen before touching anything · big archives are read piece by piece, so a 1 GB backup imports in about 200 MB of memory · everything included by default, modules can be unticked · **two-way cloud sync** (OneDrive / WebDAV): merge first, then upload only what changed; an interrupted run picks up where it stopped and an idle one costs a single request · adds, edits and deletes all propagate (row-level LWW, per-cell three-way fog merge, deletion records) · cross-device **layer remap by uuid** · secret fields stripped from exports |
 | 🌫️ Fog of World interop | **Reads and writes Fog of World's own Sync folder** (OneDrive / WebDAV / a folder on this device): roads walked in either app show up in both, checked automatically when the app opens · only ever adds: never deletes on its side, and cells you erased here don't come back · manual import of `Sync.zip`, snapshots or loose tile files (optionally replacing a layer) · export as `Sync.zip` |
 | 🖼️ Image host | Per-journal `public` / `private` level · GitHub direct (Contents API) + jsDelivr/Statically CDN · private repo read back with a token and cached on disk · photos shrunk to 2560 px and stripped of EXIF before upload · your own host (Lsky/兰空, EasyImage, Chevereto, Telegraph-Image), photo URL found in the reply automatically · upload queue that resumes after going offline · path hierarchy `self/yyyy/mm/continent/country/province/city/title-id/uuid.ext` |
 | 🤖 AI | OpenAI-compatible (SiliconFlow / OpenAI / DeepSeek…) · companion that chats, looks at photos and takes voice calls · streaming trip planning you can stop, resume or leave running · 30-day plan history · route mini-map + energy estimates |
@@ -399,7 +400,7 @@ The app requests **only what's needed**:
 | `READ_MEDIA_IMAGES` / `READ_MEDIA_VISUAL_USER_SELECTED` / `ACCESS_MEDIA_LOCATION` | Picking photos (just a few of them if you like, on Android 14+) and reading where they were taken |
 | `RECORD_AUDIO` | Calls with the AI companion, push-to-talk in a group |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` / `RECEIVE_BOOT_COMPLETED` / `WAKE_LOCK` | Recording survives a locked screen and a reboot, and starts with the car on a head unit |
-| `ACCESS_WIFI_STATE` / `CHANGE_WIFI_MULTICAST_STATE` | Finding teammates, or the car to pair with, on the same Wi-Fi |
+| `ACCESS_WIFI_STATE` / `CHANGE_WIFI_MULTICAST_STATE` | Finding teammates, the car or another phone on the same Wi-Fi |
 | `REQUEST_INSTALL_PACKAGES` | In-app updates, used only when you tap install. Remove it for Google Play, see [docs/publishing.md](docs/publishing.md#三google-play) |
 | `INTERNET` | Map tiles, AI / Music APIs, WebDAV |
 | iOS `NSLocalNetworkUsageDescription` | Connecting to teammates on the same Wi-Fi |
@@ -426,8 +427,13 @@ choose where to save or share them.
 
 All of the above except the base-map cache and the Keystore is inside the auto-backup scope (`backup_rules.xml`), so
 data survives in-place upgrades ("覆盖安装") and device transfers. Credentials cannot be moved by
-the OS: on the new phone sign in to your cloud again, fill in 「密码口令」 and tap 「立即同步」, and the
-rest come back from the encrypted copy.
+the OS. Two ways to bring them over:
+
+- **The old phone is at hand:** put both on the same Wi-Fi and open 「更多 → 同步与备份 → 和车机或手机同步」
+  on both. On the new phone tap the old one, type the 6 digits it shows, choose 「也是我的」 and tap
+  「现在同步」. Settings arrive with their credentials; switch footprints on as well if you want them.
+- **It is gone:** sign in to your cloud again on the new phone, fill in 「密码口令」 and tap 「立即同步」,
+  and the rest come back from the encrypted copy.
 
 WebDAV mirror:
 
@@ -499,7 +505,8 @@ lib/
 ├── services/
 │   ├── ai/            Companion, voice calls, trip planning (OpenAI-compatible)
 │   ├── backup/        Chunked-zip export / import, encrypted credentials
-│   ├── device/        Head-unit detection, device info, in-app updates, phone → car settings, borrowing audio focus
+│   ├── debug/         App log and error log
+│   ├── device/        Head-unit detection, device info, in-app updates, borrowing audio focus
 │   ├── export/        Track files and photos in, GPX / KML out
 │   ├── fog/           Fog bitmaps + Fog of World interop
 │   ├── geo/           Datum conversion, layered geocoding, region boundaries
@@ -507,6 +514,7 @@ lib/
 │   ├── heat/          Heat-map data, tiles and 3D ridges
 │   ├── imghost/       GitHub / custom host + upload queue
 │   ├── leaderboard/   Ed25519-signed, LWW-merged standings
+│   ├── link/          Phone ↔ car, phone ↔ phone: finding, pairing, encryption, sync, logs
 │   ├── location/      Foreground service, on-disk buffer, noise and joining rules
 │   ├── map/           Tile sources, download queue and disk cache, coarse backdrop, fog tiles (painted in an isolate)
 │   ├── media/         Journal photos: storing, shrinking, EXIF, drafts
@@ -541,7 +549,8 @@ Organised so a single feature lives in one folder.
 - [x] EXIF GPS auto-tagging
 - [x] GPX / KML import and export
 - [x] Two-way incremental sync with Fog of World
-- [x] Android head units: auto-record, in-app updates, settings copied from the phone
+- [x] Android head units: auto-record, in-app updates
+- [x] Direct phone ↔ car and phone ↔ phone link: two-way sync of tracks, photos and settings, logs exported together
 - [x] Web target: `WasmDatabase` + bundled `sqlite3.wasm` + `drift_worker.js`
 - [x] 3D globe overview with footprint heat-map
 - [x] Decentralised, signed leaderboard (group / optional server)

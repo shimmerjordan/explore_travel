@@ -10,7 +10,7 @@ import '../widgets/responsive_content.dart';
 
 /// 更新：看有没有新版本，下载，交给系统安装。
 class UpdateScreen extends ConsumerStatefulWidget {
-  /// 从开屏弹窗的「去更新」进来时直接开始下载（用流量仍会先问）。
+  /// 从弹窗的「去更新」「现在安装」进来时直接开始下载（用流量仍会先问）、直接开始装。
   const UpdateScreen({super.key, this.autoStart = false});
 
   final bool autoStart;
@@ -35,9 +35,13 @@ class _UpdateScreenState extends ConsumerState<UpdateScreen> {
         _me = me;
         _daily = p.getBool(AppUpdater.kDaily) ?? true;
       });
-      if (widget.autoStart &&
-          ref.read(updateProvider).step == UpdateStep.available) {
-        await _download();
+      if (!widget.autoStart) return;
+      switch (ref.read(updateProvider).step) {
+        case UpdateStep.available:
+          await _download();
+        case UpdateStep.ready:
+          await _install();
+        default:
       }
     }();
   }

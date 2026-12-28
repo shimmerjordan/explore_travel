@@ -37,17 +37,20 @@ import 'app/providers.dart'
         uploadQueueProvider;
 import 'services/device/device_bridge.dart';
 import 'services/device/device_profile.dart';
-import 'services/device/app_update.dart' show UpdateState, UpdateStep;
+import 'services/device/app_update.dart'
+    show AppRelease, UpdateState, UpdateStep;
 import 'services/fog/fow_link.dart' show fowLinkServiceProvider;
 import 'services/map/tile_loader.dart' show tileLoader;
 import 'services/vault/auth_controller.dart';
 import 'ui/auth/login_screen.dart';
+import 'services/debug/error_log.dart';
 import 'services/debug/log_buffer.dart';
 import 'ui/debug/debug_screen.dart';
 import 'main_native.dart' if (dart.library.js_interop) 'main_web.dart'
     as platform;
 import 'ui/common/adaptive.dart';
 import 'ui/common/app_theme.dart';
+import 'ui/link/link_gate.dart';
 
 /// [args] 在安卓上带着这台设备的情况，见 [DeviceProfile.parse]。
 Future<void> main([List<String> args = const []]) async {
@@ -88,9 +91,11 @@ Future<void> main([List<String> args = const []]) async {
     debugPrint('context: ${details.context}');
     debugPrint('exception: ${details.exceptionAsString()}');
     debugPrint('stack:\n${details.stack}');
+    if (!kIsWeb) ErrorLog.add(details.exception, details.stack);
   };
   PlatformDispatcher.instance.onError = (error, stack) {
     debugPrint('=== UNCAUGHT ERROR ===\n$error\n$stack');
+    if (!kIsWeb) ErrorLog.add(error, stack);
     return true;
   };
   // Replace the default grey-on-grey ErrorWidget with one that shows the
@@ -205,6 +210,7 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
                 ?.showSnackBar(SnackBar(content: Text('已更新到 $v')));
           }
         });
+        _link = LinkGate(ref, _navKey, _messenger);
       }
     });
   }
@@ -227,24 +233,35 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
     });
   }
 
+  LinkGate? _link;
+
   bool _coldDone = false;
   bool _prompted = false;
+  AppRelease? _handed;
 
   /// 发现新版本（或上次下好还没装的）弹一次窗。点过「忽略此版本」的那版不弹；
   /// 「下次再说」管到这次运行为止，下次打开还会问。
+  ///
+  /// 手机送过来的另算：收完才问，每送一次都问，人正等着装。
   void _offerUpdate(UpdateState s) {
-    if (!s.hasNew || _prompted) return;
-    _prompted = true;
+    if (!s.hasNew) return;
+    final handed = !s.package!.url.hasScheme;
+    if (handed) {
+      if (s.step != UpdateStep.ready || identical(_handed, s.release)) return;
+      _handed = s.release;
+    } else {
+      if (_prompted) return;
+      _prompted = true;
+    }
     () async {
       final updater = ref.read(updateProvider.notifier);
-      if (await updater.isSkipped()) return;
+      if (!handed && await updater.isSkipped()) return;
       final now = ref.read(updateProvider);
       final context = _navKey.currentContext;
       if (!now.hasNew || context == null || !context.mounted) return;
       await showUpdatePrompt(context, now,
           onGo: () => _navKey.currentState?.push(MaterialPageRoute<void>(
-              builder: (_) =>
-                  UpdateScreen(autoStart: now.step != UpdateStep.ready))),
+              builder: (_) => const UpdateScreen(autoStart: true))),
           onSkip: updater.skipVersion);
     }();
   }
@@ -257,6 +274,7 @@ class _ExploreJournalAppState extends ConsumerState<ExploreJournalApp> {
     _visitKick?.cancel();
     _fogSync?.cancel();
     _resumed?.dispose();
+    _link?.dispose();
     super.dispose();
   }
 

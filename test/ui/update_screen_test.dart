@@ -3,13 +3,9 @@ import 'dart:io';
 
 import 'package:explore_journal/app/device_controller.dart';
 import 'package:explore_journal/app/providers.dart';
-import 'package:explore_journal/core/prefs.dart';
 import 'package:explore_journal/services/device/app_update.dart';
 import 'package:explore_journal/services/device/device_profile.dart';
-import 'package:explore_journal/services/device/settings_transfer.dart';
-import 'package:explore_journal/services/device/shared_settings.dart';
 import 'package:explore_journal/ui/common/app_theme.dart';
-import 'package:explore_journal/ui/backup/device_transfer_screen.dart';
 import 'package:explore_journal/ui/settings/update_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -32,7 +28,7 @@ const _sizes = [
   (_phone, Size(360, 640)),
 ];
 
-/// 更新和搬设置两页：放得下、点得着，走一遍真的会生效。
+/// 更新页：放得下、点得着，从手机拿来的安装包装得上。
 void main() {
   late ProviderContainer app;
   late Directory dir;
@@ -45,9 +41,8 @@ void main() {
   late List<String> native;
 
   setUp(() {
-    dir = Directory.systemTemp.createTempSync('xfer');
+    dir = Directory.systemTemp.createTempSync('update');
     addTearDown(() => dir.deleteSync(recursive: true));
-    PhoneFinder.shoutTo = ('127.0.0.1', 20000 + pid % 10000);
   });
 
   Future<void> tick(WidgetTester t) async {
@@ -64,10 +59,8 @@ void main() {
   }
 
   Future<void> open(WidgetTester t, Widget page,
-      {required DeviceFacts facts,
-      required Size size,
-      Map<String, Object> prefs = const {}}) async {
-    SharedPreferences.setMockInitialValues(prefs);
+      {required DeviceFacts facts, required Size size}) async {
+    SharedPreferences.setMockInitialValues({});
     native = [];
     final messenger = t.binding.defaultBinaryMessenger;
     void answer(String channel, Object? Function(MethodCall) reply) {
@@ -117,7 +110,7 @@ void main() {
   }
 
   void bigEnough(WidgetTester t) {
-    for (final type in [FilledButton, TextButton, IconButton, CheckboxListTile]) {
+    for (final type in [FilledButton, TextButton, IconButton]) {
       for (final e in find.byType(type).evaluate()) {
         expect(e.size!.height, greaterThanOrEqualTo(48), reason: '${e.widget}');
         expect(e.size!.width, greaterThanOrEqualTo(48), reason: '${e.widget}');
@@ -164,128 +157,10 @@ void main() {
         bigEnough(t);
       }
     });
-
-    testWidgets('接收页放得下：$name', (t) async {
-      await open(t, const DeviceTransferScreen(receive: true),
-          facts: facts, size: size);
-      expect(find.text('输入手机上的 6 位数字'), findsOneWidget);
-      bigEnough(t);
-      final manual = find.text('手动填地址');
-      await t.ensureVisible(manual);
-      await t.tap(manual);
-      await t.pump();
-      bigEnough(t);
-      for (final k in '10.0.2.2:47841'.split('')) {
-        final key = find.widgetWithText(FilledButton, k);
-        await t.ensureVisible(key);
-        await t.tap(key);
-        await t.pump();
-      }
-      expect(find.text('10.0.2.2:47841'), findsOneWidget);
-      final use = find.text('就用这个地址');
-      await t.ensureVisible(use);
-      await t.tap(use);
-      await t.pump();
-      expect(find.textContaining('手机在 10.0.2.2'), findsOneWidget);
-    });
-
-    testWidgets('发送页放得下：$name', (t) async {
-      await open(t, const DeviceTransferScreen(receive: false),
-          facts: facts, size: size, prefs: {
-        'app_settings_v1': jsonEncode(const AppSettings(
-                webdavUrl: 'https://dav.example.com', groupId: 'trip')
-            .toJson()),
-      });
-      await until(t, find.textContaining('后失效'));
-      expect(find.textContaining('会发过去：云同步和图床、组队，'), findsOneWidget);
-      bigEnough(t);
-    });
   }
 
-  testWidgets('什么都没配过就不出码', (t) async {
-    await open(t, const DeviceTransferScreen(receive: false),
-        facts: _phone, size: const Size(360, 640));
-    expect(find.text('这台设备上还没有可以发的设置'), findsOneWidget);
-  });
-
-  testWidgets('设置两边一样，也能把手机上的新版本拿过来', (t) async {
-    const same = AppSettings(webdavUrl: 'https://dav.example.com');
-    final apk = File('${dir.path}/phone.apk')..writeAsBytesSync(List.filled(90000, 7));
-    final phone = SettingsSender(settingsToShare(same),
-        app: {...me, 'version': '0.3.0', 'build': 9, 'size': 90000}, appFile: apk);
-    addTearDown(phone.dispose);
-    await t.runAsync(phone.start);
-
-    await open(t, const DeviceTransferScreen(receive: true),
-        facts: _tank,
-        size: const Size(1368, 540),
-        prefs: {'app_settings_v1': jsonEncode(same.toJson())});
-    await until(t, find.textContaining('手机在 '));
-    for (final k in phone.code.split('')) {
-      await t.tap(find.widgetWithText(FilledButton, k));
-      await t.pump();
-    }
-    await until(t, find.text('两边的设置已经一样'));
-    await t.tap(find.text('拿过来更新'));
-    await until(t, find.text('安装'));
-    final got = app.read(updateProvider);
-    expect((got.release!.version, got.received), ('0.3.0', 90000));
-  });
-
-  testWidgets('走一遍：找到手机、输错一次、输对、挑一样、换上', (t) async {
-    final phone = SettingsSender(settingsToShare(const AppSettings(
-        webdavUrl: 'https://dav.example.com',
-        webdavPass: 'p',
-        groupId: 'trip',
-        aiApiKey: 'sk-1')));
-    addTearDown(phone.dispose);
-    await t.runAsync(phone.start);
-
-    await open(t, const DeviceTransferScreen(receive: true),
-        facts: _tank,
-        size: const Size(1368, 540),
-        prefs: {
-          'app_settings_v1':
-              jsonEncode(const AppSettings(groupId: 'old', selfPeerId: 'car').toJson()),
-        });
-    await until(t, find.textContaining('手机在 '));
-
-    Future<void> type(String code) async {
-      for (final k in code.split('')) {
-        await t.tap(find.widgetWithText(FilledButton, k));
-        await t.pump();
-      }
-    }
-
-    final code = phone.code;
-    await type('${(int.parse(code) + 1) % 1000000}'.padLeft(6, '0'));
-    await until(t, find.text('数字不对，还能再试 4 次'));
-    await type(code);
-    await until(t, find.text('收到了，选要换上的'));
-    for (var i = 0; i < 50 && phone.state != SendState.sent; i++) {
-      await tick(t);
-    }
-    expect(phone.state, SendState.sent);
-    expect(find.text('会换掉这台设备上现在的'), findsOneWidget);
-    expect(find.text('这台设备上还没有配过'), findsNWidgets(2));
-    bigEnough(t);
-
-    // 组队留着车机自己的。
-    await t.tap(find.widgetWithText(CheckboxListTile, '组队'));
-    await t.pump();
-    expect(app.read(settingsProvider).webdavUrl, isNull, reason: '没点之前什么都不动');
-    await t.tap(find.text('换上这 2 样'));
-    await until(t, find.text('换好了'));
-    final now = app.read(settingsProvider);
-    expect(now.webdavUrl, 'https://dav.example.com');
-    expect(now.webdavPass, 'p');
-    expect(now.aiApiKey, 'sk-1');
-    expect(now.groupId, 'old');
-    expect(now.selfPeerId, 'car');
-  });
-
-  testWidgets('安装前先带去打开开关，系统没装上时说人话', (t) async {
-    await open(t, const UpdateScreen(), facts: _tank, size: const Size(1368, 540));
+  /// 手机送来的安装包，收好了等着装。
+  Future<void> handed(WidgetTester t) async {
     final updater = app.read(updateProvider.notifier);
     var ready = false;
     updater.ready.then((_) => ready = true);
@@ -296,10 +171,27 @@ void main() {
     await t.runAsync(
         () => updater.adopt(release, (f) async => f.writeAsBytes([1, 2, 3])));
     await t.pump();
+  }
+
+  testWidgets('安装前先带去打开开关，系统没装上时说人话', (t) async {
+    await open(t, const UpdateScreen(), facts: _tank, size: const Size(1368, 540));
+    await handed(t);
     await t.tap(find.text('安装'));
     await until(t, find.text('先允许安装应用'));
     await t.tap(find.text('去打开'));
     await until(t, find.text('空间不够，系统没装上'));
     expect(native.where((m) => m != 'self'), ['allow', 'inspect', 'install']);
+  });
+
+  testWidgets('弹窗里点过「现在安装」，进来就接着装，不用再点一次', (t) async {
+    await open(t, const SizedBox(), facts: _tank, size: const Size(1368, 540));
+    await handed(t);
+    me['mayInstall'] = true;
+    addTearDown(() => me['mayInstall'] = false);
+    Navigator.of(t.element(find.byType(SizedBox).first)).push(
+        MaterialPageRoute<void>(
+            builder: (_) => const UpdateScreen(autoStart: true)));
+    await until(t, find.text('空间不够，系统没装上'));
+    expect(native.where((m) => m != 'self'), ['inspect', 'install']);
   });
 }

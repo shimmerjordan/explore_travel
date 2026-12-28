@@ -97,7 +97,7 @@ void main() {
         await open(t, const SettingsScreen(), facts: facts, size: size);
         expect(find.text('设备信息'), findsOneWidget);
         expect(find.text('同步与备份'), findsNothing);
-        expect(find.text('从手机接收设置'), findsNothing);
+        expect(find.text('和手机同步'), findsNothing);
         if (size.width > 900) {
           for (final group in ['外观', '上车自动记录', 'AI', '更多', '手账图床']) {
             expect(t.getRect(find.text(group)).bottom, lessThan(size.height),

@@ -191,7 +191,7 @@ void main() {
       // 网页版和车机的都直接摆着，不用先点开「高级」。
       expect(find.widgetWithText(TextField, '网页版地址'), findsOneWidget);
       expect(find.text('登录并推送当前配置'), findsOneWidget);
-      expect(find.text('把设置发到车机'), findsOneWidget);
+      expect(find.text('和车机或手机同步'), findsOneWidget);
       await tap(t, 'WebDAV');
       expect(app.read(settingsProvider).syncBackend, SyncBackend.webdav);
       expect(find.text('先把上面三项填好'), findsOneWidget);
@@ -241,13 +241,13 @@ void main() {
     expect(find.textContaining('上次同步'), findsNothing);
   });
 
-  testPage('车机上，从手机搬过来排在最前面', (t) async {
+  testPage('车机上，和手机同步排在最前面', (t) async {
     await open(t, const Size(1368, 540), [
       deviceProvider.overrideWith(
           (ref) => DeviceNotifier(ref, const DeviceProfile(carChoice: true))),
     ]);
     double top(String text) => t.getTopLeft(find.text(text)).dy;
-    expect(top('从手机接收设置'), lessThan(top('登录微软账号')));
+    expect(top('和手机同步'), lessThan(top('登录微软账号')));
   });
 
   testPage('拖一下分屏，填到一半的还在', (t) async {

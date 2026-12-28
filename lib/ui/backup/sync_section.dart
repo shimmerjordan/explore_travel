@@ -141,7 +141,7 @@ class SyncSection extends ConsumerWidget {
           context,
           '打不开登录页',
           '这台设备可能没有浏览器。可以换成上面的 WebDAV；或者在手机上登录好，'
-              '再用「同步与备份 → 从手机接收设置」搬过来。');
+              '再用这一页的「和手机同步」搬过来。');
     } catch (e, st) {
       if (context.mounted) {
         showFailure(context, action: '登录', error: e, stack: st);
