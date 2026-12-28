@@ -302,13 +302,33 @@ class FogSyncBases extends Table {
   FogSyncBases,
 ])
 class AppDb extends _$AppDb {
-  AppDb() : super(openConnection());
+  AppDb()
+      : _mayBuild = true,
+        super(openConnection());
+
+  /// 录制服务用的：只打开现成的库。建库和升级要好几秒，服务随时会被系统收走，留给界面做。
+  AppDb.existing([QueryExecutor? e])
+      : _mayBuild = false,
+        super(e ?? openConnection());
 
   /// Test-only: build against an injected executor (e.g. `NativeDatabase.memory()`).
-  AppDb.forTesting(super.e);
+  AppDb.forTesting(super.e) : _mayBuild = true;
 
   /// 后台 isolate 里的第二个入口，连的是界面那边已经打开的同一个库。
-  AppDb.attached(DatabaseConnection super.e);
+  AppDb.attached(DatabaseConnection super.e) : _mayBuild = true;
+
+  final bool _mayBuild;
+
+  /// [AppDb.existing] 碰上了要新建或者升级的库，没有打开。
+  bool get refused => _refused;
+  bool _refused = false;
+  static const openFirst = '先在车机上打开一次 Explore Journal';
+
+  void _checkMayBuild() {
+    if (_mayBuild) return;
+    _refused = true;
+    throw StateError(openFirst);
+  }
 
   /// 库是不是开在另一个 isolate 里。测试直接开在当前这个里面。
   Future<bool> get inBackground async =>
@@ -373,6 +393,7 @@ class AppDb extends _$AppDb {
           }
         },
         onCreate: (m) async {
+          _checkMayBuild();
           await m.createAll();
           // 上次建到一半断电的话，表和这一行可能已经有了。
           if ((await allLayers()).isNotEmpty) return;
@@ -389,6 +410,7 @@ class AppDb extends _$AppDb {
           ));
         },
         onUpgrade: (m, from, to) async {
+          _checkMayBuild();
           if (from < 2) {
             // v2: per-journal privacy level + owner peer id.
             await _addColumn(m, journalEntries, journalEntries.level);
@@ -496,6 +518,13 @@ class AppDb extends _$AppDb {
     ).get();
     if (has.isEmpty) await m.addColumn(table, column);
   }
+
+  /// 一上来就占住写的位置的事务。界面和录制服务可能各开着一份库：先看有没有、没有再写，
+  /// 中间不能让对方插进来。
+  Future<T> writeLocked<T>(Future<T> Function() body) => transaction(() async {
+        await customStatement('UPDATE local_meta SET value = value WHERE 0');
+        return body();
+      });
 
   // ─── 本机进度标记 ───
 

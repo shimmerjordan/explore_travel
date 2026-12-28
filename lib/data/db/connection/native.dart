@@ -15,8 +15,11 @@ QueryExecutor openConnection() {
       final dir = await getApplicationSupportDirectory();
       final file = File(p.join(dir.path, 'explore_journal.sqlite'));
       // 预写日志：断电只会丢掉没提交的那一条，库不会坏；每次提交也只落盘一次。
+      // 录制服务替界面接待手机时也开着同一个库（见 recorder_link.dart），碰上对方在写就等一等。
       final connection = NativeDatabase.createBackgroundConnection(file,
-          setup: (db) => db.execute('PRAGMA journal_mode = WAL'));
+          setup: (db) => db
+            ..execute('PRAGMA busy_timeout = 10000')
+            ..execute('PRAGMA journal_mode = WAL'));
       isolate.complete(connection.connectionData);
       return connection.executor;
     }),

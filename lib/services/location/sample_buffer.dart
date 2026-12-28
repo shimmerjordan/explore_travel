@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
 
 /// 定位样本的落盘缓冲，一行一个 JSON。
 ///
@@ -41,20 +42,45 @@ class SampleBuffer {
   ///
   /// 先给文件改名再读，写的一方另起一份，互不影响。[ingest] 抛错或者半路断电时改了名的文件
   /// 还在，下次从它接着来 —— 所以 [ingest] 必须认得出已经入过库的点。
+  ///
+  /// 界面和录制服务偶尔会同时来收（见 recorder_link.dart）：每次改的名都不一样，谁也不会删掉
+  /// 对方刚改好、还没收的那份。
   static Future<void> drain(
       Future<void> Function(List<Map<String, dynamic>>) ingest) async {
     final f = await _file();
-    final taken = File('${f.path}.taken');
     while (true) {
-      if (!await taken.exists()) {
-        if (!await f.exists() || await f.length() == 0) return;
-        await f.rename(taken.path);
+      try {
+        if (await f.length() > 0) {
+          await f.rename('${f.path}.${const Uuid().v4()}.taken');
+        }
+      } on PathNotFoundException catch (_) {
+        // 没有新的，或者被对方先收走了。
       }
-      // 断电可能在文件里留下乱码。按严格的 UTF-8 读会抛错，从此一个点也收不进来。
-      await ingest(_parse(
-          await taken.readAsLines(encoding: const Utf8Codec(allowMalformed: true))));
-      await taken.delete();
+      final taken = await _taken(f);
+      if (taken.isEmpty) return;
+      for (final t in taken) {
+        try {
+          // 断电可能在文件里留下乱码。按严格的 UTF-8 读会抛错，从此一个点也收不进来。
+          await ingest(_parse(await t.readAsLines(
+              encoding: const Utf8Codec(allowMalformed: true))));
+          await t.delete();
+        } on PathNotFoundException catch (_) {
+          // 对方收完删掉了。
+        }
+      }
     }
+  }
+
+  /// 改了名、还没收完的，先写的在前。
+  static Future<List<File>> _taken(File f) async {
+    final all = [
+      await for (final e in f.parent.list())
+        if (e is File &&
+            e.path.startsWith(f.path) &&
+            e.path.endsWith('.taken'))
+          (file: e, at: (await e.stat()).modified),
+    ]..sort((a, b) => a.at.compareTo(b.at));
+    return [for (final t in all) t.file];
   }
 
   static List<Map<String, dynamic>> _parse(List<String> lines) {

@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:drift/drift.dart' show Value;
+import 'package:drift/drift.dart' show Value, driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:explore_journal/app/providers.dart';
 import 'package:explore_journal/app/recording_controller.dart';
@@ -10,6 +10,7 @@ import 'package:explore_journal/services/fog/fog_cells.dart';
 import 'package:explore_journal/services/fog/fog_engine.dart';
 import 'package:explore_journal/services/location/point_filter.dart';
 import 'package:explore_journal/services/location/sample_buffer.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -283,6 +284,57 @@ void main() {
     expect(clock.elapsed, lessThan(const Duration(seconds: 20)));
     printOnFailure('${clock.elapsedMilliseconds} ms');
   }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('界面和录制服务同时来收、服务还在往里写：一个不丢，一个不重', () async {
+    // 各开各的库，跟真的一样；录制服务替界面接待手机时就是这样，见 recorder_link.dart。
+    driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+    addTearDown(
+        () => driftRuntimeOptions.dontWarnAboutMultipleDatabases = false);
+    final said = <String>[], print = debugPrint;
+    debugPrint = (text, {wrapWidth}) => said.add('$text');
+    addTearDown(() => debugPrint = print);
+    final file = File('${tmp.path}/both.sqlite');
+    AppDb open() => AppDb.forTesting(NativeDatabase.createInBackground(file,
+        setup: (raw) => raw
+          ..execute('PRAGMA busy_timeout = 10000')
+          ..execute('PRAGMA journal_mode = WAL')));
+    final dbs = [open(), open()];
+    await dbs.first.allLayers(); // 先由一头把库建好
+    final sides = [
+      for (final d in dbs)
+        ProviderContainer(overrides: [dbProvider.overrideWithValue(d)]),
+    ];
+    var written = 0;
+    var writing = true;
+    Future<void> collect(ProviderContainer c) async {
+      while (writing) {
+        await c.read(recordingControllerProvider).collect();
+      }
+      await c.read(recordingControllerProvider).collect();
+    }
+
+    final collecting = [for (final c in sides) collect(c)];
+    for (var i = 0; i < 40; i++) {
+      await Future.wait([
+        for (var k = 0; k < 10; k++) SampleBuffer.append(sample(written++ * 5)),
+      ]);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    writing = false;
+    await Future.wait(collecting);
+
+    final got = await dbs.first.select(dbs.first.trackPoints).get();
+    expect(got.map((p) => p.lng.toStringAsFixed(4)).toSet(), hasLength(written),
+        reason: '一个不丢');
+    expect(got, hasLength(written), reason: '一个不重');
+    expect(tmp.listSync().where((f) => f.path.endsWith('.taken')), isEmpty);
+    expect(said.where((t) => t.contains('failed')), isEmpty,
+        reason: '谁也没绊着谁');
+    for (final c in sides) {
+      c.dispose();
+    }
+    await Future.wait([for (final d in dbs) d.close()]);
+  });
 }
 
 Future<bool> _lit(AppDb db, double lat, double lng) async {

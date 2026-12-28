@@ -233,6 +233,12 @@ class RecordingController with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
   }
 
+  /// 手机要来拿这台设备的足迹：服务写下来、还没入库的先收进来。
+  Future<void> collect() async {
+    await ref.read(activeLayerProvider.notifier).ready;
+    await _ingestBuffer();
+  }
+
   /// 把落盘缓冲收进库。
   ///
   /// 排在 [_inflight] 队列里做，不和实时样本交错。入库失败时缓冲文件还在，下次再收。
@@ -278,7 +284,11 @@ class RecordingController with WidgetsBindingObserver {
     return wrote;
   }
 
-  Future<bool> _ingestSpan(List<Map<String, dynamic>> samples) async {
+  /// 看库里有没有和写进去是一个事务：录制服务可能也在收同一批，谁后来谁就认得出来。
+  Future<bool> _ingestSpan(List<Map<String, dynamic>> samples) =>
+      ref.read(dbProvider).writeLocked(() => _ingestLocked(samples));
+
+  Future<bool> _ingestLocked(List<Map<String, dynamic>> samples) async {
     final db = ref.read(dbProvider);
     final device = await db.deviceTag();
     final layerId = ref.read(effectiveActiveLayerIdProvider);
@@ -341,10 +351,8 @@ class RecordingController with WidgetsBindingObserver {
     }
     if (cut) trail.interrupt();
     if (rows.isNotEmpty) {
-      await db.transaction(() async {
-        await db.insertPoints(rows);
-        await ref.read(fogEngineProvider).mergeCells(cells, layerId);
-      });
+      await db.insertPoints(rows);
+      await ref.read(fogEngineProvider).mergeCells(cells, layerId);
     }
     _collected.addAll(met);
     // 实时样本从这批的末尾接着画。整批都早就入过库也一样：界面刚重建时就是这样。
