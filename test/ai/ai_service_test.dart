@@ -169,6 +169,19 @@ void main() {
       expect(got, 'Bearer pt-NewKey');
     });
 
+    test('pt- 密钥打到硅基流动主站：提示改用词元优选的地址', () async {
+      server.replies = [server.answer(401, {'message': 'Token is invalid.'})];
+      final msg = await explainAiError(DioException(
+          requestOptions: RequestOptions(
+              path: 'https://api.siliconflow.cn/v1/chat/completions',
+              headers: {'Authorization': 'Bearer pt-abc'}),
+          response: Response(
+              requestOptions: RequestOptions(),
+              statusCode: 401,
+              data: '{"message":"Token is invalid."}')));
+      expect(msg.message, contains('https://api.tokenplus.cn/v1'));
+    });
+
     test('没填密钥和填错了分开说', () async {
       server.replies = [server.answer(401, {'message': 'Token is invalid.'})];
       expect(

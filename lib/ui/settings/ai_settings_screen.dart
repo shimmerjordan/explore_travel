@@ -81,13 +81,13 @@ class _AiSettingsScreenState extends ConsumerState<AiSettingsScreen> {
             SettingField('地址', s.aiBaseUrl,
                 (p, v) => p.copyWith(aiBaseUrl: v),
                 hint: 'https://api.siliconflow.cn/v1',
-                helper: '默认是硅基流动，国际站用 https://api.siliconflow.com/v1。'
-                    '换成别家 OpenAI 兼容的也行',
+                helper: '默认是硅基流动主站。pt- 开头的密钥是词元优选 TokenPlus 的，'
+                    '地址填 https://api.tokenplus.cn/v1。别家 OpenAI 兼容的也行',
                 keyboardType: TextInputType.url),
             SettingField('密钥', s.aiApiKey, (p, v) => p.copyWith(aiApiKey: v),
                 secret: true,
-                helper: '在那家的网站上新建后拿到。硅基流动的新密钥以 pt- 开头，'
-                    'sk- 开头的旧密钥已停用'),
+                helper: '在那家的网站上新建后拿到。密钥和地址要是同一家：'
+                    '硅基流动主站的 sk-，词元优选的 pt-'),
             SettingField('模型', s.aiModel, (p, v) => p.copyWith(aiModel: v),
                 hint: 'Qwen/Qwen2.5-7B-Instruct'),
             _Try('测试连接', _connect),

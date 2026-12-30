@@ -71,7 +71,8 @@ Future<AiException> explainAiError(DioException e) async {
     final auth = '${e.requestOptions.headers['Authorization'] ?? ''}';
     return _refused(status, await _bodyOf(e.response?.data),
         host: e.requestOptions.uri.host,
-        keyless: RegExp(r'^\s*(Bearer[\s;]*)?$').hasMatch(auth));
+        keyless: RegExp(r'^\s*(Bearer[\s;]*)?$').hasMatch(auth),
+        ptKey: RegExp(r'^\s*Bearer\s+pt-', caseSensitive: false).hasMatch(auth));
   }
   if (CancelToken.isCancel(e)) return const AiException('已停止');
   final host = e.requestOptions.uri.host;
@@ -106,9 +107,10 @@ Future<bool> _offline() async {
   }
 }
 
+/// [ptKey]：带的是 pt- 开头的密钥。那是词元优选 TokenPlus 的，不是硅基流动主站的。
 /// [keyless]：请求里根本没带密钥。[host]：问的是哪一家，好说清去哪儿换密钥。
 AiException _refused(int status, String said,
-    {String host = '', bool keyless = false}) {
+    {String host = '', bool keyless = false, bool ptKey = false}) {
   final low = said.toLowerCase();
   bool has(String pattern) => RegExp(pattern).hasMatch(low);
   AiException say(String message) => AiException(message, status: status);
@@ -126,8 +128,11 @@ AiException _refused(int status, String said,
       final quote = said.length > 60 ? '${said.substring(0, 60)}…' : said;
       return say('对方拒绝了（403）：$quote');
     }
+    if (ptKey && !host.endsWith('tokenplus.cn')) {
+      return say('pt- 开头的是词元优选 TokenPlus 的密钥，地址要改成 https://api.tokenplus.cn/v1');
+    }
     if (host.endsWith('siliconflow.cn') || host.endsWith('siliconflow.com')) {
-      return say('密钥不对或已作废：硅基流动的旧密钥已停用，到官网新建一把再贴进来');
+      return say('密钥不对或已作废：硅基流动主站的旧密钥已停用，到官网新建一把再贴进来');
     }
     return say('密钥不对，或者已经作废');
   }
