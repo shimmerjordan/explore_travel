@@ -29,11 +29,21 @@ bool hasWords(String text) =>
 
 /// 整理用户填的密钥。密钥里从来没有空白和看不见的字符，可从网页、聊天记录里复制时
 /// 常夹带进来（换行处的空格、零宽字符），一个就让整把作废；连着「Bearer 」一起贴的也认。
-/// 不管前缀：硅基流动的旧密钥是 sk- 开头，新密钥是 pt- 开头，别家又各不相同。
+/// 不认前缀：各家不一样，同一家换代时也会变。
 String cleanKey(String? key) => (key ?? '')
     .trim()
     .replaceFirst(RegExp(r'^bearer\s+', caseSensitive: false), '')
     .replaceAll(RegExp(r'[\s\u200B-\u200D\u2060\uFEFF]'), '');
+
+/// 请求头里的那一串。密钥只会是看得见的英文字符；混进中文、全角符号时连请求都发不出去，
+/// 看着像断网，所以先挡下来说清楚。
+String bearer(String? key) {
+  final clean = cleanKey(key);
+  if (clean.contains(RegExp(r'[^\x21-\x7E]'))) {
+    throw const AiException('密钥里混进了中文或别的字符，重新复制一次');
+  }
+  return 'Bearer $clean';
+}
 
 /// 拼出接口地址。结尾多个斜杠、把整条接口地址都贴进来，都认。
 Uri aiEndpoint(String? base, String path) {
@@ -68,11 +78,9 @@ Future<T> aiRequest<T>(Future<T> Function() send,
 Future<AiException> explainAiError(DioException e) async {
   final status = e.response?.statusCode;
   if (status != null) {
-    final auth = '${e.requestOptions.headers['Authorization'] ?? ''}';
-    return _refused(status, await _bodyOf(e.response?.data),
-        host: e.requestOptions.uri.host,
-        keyless: RegExp(r'^\s*(Bearer[\s;]*)?$').hasMatch(auth),
-        ptKey: RegExp(r'^\s*Bearer\s+pt-', caseSensitive: false).hasMatch(auth));
+    final sent = '${e.requestOptions.headers['Authorization'] ?? ''}'
+        .replaceFirst(RegExp(r'^\s*Bearer[\s;]*'), '');
+    return _refused(status, await _bodyOf(e.response?.data), key: sent);
   }
   if (CancelToken.isCancel(e)) return const AiException('已停止');
   final host = e.requestOptions.uri.host;
@@ -107,10 +115,14 @@ Future<bool> _offline() async {
   }
 }
 
-/// [ptKey]：带的是 pt- 开头的密钥。那是词元优选 TokenPlus 的，不是硅基流动主站的。
-/// [keyless]：请求里根本没带密钥。[host]：问的是哪一家，好说清去哪儿换密钥。
-AiException _refused(int status, String said,
-    {String host = '', bool keyless = false, bool ptKey = false}) {
+/// 被拒时告诉用户发出去的是哪一把：头三位、末四位、长度，够和网站上那把对一下。
+/// 贴错了、接在旧的后面、还是旧的那把，一眼看得出来。太短的只报长度。
+String _masked(String key) => key.length < 12
+    ? '${key.length} 位'
+    : '${key.substring(0, 3)}…${key.substring(key.length - 4)}，共 ${key.length} 位';
+
+/// [key]：发出去的密钥。空串是请求里根本没带；null 是不知道。
+AiException _refused(int status, String said, {String? key}) {
   final low = said.toLowerCase();
   bool has(String pattern) => RegExp(pattern).hasMatch(low);
   AiException say(String message) => AiException(message, status: status);
@@ -122,19 +134,17 @@ AiException _refused(int status, String said,
     return say('账户余额不足，或者免费额度用完了');
   }
   if (status == 401 || status == 403) {
-    if (keyless) return say('密钥还没填，去 设置 → AI 服务 填上');
+    if (key == '') return say('密钥还没填，去 设置 → AI 服务 填上');
+    final quote = said.length > 60 ? '${said.substring(0, 60)}…' : said;
     if (status == 403 && said.isNotEmpty && !has(r'token|api.?key|密钥|令牌')) {
       // 密钥本身认了，只是这把没有权限（实名、模型范围之类），原话最能说清。
-      final quote = said.length > 60 ? '${said.substring(0, 60)}…' : said;
       return say('对方拒绝了（403）：$quote');
     }
-    if (ptKey && !host.endsWith('tokenplus.cn')) {
-      return say('pt- 开头的是词元优选 TokenPlus 的密钥，地址要改成 https://api.tokenplus.cn/v1');
-    }
-    if (host.endsWith('siliconflow.cn') || host.endsWith('siliconflow.com')) {
-      return say('密钥不对或已作废：硅基流动主站的旧密钥已停用，到官网新建一把再贴进来');
-    }
-    return say('密钥不对，或者已经作废');
+    final about = [
+      if (key != null) '发出去的是 ${_masked(key)}',
+      if (quote.isNotEmpty) '对方说：$quote',
+    ].join('；');
+    return say(about.isEmpty ? '密钥不对，或者已经作废' : '密钥不对或已作废（$about）');
   }
   if (has('model.{0,80}(not exist|not found)|(invalid|unknown|no such|not a valid) model')) {
     return say('没有这个模型，看看名字有没有写错');
@@ -248,7 +258,7 @@ class AiService {
         aiEndpoint(settings.aiBaseUrl, '/chat/completions'),
         options: Options(
           headers: {
-            'Authorization': 'Bearer ${cleanKey(settings.aiApiKey)}',
+            'Authorization': bearer(settings.aiApiKey),
             'Accept': 'text/event-stream',
           },
           responseType: ResponseType.stream,

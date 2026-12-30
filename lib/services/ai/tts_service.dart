@@ -169,11 +169,11 @@ class TtsService {
   }
 
   Future<Uint8List> _openai(AppSettings s, String text) async {
-    final key = cleanKey(_filled(s.ttsApiKey) ? s.ttsApiKey : s.aiApiKey);
+    final key = _filled(s.ttsApiKey) ? s.ttsApiKey : s.aiApiKey;
     final resp = await _dio.postUri<List<int>>(
       aiEndpoint(s.ttsBaseUrl, '/audio/speech'),
       options: Options(
-        headers: {'Authorization': 'Bearer $key'},
+        headers: {'Authorization': bearer(key)},
         responseType: ResponseType.bytes,
         sendTimeout: const Duration(seconds: 20),
         receiveTimeout: const Duration(seconds: 40),

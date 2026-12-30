@@ -157,7 +157,7 @@ void main() {
       expect(cleanKey('xyz-123'), 'xyz-123');
     });
 
-    test('pt- 开头的新密钥原样发出去', () async {
+    test('不认前缀：清掉夹带的字符后原样发出去', () async {
       String? got;
       server.replies = [
         (r) async {
@@ -169,26 +169,27 @@ void main() {
       expect(got, 'Bearer pt-NewKey');
     });
 
-    test('pt- 密钥打到硅基流动主站：提示改用词元优选的地址', () async {
-      server.replies = [server.answer(401, {'message': 'Token is invalid.'})];
-      final msg = await explainAiError(DioException(
-          requestOptions: RequestOptions(
-              path: 'https://api.siliconflow.cn/v1/chat/completions',
-              headers: {'Authorization': 'Bearer pt-abc'}),
-          response: Response(
-              requestOptions: RequestOptions(),
-              statusCode: 401,
-              data: '{"message":"Token is invalid."}')));
-      expect(msg.message, contains('https://api.tokenplus.cn/v1'));
-    });
+    Future<String> pingWith(String key) => ai
+        .ping(server.settings.copyWith(aiApiKey: key))
+        .then((_) => '', onError: (Object e) => '$e');
 
     test('没填密钥和填错了分开说', () async {
       server.replies = [server.answer(401, {'message': 'Token is invalid.'})];
-      expect(
-          await ai
-              .ping(server.settings.copyWith(aiApiKey: ''))
-              .then((_) => '', onError: (Object e) => '$e'),
-          contains('还没填'));
+      expect(await pingWith(''), contains('还没填'));
+    });
+
+    test('被拒时说清发出去的是哪一把、对方说了什么，但不整把亮出来', () async {
+      server.replies = [server.answer(401, {'message': 'Token is invalid.'})];
+      final said = await pingWith('abc-0123456789wxyz');
+      expect(said, contains('abc…wxyz，共 18 位'));
+      expect(said, contains('Token is invalid.'));
+      expect(said, isNot(contains('0123456789')));
+      expect(await pingWith('short-key'), allOf(contains('9 位'), isNot(contains('short'))));
+    });
+
+    test('混进中文：直接说，不发请求，也不当成断网', () async {
+      expect(await pingWith('你需要深度查验文档'), contains('混进了中文'));
+      expect(server.requests, isEmpty);
     });
   });
 

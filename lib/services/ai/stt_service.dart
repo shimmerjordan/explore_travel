@@ -37,7 +37,7 @@ class SttService {
               'file': MultipartFile.fromBytes(audio, filename: name),
             }),
             options: Options(
-              headers: {'Authorization': 'Bearer $key'},
+              headers: {'Authorization': bearer(key)},
               sendTimeout: const Duration(seconds: 45),
               receiveTimeout: const Duration(seconds: 30),
             ),
