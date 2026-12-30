@@ -169,7 +169,7 @@ class TtsService {
   }
 
   Future<Uint8List> _openai(AppSettings s, String text) async {
-    final key = _filled(s.ttsApiKey) ? s.ttsApiKey!.trim() : s.aiApiKey ?? '';
+    final key = cleanKey(_filled(s.ttsApiKey) ? s.ttsApiKey : s.aiApiKey);
     final resp = await _dio.postUri<List<int>>(
       aiEndpoint(s.ttsBaseUrl, '/audio/speech'),
       options: Options(

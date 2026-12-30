@@ -25,8 +25,8 @@ class SttService {
     CancelToken? cancelToken,
   }) async {
     final url = aiEndpoint(settings.sttBaseUrl, '/audio/transcriptions');
-    final own = (settings.sttApiKey ?? '').trim();
-    final key = own.isNotEmpty ? own : settings.aiApiKey ?? '';
+    final own = cleanKey(settings.sttApiKey);
+    final key = own.isNotEmpty ? own : cleanKey(settings.aiApiKey);
 
     Future<String> send(Uint8List audio, String name) =>
         aiRequest(retryAfter: retryAfter, () async {

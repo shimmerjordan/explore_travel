@@ -27,6 +27,14 @@ class AiException implements Exception {
 bool hasWords(String text) =>
     text.contains(RegExp(r'[\p{L}\p{N}]', unicode: true));
 
+/// 整理用户填的密钥。密钥里从来没有空白和看不见的字符，可从网页、聊天记录里复制时
+/// 常夹带进来（换行处的空格、零宽字符），一个就让整把作废；连着「Bearer 」一起贴的也认。
+/// 不管前缀：硅基流动的旧密钥是 sk- 开头，新密钥是 pt- 开头，别家又各不相同。
+String cleanKey(String? key) => (key ?? '')
+    .trim()
+    .replaceFirst(RegExp(r'^bearer\s+', caseSensitive: false), '')
+    .replaceAll(RegExp(r'[\s\u200B-\u200D\u2060\uFEFF]'), '');
+
 /// 拼出接口地址。结尾多个斜杠、把整条接口地址都贴进来，都认。
 Uri aiEndpoint(String? base, String path) {
   var root = (base ?? '').trim();
@@ -59,7 +67,12 @@ Future<T> aiRequest<T>(Future<T> Function() send,
 /// 把网络报错翻成人话。对方回的错误正文也要读：是余额不足还是模型名写错，只有那里写着。
 Future<AiException> explainAiError(DioException e) async {
   final status = e.response?.statusCode;
-  if (status != null) return _refused(status, await _bodyOf(e.response?.data));
+  if (status != null) {
+    final auth = '${e.requestOptions.headers['Authorization'] ?? ''}';
+    return _refused(status, await _bodyOf(e.response?.data),
+        host: e.requestOptions.uri.host,
+        keyless: RegExp(r'^\s*(Bearer[\s;]*)?$').hasMatch(auth));
+  }
   if (CancelToken.isCancel(e)) return const AiException('已停止');
   final host = e.requestOptions.uri.host;
   final cause = e.error;
@@ -93,7 +106,9 @@ Future<bool> _offline() async {
   }
 }
 
-AiException _refused(int status, String said) {
+/// [keyless]：请求里根本没带密钥。[host]：问的是哪一家，好说清去哪儿换密钥。
+AiException _refused(int status, String said,
+    {String host = '', bool keyless = false}) {
   final low = said.toLowerCase();
   bool has(String pattern) => RegExp(pattern).hasMatch(low);
   AiException say(String message) => AiException(message, status: status);
@@ -104,7 +119,18 @@ AiException _refused(int status, String said) {
   if (status == 402 || has('insufficient|balance|quota|余额|欠费')) {
     return say('账户余额不足，或者免费额度用完了');
   }
-  if (status == 401 || status == 403) return say('密钥没填，或者不对');
+  if (status == 401 || status == 403) {
+    if (keyless) return say('密钥还没填，去 设置 → AI 服务 填上');
+    if (status == 403 && said.isNotEmpty && !has(r'token|api.?key|密钥|令牌')) {
+      // 密钥本身认了，只是这把没有权限（实名、模型范围之类），原话最能说清。
+      final quote = said.length > 60 ? '${said.substring(0, 60)}…' : said;
+      return say('对方拒绝了（403）：$quote');
+    }
+    if (host.endsWith('siliconflow.cn') || host.endsWith('siliconflow.com')) {
+      return say('密钥不对或已作废：硅基流动的旧密钥已停用，到官网新建一把再贴进来');
+    }
+    return say('密钥不对，或者已经作废');
+  }
   if (has('model.{0,80}(not exist|not found)|(invalid|unknown|no such|not a valid) model')) {
     return say('没有这个模型，看看名字有没有写错');
   }
@@ -217,7 +243,7 @@ class AiService {
         aiEndpoint(settings.aiBaseUrl, '/chat/completions'),
         options: Options(
           headers: {
-            'Authorization': 'Bearer ${settings.aiApiKey ?? ''}',
+            'Authorization': 'Bearer ${cleanKey(settings.aiApiKey)}',
             'Accept': 'text/event-stream',
           },
           responseType: ResponseType.stream,

@@ -119,8 +119,10 @@ void main() {
 
   group('报错翻成能照着做的话', () {
     for (final (status, body, says) in [
-      (401, {'error': {'message': 'Incorrect API key'}}, '密钥没填，或者不对'),
-      (401, '"Invalid token"', '密钥没填，或者不对'),
+      (401, {'error': {'message': 'Incorrect API key'}}, '密钥不对'),
+      (401, '"Invalid token"', '密钥不对'),
+      (403, {'code': 30014, 'message': 'Token is invalid.'}, '密钥不对'),
+      (403, {'message': 'Real-name verification required'}, '（403）：Real-name verification required'),
       (403, {'code': 30001, 'message': 'Sorry, your account balance is insufficient'}, '余额不足'),
       (429, {'error': {'message': 'You exceeded your current quota'}}, '余额不足'),
       (429, {'message': 'Request was rejected due to rate limiting'}, '太频繁'),
@@ -144,6 +146,37 @@ void main() {
         expect(server.requests, hasLength(1));
       });
     }
+  });
+
+  group('密钥', () {
+    test('复制时夹带的空白、零宽字符、Bearer 都去掉，前缀不管是什么', () {
+      expect(cleanKey(null), '');
+      expect(cleanKey(' pt-abc\u200Bdef \n'), 'pt-abcdef');
+      expect(cleanKey('pt-abc def\u00A0ghi\uFEFF'), 'pt-abcdefghi');
+      expect(cleanKey('Bearer sk-old'), 'sk-old');
+      expect(cleanKey('xyz-123'), 'xyz-123');
+    });
+
+    test('pt- 开头的新密钥原样发出去', () async {
+      String? got;
+      server.replies = [
+        (r) async {
+          got = r.headers.value('authorization');
+          await server.stream(['ok'])(r);
+        }
+      ];
+      await ai.ping(server.settings.copyWith(aiApiKey: ' pt-New\u200BKey '));
+      expect(got, 'Bearer pt-NewKey');
+    });
+
+    test('没填密钥和填错了分开说', () async {
+      server.replies = [server.answer(401, {'message': 'Token is invalid.'})];
+      expect(
+          await ai
+              .ping(server.settings.copyWith(aiApiKey: ''))
+              .then((_) => '', onError: (Object e) => '$e'),
+          contains('还没填'));
+    });
   });
 
   group('测试连接分得清', () {
